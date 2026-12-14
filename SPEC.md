@@ -139,7 +139,14 @@ Every model revision is scored blind (ground truth withheld from training/fittin
 
 ## [STREAM-1] Live Synthetic Producer & Rolling-Window Re-Scoring Worker
 
-- *TBD (Wave 1).*
+### Generator & Backfill
+
+- **Module (`src/hackathon/stream/generator.py`):** Implements `LiveEventGenerator`, `EventSink`, `HttpIngestSink`, `CallableSink`, and `validate_rate` reusing `SCENARIOS`, `PERSONA_PROFILES`, `MERCHANT_CATEGORIES`, `MERCHANTS_BY_MCC`, `SWISS_CITIES`, `FOREIGN_DESTS`, and `generate_dataset` directly from `src/hackathon/synth/generate.py` (preserving `generate.py`'s stdlib-only invariant).
+- **Historical Backfill mode (`generate_backfill`, `run_backfill`):** Generates multi-month canonical history (default `months=12`, `accounts=120`) via `generate_dataset`, maps codes/MCCs via `[DATA-3]` (`TXN_ROLE_MAP`, `TXN_SEMANTIC_MAP`, `MCC_TO_GROUP`), bounds all timestamps `<= end_ts_ms`, sorts chronologically, assigns idempotent IDs `bf-<scenario>-<seed>-<txn_id>`, and dispatches in bounded batches (`batch_size=2000`, `broadcast=False`) to populate `1d` and `cycle` rollups on boot.
+- **Live Stream mode (`next_batch`, `run_live`, `switch_scenario`):** Deterministic PRNG seeded by `(seed, scenario, start_ts_ms)` emitting unique `live-<seed>-<scenario>-<start_ts_ms>-<seq>` `TxnEvent` ticks with strictly monotonic `ts_ms`, realistic Swiss merchant/FX/stress/dirty-noise profiles, and thread-safe live scenario switching (`switch_scenario(name)` validated against `ALLOWED_SCENARIOS` without resetting monotonic timestamps or account identities).
+- **Rate policy (operational parameters):** Default `DEFAULT_RATE_PER_SEC = 2.0`, hard cap `MAX_RATE_PER_SEC = 25.0`; finite rates `> 25.0` clamp to `25.0`; non-positive (`<= 0`), `NaN`, or `±inf` raise `ValueError`; non-numeric/`bool` raise `TypeError`.
+- **Dual transport sinks (zero DB coupling):** `HttpIngestSink(base_url, token, timeout_s=10.0, max_retries=3, backoff_s=0.2)` posts `{"events": [...]}` to `POST <base_url>/api/ingest/events?broadcast=true|false` via stdlib `urllib.request` with `X-Ingest-Token`, exponential backoff retries on 5xx/`URLError` (no retry on 4xx), returning `{accepted, deduped, watermark_seq_id}`; `CallableSink(fn)` invokes `fn(events, broadcast=broadcast)` in-process.
+- **CLI (`python -m hackathon.stream.generator`):** Supports `--mode backfill|live`, `--base-url`, `--token`, `--scenario`, `--rate`, `--months`, `--accounts`, `--seed`, `--max-batches`, `--batch-size`, and `--end-ts-ms`.
 
 ## [BPMN-1] Executable BPMN Alert Triage Engine (`SpiffWorkflow`)
 
