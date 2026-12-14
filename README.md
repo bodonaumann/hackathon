@@ -62,6 +62,17 @@ Live public demo: **https://hackathon.naumann.cloud**
 ![Light Mode](docs/screenshots/dashboard-light-mode.png)
 ![Mobile View](docs/screenshots/dashboard-mobile.png)
 
+### Additional Scenario & Drill-Down Snapshots
+- **Stress Scenarios vs Seed Swiss:**
+  ![Recession Stress](docs/screenshots/snapshot-recession-stress.png)
+  ![Affluent FX Skew](docs/screenshots/snapshot-affluent-fx.png)
+  ![Abrupt Mid-Year Drift](docs/screenshots/snapshot-abrupt-drift.png)
+- **Contract vs Real Payment Alluvial & Hidden-Risk Drill-Down:**
+  ![Contract vs Real Payment Alluvial](docs/screenshots/snapshot-contract-alluvial.png)
+  ![Hidden Risk Drill-Down (Full-Pay Struggling)](docs/screenshots/snapshot-hidden-risk-drilldown.png)
+- **Full Blind 5-World Stress-Test Benchmark:**
+  ![5-World Stress-Test Benchmark](docs/screenshots/snapshot-technical-benchmark.png)
+
 ## Documentation Contract
 
 - `SPEC.md` — WHAT the system does (data contract, 3-axis taxonomy, adaptive weighting, eval bars).
