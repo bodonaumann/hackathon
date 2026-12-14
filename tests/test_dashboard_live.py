@@ -9,7 +9,11 @@ from pathlib import Path
 import pytest
 
 from hackathon.contract import load_dataset
-from hackathon.live_contracts import ALLOWED_SCENARIOS
+from hackathon.live_contracts import (
+    ALLOWED_FRAUD_SIGNATURES,
+    ALLOWED_SCENARIOS,
+    ALLOWED_SURGE_STATES,
+)
 from hackathon.model import CustomerClassifier
 from hackathon.report import build_multi_dataset_dashboard, render_dashboard_html
 from hackathon.report.live_ui import (
@@ -294,5 +298,192 @@ def test_review_fixes_bpmn_order_handoff_race_rollup_parity_and_reconnecting(
 
     # 5. BPMN node DOM mutation guarded by BPMN_NODES allowlist
     assert "BPMN_NODES.includes(ev.task_id)" in rendered_html
+
+
+def test_fraud_surge_banner_hidden_by_default_and_cross_tab_badge(rendered_html: str) -> None:
+    # Sticky top fraud surge banner with role="alert" and hidden by default (NORMAL)
+    banner_match = re.search(r'<div[^>]*\bid="fraudSurgeBanner"[^>]*>', rendered_html)
+    assert banner_match is not None, "Missing #fraudSurgeBanner"
+    banner_tag = banner_match.group(0)
+    assert 'role="alert"' in banner_tag
+    assert re.search(r"\bhidden\b", banner_tag) is not None, "#fraudSurgeBanner must be hidden by default"
+
+    assert 'id="fraudSurgeHeadline"' in rendered_html
+    assert 'id="fraudSurgeChips"' in rendered_html
+    assert 'id="fraudSurgeFilterBtn"' in rendered_html
+    assert "Filter Fraud Feed" in rendered_html
+
+    # Cross-tab alert badge inside #tab-live button (hidden by default)
+    tab_btn_full = re.search(
+        r'<button[^>]*\bid="tab-live"[^>]*>.*?</button>', rendered_html, flags=re.DOTALL
+    )
+    assert tab_btn_full is not None
+    assert 'id="liveTabSurgeBadge"' in tab_btn_full.group(0)
+    badge_match = re.search(r'<span[^>]*\bid="liveTabSurgeBadge"[^>]*>', tab_btn_full.group(0))
+    assert badge_match is not None
+    assert re.search(r"\bhidden\b", badge_match.group(0)) is not None
+
+    for state in ALLOWED_SURGE_STATES:
+        assert f'"{state}"' in rendered_html, f"Missing surge state {state}"
+
+
+def test_fraud_kpi_card_and_presenter_wave_controls(rendered_html: str) -> None:
+    # Dedicated Fraud Rate vs Baseline KPI card
+    assert 'id="liveKpiFraud"' in rendered_html
+    assert 'id="liveKpiFraudBadge"' in rendered_html
+    assert 'id="liveKpiFraudRate"' in rendered_html
+    assert 'id="liveKpiFraudSub"' in rendered_html
+    assert "CUSUM" in rendered_html
+
+    # Presenter bar includes signature mix select + Trigger Fraud Wave button
+    presenter_match = re.search(
+        r'<div[^>]*\bid="presenterBar"[^>]*>.*?</div>', rendered_html, flags=re.DOTALL
+    )
+    assert presenter_match is not None, "Missing #presenterBar"
+    presenter_html = presenter_match.group(0)
+    assert 'id="liveFraudMixSelect"' in presenter_html
+    assert 'id="liveTriggerFraudWaveBtn"' in presenter_html
+    assert "Trigger Fraud Wave" in presenter_html
+    assert 'value="fraud-wave"' in presenter_html
+
+    mix_match = re.search(
+        r'<select[^>]*\bid="liveFraudMixSelect"[^>]*>(.*?)</select>',
+        presenter_html,
+        flags=re.DOTALL,
+    )
+    assert mix_match is not None
+    mix_body = mix_match.group(1)
+    assert 'value="mixed"' in mix_body
+    for sig in ALLOWED_FRAUD_SIGNATURES:
+        assert f'value="{sig}"' in mix_body, f"Missing signature option {sig} in #liveFraudMixSelect"
+
+    # Wire call to POST /api/control/fraud-wave
+    assert "/api/control/fraud-wave" in rendered_html
+    assert "signature_mix" in rendered_html
+    assert "duration_s" in rendered_html
+    assert "intensity" in rendered_html
+
+
+def test_fraud_wire_protocol_sse_ucl_overlay_and_signatures(rendered_html: str) -> None:
+    # Named SSE listener for fraud_surge + snapshot hydration of fraud_surge & recent_fraud
+    assert '"fraud_surge"' in rendered_html
+    assert "data.fraud_surge" in rendered_html
+    assert "data.recent_fraud" in rendered_html
+
+    # Series & ring buffer fraud fields + SPC UCL overlay fields
+    for field in (
+        "is_fraud_suspect",
+        "fraud_score",
+        "fraud_signatures",
+        "fraud_count",
+        "fraud_chf",
+        "baseline_fraud_rate",
+        "ucl_warn",
+        "ucl_crit",
+        "Usual Fraud Ceiling (UCL)",
+    ):
+        assert field in rendered_html, f"Missing fraud wire/overlay field: {field}"
+
+    # All 7 canonical fraud signatures + plain-English labels present
+    for sig in ALLOWED_FRAUD_SIGNATURES:
+        assert sig in rendered_html, f"Missing fraud signature {sig}"
+    for human_lbl in ("Card Testing", "Split Structuring", "Impossible Travel"):
+        assert human_lbl in rendered_html, f"Missing plain-English label {human_lbl}"
+
+
+def test_ticker_filter_pills_and_print_hides_fraud_controls(rendered_html: str) -> None:
+    from hackathon.report.live_ui import (
+        FRAUD_SIGNATURE_LABELS,
+        FRAUD_WAVE_DEFAULT_DURATION_S,
+        FRAUD_WAVE_DEFAULT_INTENSITY,
+        TICKER_FILTERS,
+    )
+
+    assert TICKER_FILTERS == ("all", "stress", "fraud")
+    assert set(FRAUD_SIGNATURE_LABELS.keys()) == set(ALLOWED_FRAUD_SIGNATURES)
+    assert FRAUD_WAVE_DEFAULT_DURATION_S == 60
+    assert FRAUD_WAVE_DEFAULT_INTENSITY == 6.0
+
+    # Filter pills All | Stress | Fraud
+    for flt, label in (("all", "All"), ("stress", "Stress"), ("fraud", "Fraud")):
+        assert f'data-ticker-filter="{flt}"' in rendered_html
+        assert label in rendered_html
+
+    # @media print hides fraud interactive controls while keeping frozen canvas
+    print_idx = rendered_html.find("@media print")
+    assert print_idx != -1
+    print_section = rendered_html[print_idx:]
+    assert "#liveTriggerFraudWaveBtn" in print_section
+    assert "#liveFraudMixSelect" in print_section
+    assert ".live-ticker-filters" in print_section
+    assert "#fraudSurgeFilterBtn" in print_section
+
+    # EventStore fraud_count / fraud_chf parity in foldTickIntoRing & replaceRingFromPoints
+    assert "ev.is_fraud_suspect ? 1 : 0" in rendered_html
+    assert "ev.is_fraud_suspect ? amt : 0" in rendered_html
+    assert "Number(p.fraud_count || 0)" in rendered_html
+    assert "Number(p.fraud_chf || 0)" in rendered_html
+
+
+def test_fraud_surge_banner_hoisted_to_top_of_main(
+    rendered_html: str, tmp_path: Path
+) -> None:
+    # Because dashboard.py injects __LIVE_PANEL_HTML__ at bottom of <main>,
+    # live_ui.py MUST hoist #fraudSurgeBanner to main.firstChild so sticky top works on Tabs 1-3.
+    assert "function hoistFraudSurgeBanner()" in rendered_html
+    assert "mainEl.insertBefore(banner, mainEl.firstChild)" in rendered_html
+    assert rendered_html.count("hoistFraudSurgeBanner();") >= 2
+
+    node_bin = shutil.which("node")
+    if node_bin is not None:
+        m = re.search(
+            r"function hoistFraudSurgeBanner\(\)\s*\{.*?\n  \}",
+            rendered_html,
+            flags=re.DOTALL,
+        )
+        assert m is not None, "Could not extract hoistFraudSurgeBanner() body"
+        harness = f"""
+const children = [
+  {{ id: "panel-overview" }},
+  {{ id: "panel-customers" }},
+  {{ id: "panel-technical" }},
+  {{ id: "fraudSurgeBanner" }},
+  {{ id: "panel-live" }}
+];
+const mainEl = {{
+  get firstChild() {{ return children[0] || null; }},
+  insertBefore(node, ref) {{
+    const idx = children.indexOf(node);
+    if (idx !== -1) children.splice(idx, 1);
+    const refIdx = ref ? children.indexOf(ref) : children.length;
+    children.splice(refIdx === -1 ? children.length : refIdx, 0, node);
+    return node;
+  }}
+}};
+children[3].closest = sel => (sel === "main" ? mainEl : null);
+const $ = id => children.find(c => c.id === id) || null;
+const document = {{ querySelector: sel => (sel === "main" ? mainEl : null) }};
+{m.group(0)}
+hoistFraudSurgeBanner();
+if (children[0].id !== "fraudSurgeBanner") {{
+  throw new Error("Expected fraudSurgeBanner at main.firstChild, got " + children[0].id);
+}}
+// Idempotent second call
+hoistFraudSurgeBanner();
+if (children[0].id !== "fraudSurgeBanner" || children[1].id !== "panel-overview") {{
+  throw new Error("Unexpected DOM order after second hoist: " + children.map(c => c.id).join(","));
+}}
+"""
+        js_file = tmp_path / "hoist_check.js"
+        js_file.write_text(harness, encoding="utf-8")
+        proc = subprocess.run(
+            [node_bin, str(js_file)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"hoistFraudSurgeBanner runtime check failed:\n{proc.stderr}"
+
+
 
 

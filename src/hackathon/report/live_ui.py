@@ -10,7 +10,25 @@ from __future__ import annotations
 import html as html_lib
 import json
 
-from hackathon.live_contracts import ALLOWED_SCENARIOS
+from hackathon.live_contracts import (
+    ALLOWED_FRAUD_SIGNATURES,
+    ALLOWED_SCENARIOS,
+    ALLOWED_SURGE_STATES,
+)
+
+FRAUD_SIGNATURE_LABELS: dict[str, str] = {
+    "CARD_TESTING_LADDER": "Card Testing",
+    "VELOCITY_BURST": "Velocity Burst",
+    "IMPOSSIBLE_TRAVEL": "Impossible Travel",
+    "DORMANT_ATO": "Dormant ATO",
+    "PEER_CHANNEL_BREAK": "Peer Channel Break",
+    "BIN_MERCHANT_WAVE": "BIN / Merchant Wave",
+    "SPLIT_TICKET_STRUCTURING": "Split Structuring",
+}
+
+TICKER_FILTERS: tuple[str, ...] = ("all", "stress", "fraud")
+FRAUD_WAVE_DEFAULT_DURATION_S: int = 60
+FRAUD_WAVE_DEFAULT_INTENSITY: float = 6.0
 
 BPMN_NODE_IDS: tuple[str, ...] = (
     "startMonitor",
@@ -55,6 +73,84 @@ def render_live_css() -> str:
 .live-dot.reconnecting { background: var(--warn); }
 .live-dot.detached { background: var(--accent); }
 .live-dot.offline { background: var(--muted); }
+.live-dot.fraud-elevated { background: var(--warn); box-shadow: 0 0 0 3px rgba(251,191,36,.28); }
+.live-dot.fraud-surge {
+  background: #dc2626; box-shadow: 0 0 0 3px rgba(220,38,38,.35);
+  animation: fraudDotPulse 1.2s ease-in-out infinite;
+}
+.live-surge-pill {
+  display: inline-block; margin-left: 6px; padding: 1px 6px; border-radius: 999px;
+  font-size: 10px; font-weight: 800; letter-spacing: .04em; vertical-align: middle;
+  background: #dc2626; color: #fff;
+}
+.live-surge-pill[data-state="ELEVATED"] { background: var(--warn); color: #0f172a; }
+.live-surge-pill[hidden] { display: none; }
+
+@keyframes fraudDotPulse {
+  0%, 100% { box-shadow: 0 0 0 2px rgba(220,38,38,.35); }
+  50% { box-shadow: 0 0 0 6px rgba(220,38,38,.12); }
+}
+@keyframes fraudBannerPulse {
+  0%, 100% { border-color: #dc2626; box-shadow: 0 0 0 0 rgba(220,38,38,.32); }
+  50% { border-color: #ef4444; box-shadow: 0 0 0 5px rgba(220,38,38,.12); }
+}
+
+.fraud-surge-banner {
+  position: sticky; top: 68px; z-index: 25;
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 12px 16px; border-radius: 11px; margin-bottom: 16px;
+  background: var(--surface); border: 2px solid var(--warn);
+}
+.fraud-surge-banner[hidden] { display: none !important; }
+.fraud-surge-banner[data-state="ELEVATED"] {
+  background: linear-gradient(135deg, rgba(251,191,36,.16), rgba(251,191,36,.05));
+  border-color: var(--warn);
+}
+.fraud-surge-banner[data-state="SURGE"] {
+  background: linear-gradient(135deg, rgba(220,38,38,.22), rgba(220,38,38,.08));
+  border-color: #dc2626;
+  animation: fraudBannerPulse 1.6s ease-in-out infinite;
+}
+.fraud-surge-main { display: flex; flex-direction: column; gap: 6px; min-width: 240px; flex: 1; }
+.fraud-surge-headline { font-size: 13.5px; font-weight: 800; color: var(--text); }
+.fraud-surge-banner[data-state="SURGE"] .fraud-surge-headline { color: #fca5a5; }
+[data-theme="light"] .fraud-surge-banner[data-state="SURGE"] .fraud-surge-headline { color: #991b1b; }
+.fraud-surge-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.fraud-sig-chip {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 2px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 700;
+  background: rgba(220,38,38,.16); border: 1px solid rgba(220,38,38,.55); color: #fca5a5;
+}
+[data-theme="light"] .fraud-sig-chip { color: #991b1b; background: rgba(220,38,38,.10); }
+
+.fraud-state-badge {
+  display: inline-block; margin-left: 6px; padding: 1px 6px; border-radius: 999px;
+  font-size: 10px; font-weight: 800; background: var(--ok-bg); color: var(--ok);
+  border: 1px solid var(--ok-border);
+}
+#liveKpiFraud[data-state="ELEVATED"] { border-top-color: var(--warn); }
+#liveKpiFraud[data-state="ELEVATED"] .fraud-state-badge {
+  background: rgba(251,191,36,.16); color: var(--warn); border-color: var(--warn);
+}
+#liveKpiFraud[data-state="SURGE"] {
+  border-top-color: #dc2626; border-color: rgba(220,38,38,.65);
+}
+#liveKpiFraud[data-state="SURGE"] .fraud-state-badge {
+  background: #dc2626; color: #fff; border-color: #dc2626;
+}
+.btn-fraud-wave { border-color: rgba(220,38,38,.7); color: #f87171; }
+[data-theme="light"] .btn-fraud-wave { color: #b91c1c; }
+.btn-fraud-wave:hover { border-color: #dc2626; background: rgba(220,38,38,.12); }
+
+.live-ticker-filters { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+.ticker-filter-btn { font-size: 11.5px; padding: 4px 10px; }
+.live-feed-row.is-fraud {
+  border-left: 3px solid #dc2626; background: rgba(220,38,38,.08);
+  flex-direction: column; align-items: stretch; gap: 4px;
+}
+.live-feed-top { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.live-feed-chips { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.live-feed-drivers { font-size: 10.5px; color: var(--muted); }
 
 .live-head-bar {
   display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
@@ -164,7 +260,9 @@ def render_live_css() -> str:
 
 @media print {
   #panel-live:not(.live-enabled) { display: none !important; }
-  .live-toolbar, .presenter-bar, #liveLockBtn, #jumpToLiveBtn, #liveTickerCard, #liveTip { display: none !important; }
+  #fraudSurgeBanner[hidden] { display: none !important; }
+  .live-toolbar, .presenter-bar, #liveLockBtn, #jumpToLiveBtn, #liveTickerCard, #liveTip,
+  #liveTriggerFraudWaveBtn, #liveFraudMixSelect, .live-ticker-filters, #fraudSurgeFilterBtn { display: none !important; }
 }
 """
 
@@ -174,6 +272,7 @@ def render_live_tab_button() -> str:
     return (
         '<button class="tab-btn" id="tab-live" data-tab="live" hidden>'
         'Live Monitor <span class="live-dot offline" id="liveTabDot" aria-hidden="true"></span>'
+        '<span class="live-surge-pill" id="liveTabSurgeBadge" hidden>SURGE</span>'
         "</button>"
     )
 
@@ -184,7 +283,22 @@ def render_live_panel_html() -> str:
         f'<option value="{html_lib.escape(sc)}">{html_lib.escape(sc)}</option>'
         for sc in ALLOWED_SCENARIOS
     )
+    fraud_mix_opts = '<option value="mixed">Mixed (All 7 Signatures)</option>' + "".join(
+        f'<option value="{html_lib.escape(sig)}">'
+        f"{html_lib.escape(FRAUD_SIGNATURE_LABELS.get(sig, sig))} ({html_lib.escape(sig)})"
+        f"</option>"
+        for sig in ALLOWED_FRAUD_SIGNATURES
+    )
     return f"""
+  <!-- ==================== CROSS-TAB FRAUD SURGE BANNER (HIDDEN WHEN NORMAL) ==================== -->
+  <div class="fraud-surge-banner" id="fraudSurgeBanner" role="alert" aria-live="assertive" data-state="NORMAL" hidden>
+    <div class="fraud-surge-main">
+      <div class="fraud-surge-headline" id="fraudSurgeHeadline"></div>
+      <div class="fraud-surge-chips" id="fraudSurgeChips"></div>
+    </div>
+    <button class="btn-outline" id="fraudSurgeFilterBtn" type="button">Filter Fraud Feed</button>
+  </div>
+
   <!-- ==================== TAB 4: LIVE MONITOR (FEATURE-GATED) ==================== -->
   <div class="tab-panel" id="panel-live">
     <div class="live-head-bar">
@@ -205,6 +319,9 @@ def render_live_panel_html() -> str:
       <select id="liveScenarioSelect">{scenario_opts}</select>
       <button class="btn-outline" id="liveSwitchScenarioBtn" type="button">Switch Scenario</button>
       <button class="btn-outline" id="liveTriggerBpmnBtn" type="button">Trigger BPMN</button>
+      <label for="liveFraudMixSelect">Fraud Mix:</label>
+      <select id="liveFraudMixSelect">{fraud_mix_opts}</select>
+      <button class="btn-outline btn-fraud-wave" id="liveTriggerFraudWaveBtn" type="button">Trigger Fraud Wave</button>
       <span class="presenter-status" id="liveControlStatus"></span>
     </div>
 
@@ -218,6 +335,11 @@ def render_live_panel_html() -> str:
         <div class="label">Rate &amp; Spend</div>
         <div class="val" id="liveKpiRate">0 txn/s</div>
         <div class="sub" id="liveKpiVolume">CHF 0 in window</div>
+      </div>
+      <div class="kpi" id="liveKpiFraud" data-state="NORMAL">
+        <div class="label">Fraud Rate vs Baseline <span class="fraud-state-badge" id="liveKpiFraudBadge">NORMAL</span></div>
+        <div class="val" id="liveKpiFraudRate">0.00%</div>
+        <div class="sub" id="liveKpiFraudSub">1.0x baseline &middot; CUSUM OK &middot; CHF 0 at risk</div>
       </div>
       <div class="kpi">
         <div class="label">JSD Drift vs Baseline</div>
@@ -351,6 +473,11 @@ def render_live_panel_html() -> str:
           </div>
           <span class="shift-tag" id="liveTickerPauseBadge" style="display:none">Paused on hover</span>
         </div>
+        <div class="live-ticker-filters" id="liveTickerFilters" role="group" aria-label="Filter live transaction feed">
+          <button class="preset-btn ticker-filter-btn active" type="button" data-ticker-filter="all">All (0)</button>
+          <button class="preset-btn ticker-filter-btn" type="button" data-ticker-filter="stress">Stress (0)</button>
+          <button class="preset-btn ticker-filter-btn" type="button" data-ticker-filter="fraud">Fraud (0)</button>
+        </div>
         <div class="live-feed-box" id="liveTickerList" style="margin-bottom:12px">
           <div class="live-empty">Waiting for live transaction stream...</div>
         </div>
@@ -368,6 +495,9 @@ def render_live_js() -> str:
     """Return zero-dependency inline JS for Tab 4 boot probe, semantic zoom, SSE & BPMN."""
     scenarios_json = json.dumps(list(ALLOWED_SCENARIOS))
     bpmn_nodes_json = json.dumps(list(BPMN_NODE_IDS))
+    fraud_sigs_json = json.dumps(list(ALLOWED_FRAUD_SIGNATURES))
+    surge_states_json = json.dumps(list(ALLOWED_SURGE_STATES))
+    fraud_labels_json = json.dumps(FRAUD_SIGNATURE_LABELS)
     return (
         r"""
 /* ==================== TAB 4: LIVE MONITOR ENGINE ==================== */
@@ -382,10 +512,16 @@ def render_live_js() -> str:
   const HISTORY_LRU_MAX = 16;
   const AUDIT_MAX_ROWS = 30;
   const ALERT_MAX_ROWS = 20;
+  const FRAUD_MARKERS_MAX = 200;
+  const FRAUD_WAVE_DURATION_S = 60;
+  const FRAUD_WAVE_INTENSITY = 6.0;
   const ADMIN_TOKEN_KEY = "hackathon_admin_token";
   const LOG_SPAN_RATIO = Math.log(MAX_SPAN_MS / MIN_SPAN_MS);
   const ALLOWED_SCENARIOS = __ALLOWED_SCENARIOS__;
   const BPMN_NODES = __BPMN_NODES__;
+  const ALLOWED_FRAUD_SIGNATURES = __ALLOWED_FRAUD_SIGNATURES__;
+  const ALLOWED_SURGE_STATES = __ALLOWED_SURGE_STATES__;
+  const FRAUD_SIG_LABELS = __FRAUD_SIG_LABELS__;
   const SPEND_ROLES = new Set(["organic_spend", "spend"]);
   const REVERSAL_ROLES = new Set(["spend_reversal", "payment_reversal"]);
 
@@ -408,6 +544,12 @@ def render_live_js() -> str:
   let rafPending = false;
   let tickerHoverPaused = false;
   let lastBpmnRunId = null;
+  let tickerFilter = "all";
+  let fraudSurgeState = "NORMAL";
+  let latestFraudSurge = null;
+  let seriesBaselineFraudRate = null;
+  let seriesUclWarn = null;
+  let seriesUclCrit = null;
 
   const liveRing = [];
   let historyPoints = [];
@@ -415,9 +557,12 @@ def render_live_js() -> str:
   const recentAlerts = [];
   const alertMarkers = [];
   const tickerRows = [];
+  const fraudFeedRows = [];
+  const fraudMarkers = [];
   const bpmnAuditRows = [];
   const historyCache = new Map();
   let plottedBars = [];
+  let plottedFraudMarkers = [];
   let latestSnapshot = null;
 
   const $ = id => document.getElementById(id);
@@ -441,14 +586,152 @@ def render_live_js() -> str:
       pill.textContent = next;
       pill.setAttribute("data-state", next);
     }
+    syncTabDotState();
+  }
+
+  function syncTabDotState() {
     const dot = $("liveTabDot");
-    if (dot) {
-      dot.className = "live-dot " + (
-        next === "LIVE_ATTACHED" ? "" :
-        next === "HISTORICAL_DETACHED" ? "detached" :
-        next === "RECONNECTING" ? "reconnecting" : "offline"
-      );
+    if (!dot) return;
+    if (fraudSurgeState === "SURGE") {
+      dot.className = "live-dot fraud-surge";
+      return;
     }
+    if (fraudSurgeState === "ELEVATED") {
+      dot.className = "live-dot fraud-elevated";
+      return;
+    }
+    dot.className = "live-dot " + (
+      liveState === "LIVE_ATTACHED" ? "" :
+      liveState === "HISTORICAL_DETACHED" ? "detached" :
+      liveState === "RECONNECTING" ? "reconnecting" : "offline"
+    );
+  }
+
+  function fraudSigLabel(sig) {
+    return FRAUD_SIG_LABELS[sig] || String(sig || "");
+  }
+
+  function extractFraudDrivers(ev) {
+    if (!ev || typeof ev !== "object") return [];
+    if (Array.isArray(ev.drivers) && ev.drivers.length) return ev.drivers.map(String);
+    if (ev.payload && Array.isArray(ev.payload.fraud_drivers) && ev.payload.fraud_drivers.length) {
+      return ev.payload.fraud_drivers.map(String);
+    }
+    const parts = [];
+    if (ev.payload && ev.payload.merchant_name) parts.push(String(ev.payload.merchant_name));
+    if (ev.payload && ev.payload.merchant_city) parts.push(String(ev.payload.merchant_city));
+    if (ev.mcc_group) parts.push("MCC " + String(ev.mcc_group));
+    if (ev.is_fx) parts.push("FX");
+    return parts;
+  }
+
+  function applySeriesOverlayMeta(data) {
+    if (!data || typeof data !== "object") return;
+    if (typeof data.baseline_fraud_rate === "number" && Number.isFinite(data.baseline_fraud_rate)) {
+      seriesBaselineFraudRate = data.baseline_fraud_rate;
+    }
+    if (typeof data.ucl_warn === "number" && Number.isFinite(data.ucl_warn)) {
+      seriesUclWarn = data.ucl_warn;
+    }
+    if (typeof data.ucl_crit === "number" && Number.isFinite(data.ucl_crit)) {
+      seriesUclCrit = data.ucl_crit;
+    }
+  }
+
+  function applyFraudSurge(ev) {
+    if (!ev || typeof ev !== "object") return;
+    const st = ALLOWED_SURGE_STATES.includes(ev.state) ? ev.state : "NORMAL";
+    latestFraudSurge = ev;
+    fraudSurgeState = st;
+    applySeriesOverlayMeta(ev);
+
+    const curRate = Number(ev.current_fraud_rate || 0);
+    const baseRate = Number(ev.baseline_fraud_rate || 0);
+    const ratio = Number(ev.rate_ratio || 0);
+    const chfRisk = Number(ev.window_fraud_chf || 0);
+    const cusumStat = Number(ev.cusum_stat || 0);
+    const cusumThr = Number(ev.cusum_threshold || 0);
+    const curPct = (curRate * 100).toFixed(2) + "%";
+    const basePct = (baseRate * 100).toFixed(2) + "%";
+
+    // Sticky top banner (hidden when NORMAL)
+    const banner = $("fraudSurgeBanner");
+    const headline = $("fraudSurgeHeadline");
+    const chips = $("fraudSurgeChips");
+    if (banner) {
+      banner.setAttribute("data-state", st);
+      banner.hidden = (st === "NORMAL");
+    }
+    if (headline && st !== "NORMAL") {
+      const prefix = st === "SURGE" ? "FRAUD SURGE" : "ELEVATED FRAUD";
+      headline.textContent =
+        `${prefix} — ${ratio.toFixed(1)}x usual rate (${curPct} vs ${basePct} baseline · ${fmtChf(chfRisk)} at risk)`;
+    }
+    if (chips) {
+      chips.textContent = "";
+      const sc = (ev.signature_counts && typeof ev.signature_counts === "object") ? ev.signature_counts : {};
+      const entries = Object.entries(sc)
+        .filter(([k, v]) => ALLOWED_FRAUD_SIGNATURES.includes(k) && Number(v) > 0)
+        .sort((a, b) => Number(b[1]) - Number(a[1]));
+      for (const [sig, cnt] of entries) {
+        const chip = document.createElement("span");
+        chip.className = "fraud-sig-chip";
+        chip.textContent = `${fraudSigLabel(sig)} (${Number(cnt)})`;
+        chips.appendChild(chip);
+      }
+      if (!entries.length && ev.dominant_signature && ALLOWED_FRAUD_SIGNATURES.includes(ev.dominant_signature)) {
+        const chip = document.createElement("span");
+        chip.className = "fraud-sig-chip";
+        chip.textContent = fraudSigLabel(ev.dominant_signature);
+        chips.appendChild(chip);
+      }
+    }
+
+    // Cross-tab alert badge on #tab-live
+    const tabBadge = $("liveTabSurgeBadge");
+    if (tabBadge) {
+      tabBadge.hidden = (st === "NORMAL");
+      tabBadge.setAttribute("data-state", st);
+      tabBadge.textContent = st === "SURGE" ? "SURGE" : "ELEVATED";
+    }
+    syncTabDotState();
+
+    // Fraud Rate vs Baseline KPI tile
+    const kpiCard = $("liveKpiFraud");
+    if (kpiCard) kpiCard.setAttribute("data-state", st);
+    const kpiBadge = $("liveKpiFraudBadge");
+    if (kpiBadge) kpiBadge.textContent = st;
+    const kpiRate = $("liveKpiFraudRate");
+    if (kpiRate) kpiRate.textContent = `${curPct} (${ratio.toFixed(1)}x)`;
+    const kpiSub = $("liveKpiFraudSub");
+    if (kpiSub) {
+      const cusumTxt = cusumThr > 0 && cusumStat > 0
+        ? (cusumStat >= cusumThr ? "CUSUM BREACH" : `CUSUM ${Math.min(99, Math.round((cusumStat / cusumThr) * 100))}%`)
+        : "CUSUM OK";
+      kpiSub.textContent = `${basePct} base · ${cusumTxt} · ${fmtChf(chfRisk)} at risk`;
+    }
+    scheduleRender();
+  }
+
+  function recordFraudMarker(ev) {
+    if (!ev || typeof ev !== "object") return;
+    const ts = Number(ev.ts_ms || serverNow());
+    const acct = String(ev.account_id || "");
+    const evId = ev.event_id ? String(ev.event_id) : `${ts}:${acct}`;
+    if (fraudMarkers.some(m => m.id === evId)) return;
+    const sigs = Array.isArray(ev.fraud_signatures)
+      ? ev.fraud_signatures.map(String)
+      : [];
+    fraudMarkers.push({
+      id: evId,
+      t: ts,
+      account_id: acct,
+      fraud_score: Number(ev.fraud_score || 0),
+      fraud_signatures: sigs,
+      drivers: extractFraudDrivers(ev),
+      amount_chf: Number(ev.amount_chf || 0)
+    });
+    while (fraudMarkers.length > FRAUD_MARKERS_MAX) fraudMarkers.shift();
   }
 
   function isAtLiveEdge(start, end, now) {
@@ -565,6 +848,8 @@ def render_live_js() -> str:
     const rev = REVERSAL_ROLES.has(ev.txn_role) ? amt : 0;
     const fx = ev.is_fx ? 1 : 0;
     const stress = ev.is_stress ? 1 : 0;
+    const fraudCount = ev.is_fraud_suspect ? 1 : 0;
+    const fraudChf = ev.is_fraud_suspect ? amt : 0;
     const last = liveRing.length ? liveRing[liveRing.length - 1] : null;
     if (last && last.t === bucketT) {
       last.n += 1;
@@ -573,12 +858,14 @@ def render_live_js() -> str:
       last.rev += rev;
       last.fx += fx;
       last.stress += stress;
+      last.fraud_count += fraudCount;
+      last.fraud_chf += fraudChf;
       last.min = Math.min(last.min, amt);
       last.max = Math.max(last.max, amt);
     } else if (!last || bucketT > last.t) {
       liveRing.push({
         t: bucketT, n: 1, spend, spend_sq: spend * spend,
-        rev, fx, stress, min: amt, max: amt
+        rev, fx, stress, fraud_count: fraudCount, fraud_chf: fraudChf, min: amt, max: amt
       });
       while (liveRing.length > RING_BUFFER_MAX) liveRing.shift();
     } else {
@@ -591,6 +878,8 @@ def render_live_js() -> str:
         existing.rev += rev;
         existing.fx += fx;
         existing.stress += stress;
+        existing.fraud_count += fraudCount;
+        existing.fraud_chf += fraudChf;
         existing.min = Math.min(existing.min, amt);
         existing.max = Math.max(existing.max, amt);
       }
@@ -605,6 +894,7 @@ def render_live_js() -> str:
         t: Number(p.t), n: Number(p.n || 0), spend: Number(p.spend || 0),
         spend_sq: Number(p.spend_sq || 0), rev: Number(p.rev || 0),
         fx: Number(p.fx || 0), stress: Number(p.stress || 0),
+        fraud_count: Number(p.fraud_count || 0), fraud_chf: Number(p.fraud_chf || 0),
         min: Number(p.min || 0), max: Number(p.max || 0)
       });
     }
@@ -621,6 +911,22 @@ def render_live_js() -> str:
     if (rateEl) rateEl.textContent = (rate >= 10 ? rate.toFixed(0) : rate.toFixed(1)) + " txn/s";
     const volEl = $("liveKpiVolume");
     if (volEl) volEl.textContent = `${fmtChf(totalSpend)} · ${totalN.toLocaleString()} txns`;
+
+    if (!latestFraudSurge) {
+      const totalFraudN = visible.reduce((s, p) => s + Number(p.fraud_count || 0), 0);
+      const totalFraudChf = visible.reduce((s, p) => s + Number(p.fraud_chf || 0), 0);
+      const fraudRate = totalN > 0 ? totalFraudN / totalN : 0;
+      const base = (typeof seriesBaselineFraudRate === "number" && seriesBaselineFraudRate > 0)
+        ? seriesBaselineFraudRate : 0;
+      const mult = base > 0 ? (fraudRate / base) : (fraudRate > 0 ? 1 : 0);
+      const fRateEl = $("liveKpiFraudRate");
+      if (fRateEl) fRateEl.textContent = (fraudRate * 100).toFixed(2) + "%";
+      const fSubEl = $("liveKpiFraudSub");
+      if (fSubEl) {
+        const multTxt = base > 0 ? `${mult.toFixed(1)}x baseline` : `${totalFraudN} flagged`;
+        fSubEl.textContent = `${multTxt} · CUSUM OK · ${fmtChf(totalFraudChf)} at risk`;
+      }
+    }
   }
 
   function applyPortfolioSnapshot(snap) {
@@ -674,40 +980,116 @@ def render_live_js() -> str:
     });
   }
 
+  function updateTickerFilterCounts() {
+    const stressCount = tickerRows.filter(e => e.is_stress).length;
+    const counts = { all: tickerRows.length, stress: stressCount, fraud: fraudFeedRows.length };
+    const labels = { all: "All", stress: "Stress", fraud: "Fraud" };
+    document.querySelectorAll("#liveTickerFilters .ticker-filter-btn").forEach(btn => {
+      const f = btn.dataset.tickerFilter;
+      if (f && labels[f]) {
+        btn.textContent = `${labels[f]} (${counts[f] || 0})`;
+        btn.classList.toggle("active", f === tickerFilter);
+      }
+    });
+  }
+
+  function setTickerFilter(nextFilter) {
+    if (nextFilter !== "all" && nextFilter !== "stress" && nextFilter !== "fraud") return;
+    tickerFilter = nextFilter;
+    updateTickerFilterCounts();
+    renderTickerDom();
+  }
+
   function renderTickerDom() {
     const box = $("liveTickerList");
     if (!box) return;
-    if (!tickerRows.length) {
-      box.innerHTML = '<div class="live-empty">Waiting for live transaction stream...</div>';
+    const rows = tickerFilter === "fraud"
+      ? fraudFeedRows
+      : (tickerFilter === "stress" ? tickerRows.filter(e => e.is_stress) : tickerRows);
+    if (!rows.length) {
+      box.textContent = "";
+      const empty = document.createElement("div");
+      empty.className = "live-empty";
+      empty.textContent = tickerFilter === "fraud"
+        ? "No flagged fraud events yet."
+        : (tickerFilter === "stress" ? "No stress transactions in buffer." : "Waiting for live transaction stream...");
+      box.appendChild(empty);
       return;
     }
-    box.innerHTML = "";
-    for (const ev of tickerRows) {
+    box.textContent = "";
+    for (const ev of rows) {
+      const isFraud = !!ev.is_fraud_suspect;
       const row = document.createElement("div");
-      row.className = "live-feed-row";
+      row.className = isFraud ? "live-feed-row is-fraud" : "live-feed-row";
+
+      const top = document.createElement("div");
+      top.className = isFraud ? "live-feed-top" : "";
+      if (!isFraud) {
+        top.style.display = "contents";
+      }
+
       const left = document.createElement("span");
       const acct = document.createElement("strong");
       acct.className = "mono";
       acct.textContent = String(ev.account_id || "");
       left.appendChild(acct);
-      const flags = (ev.is_stress ? " [STRESS]" : "") + (ev.is_fx ? " [FX]" : "");
+      const flags = (isFraud ? " [FRAUD]" : "") + (ev.is_stress ? " [STRESS]" : "") + (ev.is_fx ? " [FX]" : "");
       const desc = ` · ${String(ev.txn_role || "")} · MCC ${String(ev.mcc_group || "")}${flags}`;
       left.appendChild(document.createTextNode(desc));
-      if (ev.is_stress) left.style.color = "var(--danger)";
+      if (isFraud || ev.is_stress) left.style.color = "var(--danger)";
+
       const right = document.createElement("span");
       right.className = "meta mono";
       const tStr = fmtAxisTime(Number(ev.ts_ms || serverNow()), 60000);
-      right.textContent = `CHF ${Number(ev.amount_chf || 0).toFixed(2)} · ${tStr}`;
-      row.appendChild(left);
-      row.appendChild(right);
+      const scoreTxt = isFraud && typeof ev.fraud_score === "number"
+        ? `score ${ev.fraud_score.toFixed(2)} · ` : "";
+      right.textContent = `${scoreTxt}CHF ${Number(ev.amount_chf || 0).toFixed(2)} · ${tStr}`;
+
+      if (isFraud) {
+        top.appendChild(left);
+        top.appendChild(right);
+        row.appendChild(top);
+        const sigs = Array.isArray(ev.fraud_signatures) ? ev.fraud_signatures : [];
+        if (sigs.length) {
+          const chipsWrap = document.createElement("div");
+          chipsWrap.className = "live-feed-chips";
+          for (const sig of sigs) {
+            const chip = document.createElement("span");
+            chip.className = "fraud-sig-chip";
+            chip.textContent = `${fraudSigLabel(sig)} · ${String(sig)}`;
+            chipsWrap.appendChild(chip);
+          }
+          row.appendChild(chipsWrap);
+        }
+        const drivers = extractFraudDrivers(ev);
+        if (drivers.length) {
+          const drvEl = document.createElement("div");
+          drvEl.className = "live-feed-drivers";
+          drvEl.textContent = drivers.join(" · ");
+          row.appendChild(drvEl);
+        }
+      } else {
+        row.appendChild(left);
+        row.appendChild(right);
+      }
       box.appendChild(row);
     }
+  }
+
+  function addFraudFeedRow(ev) {
+    if (!ev || !ev.is_fraud_suspect) return;
+    if (ev.event_id && fraudFeedRows.some(x => x.event_id === ev.event_id)) return;
+    fraudFeedRows.unshift(ev);
+    while (fraudFeedRows.length > TICKER_MAX_ROWS) fraudFeedRows.pop();
+    recordFraudMarker(ev);
   }
 
   function prependTickerRow(ev) {
     if (!ev) return;
     tickerRows.unshift(ev);
     while (tickerRows.length > TICKER_MAX_ROWS) tickerRows.pop();
+    if (ev.is_fraud_suspect) addFraudFeedRow(ev);
+    updateTickerFilterCounts();
     if (!tickerHoverPaused) renderTickerDom();
   }
 
@@ -765,9 +1147,23 @@ def render_live_js() -> str:
       t: Number(al.ts_ms || serverNow()),
       alert_type: String(al.alert_type || ""),
       severity: String(al.severity || ""),
-      account_id: String(al.account_id || "")
+      account_id: String(al.account_id || ""),
+      drivers: Array.isArray(al.drivers) ? al.drivers.map(String) : []
     });
     while (alertMarkers.length > 200) alertMarkers.shift();
+    if (al.alert_type === "FRAUD_SIGNATURE") {
+      const matchedSigs = ALLOWED_FRAUD_SIGNATURES.filter(s =>
+        (Array.isArray(al.drivers) && al.drivers.some(d => String(d).includes(s)))
+      );
+      recordFraudMarker({
+        event_id: al.case_id,
+        ts_ms: al.ts_ms,
+        account_id: al.account_id,
+        fraud_score: al.severity === "CRITICAL" ? 0.95 : 0.75,
+        fraud_signatures: matchedSigs,
+        drivers: Array.isArray(al.drivers) ? al.drivers : []
+      });
+    }
     renderAlertsDom();
     scheduleRender();
   }
@@ -940,11 +1336,38 @@ def render_live_js() -> str:
       ctx.fillText(lblY, padL - 7, y);
     }
 
-    // Bars (rolling spend with stress/FX emphasis)
+    // Bars (rolling spend with stress/FX emphasis + crimson fraud surge bands & sub-bars)
+    const activeUclWarn = (typeof seriesUclWarn === "number" && seriesUclWarn > 0)
+      ? seriesUclWarn
+      : (latestFraudSurge && latestFraudSurge.ucl_warn > 0 ? latestFraudSurge.ucl_warn : null);
+    const activeUclCrit = (typeof seriesUclCrit === "number" && seriesUclCrit > 0)
+      ? seriesUclCrit
+      : (latestFraudSurge && latestFraudSurge.ucl_crit > 0 ? latestFraudSurge.ucl_crit : null);
+
     plottedBars = [];
     const approxBarW = pts.length > 1
       ? Math.max(2, Math.min(28, (plotW / Math.max(12, pts.length)) * 0.78))
       : 8;
+    const bandW = pts.length > 1 ? Math.max(approxBarW + 2, plotW / Math.max(12, pts.length)) : 12;
+
+    // Shaded surge bands when bucket fraud rate exceeds UCL warn/crit
+    if (activeUclWarn !== null || activeUclCrit !== null) {
+      for (const p of pts) {
+        const fc = Number(p.fraud_count || 0);
+        if (fc <= 0 || !p.n) continue;
+        const rate = fc / p.n;
+        const x = sx(p.t);
+        if (x < padL - bandW || x > W - padR + bandW) continue;
+        if (activeUclCrit !== null && rate >= activeUclCrit) {
+          ctx.fillStyle = "rgba(220,38,38,0.16)";
+          ctx.fillRect(x - bandW / 2, padT, bandW, chartH);
+        } else if (activeUclWarn !== null && rate >= activeUclWarn) {
+          ctx.fillStyle = "rgba(251,191,36,0.11)";
+          ctx.fillRect(x - bandW / 2, padT, bandW, chartH);
+        }
+      }
+    }
+
     for (const p of pts) {
       const x = sx(p.t);
       if (x < padL - approxBarW || x > W - padR + approxBarW) continue;
@@ -955,7 +1378,82 @@ def render_live_js() -> str:
       ctx.globalAlpha = 0.82;
       ctx.fillRect(x - approxBarW / 2, y, approxBarW, bh);
       ctx.globalAlpha = 1;
+      // Crimson fraud volume sub-bar anchored at baseline
+      const fc = Number(p.fraud_count || 0);
+      const fChf = Number(p.fraud_chf || 0);
+      if (fc > 0 || fChf > 0) {
+        const fbh = Math.min(chartH - 2, Math.max(4, (fChf / maxSpend) * (chartH - 4)));
+        ctx.fillStyle = "#dc2626";
+        ctx.fillRect(x - approxBarW / 2, padT + chartH - fbh, approxBarW, fbh);
+      }
       plottedBars.push({ x, y, w: approxBarW, h: bh, p });
+    }
+
+    // Dashed horizontal "Usual Fraud Ceiling (UCL)" reference line + subtle fraud-rate curve
+    if (activeUclWarn !== null || activeUclCrit !== null) {
+      const peakBucketRate = pts.reduce((mx, p) => {
+        const r = p.n > 0 ? Number(p.fraud_count || 0) / p.n : 0;
+        return Math.max(mx, r);
+      }, 0);
+      const maxRate = Math.max(
+        0.01,
+        peakBucketRate * 1.15,
+        (activeUclCrit || 0) * 1.35,
+        (activeUclWarn || 0) * 1.5
+      );
+      const rateToY = r => padT + chartH - Math.min(1, Math.max(0, r / maxRate)) * (chartH - 8);
+
+      // Subtle crimson fraud rate sparkline across buckets
+      if (pts.length > 1) {
+        ctx.save();
+        ctx.strokeStyle = "rgba(239,68,68,0.75)";
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        let started = false;
+        for (const p of pts) {
+          if (!p.n) continue;
+          const rx = sx(p.t);
+          if (rx < padL || rx > W - padR) continue;
+          const ry = rateToY(Number(p.fraud_count || 0) / p.n);
+          if (!started) { ctx.moveTo(rx, ry); started = true; } else { ctx.lineTo(rx, ry); }
+        }
+        if (started) ctx.stroke();
+        ctx.restore();
+      }
+
+      if (activeUclWarn !== null && (activeUclCrit === null || Math.abs(activeUclCrit - activeUclWarn) > 1e-6)) {
+        const wy = rateToY(activeUclWarn);
+        ctx.save();
+        ctx.strokeStyle = warn;
+        ctx.setLineDash([4, 4]);
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(padL, wy);
+        ctx.lineTo(W - padR, wy);
+        ctx.stroke();
+        ctx.restore();
+      }
+      const primaryUcl = activeUclCrit !== null ? activeUclCrit : activeUclWarn;
+      const uy = rateToY(primaryUcl);
+      ctx.save();
+      ctx.strokeStyle = "#dc2626";
+      ctx.setLineDash([6, 4]);
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(padL, uy);
+      ctx.lineTo(W - padR, uy);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = "#f87171";
+      ctx.font = "700 10px -apple-system, BlinkMacSystemFont, sans-serif";
+      ctx.textAlign = "right";
+      ctx.textBaseline = "bottom";
+      ctx.fillText(
+        `Usual Fraud Ceiling (UCL) ${(primaryUcl * 100).toFixed(2)}%`,
+        W - padR - 4,
+        Math.max(padT + 11, uy - 3)
+      );
+      ctx.restore();
     }
 
     // Alert vertical markers
@@ -980,6 +1478,28 @@ def render_live_js() -> str:
       ctx.closePath();
       ctx.fill();
       ctx.restore();
+    }
+
+    // Crimson diamond markers for flagged fraud signatures
+    plottedFraudMarkers = [];
+    for (const fm of fraudMarkers) {
+      if (fm.t < tStart || fm.t > tEnd) continue;
+      const fx = sx(fm.t);
+      const fy = padT + 16;
+      ctx.save();
+      ctx.fillStyle = "#dc2626";
+      ctx.strokeStyle = "#ffffff";
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(fx, fy - 6);
+      ctx.lineTo(fx + 6, fy);
+      ctx.lineTo(fx, fy + 6);
+      ctx.lineTo(fx - 6, fy);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+      plottedFraudMarkers.push({ x: fx, y: fy, m: fm });
     }
 
     // Stacked 6-segment share ribbon
@@ -1092,6 +1612,10 @@ def render_live_js() -> str:
       try { applyBpmnState(JSON.parse(e.data)); } catch (_) {}
     });
 
+    eventSource.addEventListener("fraud_surge", e => {
+      try { applyFraudSurge(JSON.parse(e.data)); } catch (_) {}
+    });
+
     eventSource.addEventListener("resync", e => {
       try {
         const msg = JSON.parse(e.data);
@@ -1133,6 +1657,7 @@ def render_live_js() -> str:
           return;
         }
         syncClock(data.server_ts_ms);
+        applySeriesOverlayMeta(data);
         activeResolution = data.resolution || "1s";
         const wm = Number(data.watermark_seq_id || 0);
         watermarkSeqId = Math.max(watermarkSeqId, wm);
@@ -1177,6 +1702,7 @@ def render_live_js() -> str:
     const cacheKey = `${quantStep}:${qFrom}:${qTo}`;
     const cached = lruGet(cacheKey);
     if (cached) {
+      applySeriesOverlayMeta(cached);
       historyPoints = cached.points || [];
       activeResolution = cached.resolution || "auto";
       syncZoomControls();
@@ -1191,6 +1717,7 @@ def render_live_js() -> str:
       .then(data => {
         if (ctrl !== seriesAbortCtrl || !data) return;
         syncClock(data.server_ts_ms);
+        applySeriesOverlayMeta(data);
         activeResolution = data.resolution || "auto";
         historyPoints = data.points || [];
         lruSet(cacheKey, data);
@@ -1262,6 +1789,12 @@ def render_live_js() -> str:
         }
         if (Array.isArray(data.bpmn_trace)) {
           data.bpmn_trace.slice().reverse().forEach(applyBpmnState);
+        }
+        if (data.fraud_surge) applyFraudSurge(data.fraud_surge);
+        if (Array.isArray(data.recent_fraud)) {
+          data.recent_fraud.slice().reverse().forEach(addFraudFeedRow);
+          updateTickerFilterCounts();
+          renderTickerDom();
         }
       })
       .catch(() => {})
@@ -1363,41 +1896,85 @@ def render_live_js() -> str:
         if (!tip) return;
         const rect = canvas.getBoundingClientRect();
         const mx = e.clientX - rect.left;
+        const my = e.clientY - rect.top;
+        let bestFraud = null, bestFDx = 14;
+        for (const fm of plottedFraudMarkers) {
+          const d = Math.hypot(fm.x - mx, fm.y - my);
+          if (d < bestFDx) { bestFDx = d; bestFraud = fm; }
+        }
         let best = null, bestDx = 18;
         for (const bar of plottedBars) {
           const dx = Math.abs(bar.x - mx);
           if (dx < bestDx) { bestDx = dx; best = bar; }
         }
-        if (!best) {
+        if (!best && !bestFraud) {
           tip.style.display = "none";
           return;
         }
-        const p = best.p;
         tip.textContent = "";
-        const h1 = document.createElement("div");
-        h1.className = "mono";
-        h1.style.color = "var(--accent)";
-        h1.style.fontWeight = "700";
-        h1.textContent = `${fmtAxisTime(p.t, tEnd - tStart)} (${activeResolution})`;
-        const h2 = document.createElement("div");
-        h2.textContent = `Txns: ${p.n} · Spend: ${fmtChf(p.spend)}`;
-        const h3 = document.createElement("div");
-        h3.style.color = "var(--muted)";
-        h3.textContent = `FX: ${p.fx} · Stress: ${p.stress} · Rev: ${fmtChf(p.rev)}`;
-        tip.appendChild(h1);
-        tip.appendChild(h2);
-        tip.appendChild(h3);
-        const nearAlert = alertMarkers.find(m => Math.abs(m.t - p.t) <= Math.max(2000, (tEnd - tStart) * 0.02));
-        if (nearAlert) {
-          const h4 = document.createElement("div");
-          h4.style.color = "var(--danger)";
-          h4.style.marginTop = "4px";
-          h4.textContent = `Alert: ${nearAlert.alert_type} (${nearAlert.severity}) · ${nearAlert.account_id}`;
-          tip.appendChild(h4);
+        if (best) {
+          const p = best.p;
+          const h1 = document.createElement("div");
+          h1.className = "mono";
+          h1.style.color = "var(--accent)";
+          h1.style.fontWeight = "700";
+          h1.textContent = `${fmtAxisTime(p.t, tEnd - tStart)} (${activeResolution})`;
+          const h2 = document.createElement("div");
+          h2.textContent = `Txns: ${p.n} · Spend: ${fmtChf(p.spend)}`;
+          const h3 = document.createElement("div");
+          h3.style.color = "var(--muted)";
+          h3.textContent = `FX: ${p.fx} · Stress: ${p.stress} · Rev: ${fmtChf(p.rev)}`;
+          tip.appendChild(h1);
+          tip.appendChild(h2);
+          tip.appendChild(h3);
+          if (Number(p.fraud_count || 0) > 0) {
+            const hf = document.createElement("div");
+            hf.style.color = "#f87171";
+            hf.style.fontWeight = "700";
+            hf.style.marginTop = "3px";
+            const frPct = p.n > 0 ? ((p.fraud_count / p.n) * 100).toFixed(1) + "%" : "0%";
+            hf.textContent = `Fraud: ${p.fraud_count} (${frPct}) · ${fmtChf(p.fraud_chf || 0)}`;
+            tip.appendChild(hf);
+          }
+          const nearAlert = alertMarkers.find(m => Math.abs(m.t - p.t) <= Math.max(2000, (tEnd - tStart) * 0.02));
+          if (nearAlert) {
+            const h4 = document.createElement("div");
+            h4.style.color = "var(--danger)";
+            h4.style.marginTop = "4px";
+            h4.textContent = `Alert: ${nearAlert.alert_type} (${nearAlert.severity}) · ${nearAlert.account_id}`;
+            tip.appendChild(h4);
+          }
+          if (!bestFraud) {
+            const nearFm = plottedFraudMarkers.find(fm => Math.abs(fm.m.t - p.t) <= Math.max(2000, (tEnd - tStart) * 0.02));
+            if (nearFm) bestFraud = nearFm;
+          }
+        }
+        if (bestFraud) {
+          const fm = bestFraud.m;
+          const fHead = document.createElement("div");
+          fHead.style.color = "#f87171";
+          fHead.style.fontWeight = "700";
+          fHead.style.marginTop = best ? "4px" : "0";
+          const sigTxt = fm.fraud_signatures.length
+            ? fm.fraud_signatures.map(s => `${fraudSigLabel(s)} (${s})`).join(", ")
+            : "Fraud Suspect";
+          fHead.textContent = `Fraud Signature: ${sigTxt}`;
+          const fMeta = document.createElement("div");
+          fMeta.className = "mono";
+          fMeta.textContent = `${fm.account_id} · score ${fm.fraud_score.toFixed(2)}` +
+            (fm.amount_chf > 0 ? ` · ${fmtChf(fm.amount_chf)}` : "");
+          tip.appendChild(fHead);
+          tip.appendChild(fMeta);
+          if (fm.drivers && fm.drivers.length) {
+            const fDrv = document.createElement("div");
+            fDrv.style.color = "var(--muted)";
+            fDrv.textContent = "Drivers: " + fm.drivers.join(" · ");
+            tip.appendChild(fDrv);
+          }
         }
         tip.style.display = "block";
         tip.style.left = Math.min(rect.width - 250, Math.max(8, mx + 14)) + "px";
-        tip.style.top = Math.max(8, (e.clientY - rect.top) - 24) + "px";
+        tip.style.top = Math.max(8, my - 24) + "px";
       });
 
       const releasePointer = e => {
@@ -1407,6 +1984,25 @@ def render_live_js() -> str:
       canvas.addEventListener("pointerup", releasePointer);
       canvas.addEventListener("pointercancel", releasePointer);
       canvas.addEventListener("mouseleave", () => { if (tip) tip.style.display = "none"; });
+    }
+
+    // Ticker filter pills (All | Stress | Fraud) + Banner one-click filter
+    document.querySelectorAll("#liveTickerFilters .ticker-filter-btn").forEach(btn => {
+      btn.addEventListener("click", () => {
+        setTickerFilter(btn.dataset.tickerFilter || "all");
+      });
+    });
+
+    const surgeFilterBtn = $("fraudSurgeFilterBtn");
+    if (surgeFilterBtn) {
+      surgeFilterBtn.addEventListener("click", () => {
+        setTickerFilter("fraud");
+        if (typeof setTab === "function") setTab("live", { fromUser: true });
+        const card = $("liveTickerCard");
+        if (card && typeof card.scrollIntoView === "function") {
+          card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        }
+      });
     }
 
     // Ticker pause on hover
@@ -1510,6 +2106,34 @@ def render_live_js() -> str:
       });
     }
 
+    const fraudWaveBtn = $("liveTriggerFraudWaveBtn");
+    if (fraudWaveBtn) {
+      fraudWaveBtn.addEventListener("click", () => {
+        const tok = getAdminToken() || (tokInput ? tokInput.value.trim() : "");
+        const mixSel = $("liveFraudMixSelect");
+        const mix = mixSel ? mixSel.value : "mixed";
+        if (!tok) { setCtrlStatus("Admin token required", true); return; }
+        if (mix !== "mixed" && !ALLOWED_FRAUD_SIGNATURES.includes(mix)) {
+          setCtrlStatus("Invalid fraud signature mix", true);
+          return;
+        }
+        fetch("/api/control/fraud-wave", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Admin-Token": tok },
+          body: JSON.stringify({
+            signature_mix: mix,
+            duration_s: FRAUD_WAVE_DURATION_S,
+            intensity: FRAUD_WAVE_INTENSITY
+          })
+        })
+          .then(r => {
+            if (!r.ok) throw new Error("HTTP " + r.status);
+            setCtrlStatus(`Fraud wave triggered (${mix}, ${FRAUD_WAVE_DURATION_S}s, ${FRAUD_WAVE_INTENSITY}x)`, false);
+          })
+          .catch(err => setCtrlStatus("Fraud wave trigger failed: " + err.message, true));
+      });
+    }
+
     // Visibility, theme, resize, print hooks
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden && liveTabActive) scheduleRender();
@@ -1525,21 +2149,33 @@ def render_live_js() -> str:
     }).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
   }
 
+  function hoistFraudSurgeBanner() {
+    const banner = $("fraudSurgeBanner");
+    if (!banner) return;
+    const mainEl = (typeof banner.closest === "function" && banner.closest("main")) || document.querySelector("main");
+    if (mainEl && mainEl.firstChild !== banner) {
+      mainEl.insertBefore(banner, mainEl.firstChild);
+    }
+  }
+
   function enableLiveTab() {
     if (liveEnabled) return;
     liveEnabled = true;
+    hoistFraudSurgeBanner();
     const tabBtn = $("tab-live");
     if (tabBtn) tabBtn.hidden = false;
-    const dot = $("liveTabDot");
-    if (dot) dot.className = "live-dot";
+    syncTabDotState();
     const panel = $("panel-live");
     if (panel) panel.classList.add("live-enabled");
     bindLiveInteractions();
+    bootstrapLiveSession();
     const reqTab = window.__requestedInitialTab;
     if (!window.__userPickedTab && (!reqTab || reqTab === "live")) {
       setTab("live", { updateUrl: true, replaceUrl: true });
     }
   }
+
+  hoistFraudSurgeBanner();
 
   window.__onLiveTabToggle = function onLiveTabToggle(isLive) {
     liveTabActive = !!isLive;
@@ -1567,4 +2203,7 @@ def render_live_js() -> str:
 """
         .replace("__ALLOWED_SCENARIOS__", scenarios_json)
         .replace("__BPMN_NODES__", bpmn_nodes_json)
+        .replace("__ALLOWED_FRAUD_SIGNATURES__", fraud_sigs_json)
+        .replace("__ALLOWED_SURGE_STATES__", surge_states_json)
+        .replace("__FRAUD_SIG_LABELS__", fraud_labels_json)
     )
