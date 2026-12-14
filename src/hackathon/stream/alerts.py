@@ -4,18 +4,25 @@ from __future__ import annotations
 
 import math
 import threading
+import time
 from collections.abc import Sequence
 
 import numpy as np
 
-from hackathon.live_contracts import AlertCaseEvent, PortfolioSnapshotEvent
+from hackathon.live_contracts import (
+    AlertCaseEvent,
+    FraudSurgeEvent,
+    PortfolioSnapshotEvent,
+)
 from hackathon.store.protocol import EventStore
+from hackathon.stream.fraud import FraudBatchResult
 from hackathon.stream.scorer import STRESS_PAYMENT_CLASSES, SlowRefitResult
 
 # Documented operational fallback (SPEC.md [STREAM-1]) when < 3 baseline JSD windows exist.
 DEFAULT_JSD_THRESHOLD: float = 0.05
 _JSD_STD_FLOOR: float = 0.01
 _PORTFOLIO_ACCOUNT_ID: str = "PORTFOLIO"
+_SURGE_STATE_RANK: dict[str, int] = {"NORMAL": 0, "ELEVATED": 1, "SURGE": 2}
 
 
 def derive_jsd_threshold(baseline_jsd_samples: Sequence[float] | None = None) -> float:
@@ -68,6 +75,10 @@ def _severity_and_action(
         return sev, "Initiate early-intervention credit outreach and limit watch"
     if alert_type == "SILENT_ATTRITION":
         return "MEDIUM", "Trigger retention engagement campaign for declining spend"
+    if alert_type == "FRAUD_SIGNATURE":
+        return "HIGH", "Card Block & Fraud Ops Verification"
+    if alert_type == "FRAUD_SURGE":
+        return "CRITICAL", "Activate Fraud War Room & Portfolio Rule Tightening"
     # DRIFT_SPIKE
     sev = "CRITICAL" if jsd_val >= 2.0 * jsd_threshold else "HIGH"
     return sev, "Trigger portfolio drift triage and model recalibration review"
@@ -106,6 +117,7 @@ class AlertDetector:
         self._lock = threading.RLock()
         self._active_states: set[tuple[str, str]] = set()
         self._last_emitted_ms: dict[tuple[str, str], int] = {}
+        self._last_surge_state: str = "NORMAL"
         self._case_seq = 0
 
     @property
@@ -259,6 +271,100 @@ class AlertDetector:
         drift_alert = self.evaluate_snapshot(result.snapshot)
         if drift_alert is not None:
             emitted.append(drift_alert)
+
+        if store is not None and emitted:
+            store.save_alerts(emitted)
+        return emitted
+
+    def evaluate_fraud(
+        self,
+        batch_result: FraudBatchResult | None = None,
+        surge_event: FraudSurgeEvent | None = None,
+        now_ms: int | None = None,
+        *,
+        store: EventStore | None = None,
+    ) -> list[AlertCaseEvent]:
+        """Emit cooldown-deduped FRAUD_SIGNATURE and transition-only FRAUD_SURGE alerts."""
+        if now_ms is not None:
+            eff_now_ms = int(now_ms)
+        elif surge_event is not None:
+            eff_now_ms = surge_event.ts_ms
+        elif batch_result is not None and batch_result.detections:
+            eff_now_ms = max(d.ts_ms for d in batch_result.detections)
+        else:
+            eff_now_ms = int(time.time() * 1000)
+
+        emitted: list[AlertCaseEvent] = []
+
+        if batch_result is not None:
+            for det in batch_result.detections:
+                dedup_key = (det.account_id, f"FRAUD_SIGNATURE:{det.primary_signature}")
+                with self._lock:
+                    last_ms = self._last_emitted_ms.get(dedup_key)
+                    if last_ms is not None and (eff_now_ms - last_ms) < self._cooldown_ms:
+                        continue
+                    self._last_emitted_ms[dedup_key] = eff_now_ms
+                    self._case_seq += 1
+                    case_id = f"case-{eff_now_ms}-{self._case_seq:04d}"
+
+                sev = "CRITICAL" if (det.fraud_score >= 0.85 or len(det.signatures) >= 2) else "HIGH"
+                drivers = (
+                    list(det.drivers)
+                    if det.drivers
+                    else [
+                        f"primary_signature={det.primary_signature}",
+                        f"fraud_score={det.fraud_score:.3f}",
+                    ]
+                )
+                emitted.append(
+                    AlertCaseEvent(
+                        case_id=case_id,
+                        ts_ms=eff_now_ms,
+                        account_id=det.account_id,
+                        alert_type="FRAUD_SIGNATURE",
+                        severity=sev,
+                        recommended_action="Card Block & Fraud Ops Verification",
+                        drivers=drivers,
+                    )
+                )
+
+        if surge_event is not None:
+            emit_surge_case_id: str | None = None
+            curr_state = surge_event.state
+            with self._lock:
+                prev_state = self._last_surge_state
+                self._last_surge_state = curr_state
+                if (
+                    curr_state in {"ELEVATED", "SURGE"}
+                    and _SURGE_STATE_RANK[curr_state] > _SURGE_STATE_RANK[prev_state]
+                ):
+                    surge_key = (_PORTFOLIO_ACCOUNT_ID, f"FRAUD_SURGE:{curr_state}")
+                    last_ms = self._last_emitted_ms.get(surge_key)
+                    if last_ms is None or (eff_now_ms - last_ms) >= self._cooldown_ms:
+                        self._last_emitted_ms[surge_key] = eff_now_ms
+                        self._case_seq += 1
+                        emit_surge_case_id = f"case-{eff_now_ms}-{self._case_seq:04d}"
+
+            if emit_surge_case_id is not None:
+                sev = "CRITICAL" if curr_state == "SURGE" else "HIGH"
+                surge_drivers = [
+                    f"state={curr_state}",
+                    f"rate={surge_event.current_fraud_rate:.4f} ({surge_event.rate_ratio:.1f}x baseline)",
+                    f"ewma={surge_event.ewma_rate:.4f} (ucl_crit={surge_event.ucl_crit:.4f})",
+                    f"cusum={surge_event.cusum_stat:.4f}/{surge_event.cusum_threshold:.4f}",
+                    f"dominant={surge_event.dominant_signature or 'NONE'}",
+                ]
+                emitted.append(
+                    AlertCaseEvent(
+                        case_id=emit_surge_case_id,
+                        ts_ms=eff_now_ms,
+                        account_id=_PORTFOLIO_ACCOUNT_ID,
+                        alert_type="FRAUD_SURGE",
+                        severity=sev,
+                        recommended_action="Activate Fraud War Room & Portfolio Rule Tightening",
+                        drivers=surge_drivers,
+                    )
+                )
 
         if store is not None and emitted:
             store.save_alerts(emitted)
