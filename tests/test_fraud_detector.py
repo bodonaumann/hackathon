@@ -1229,10 +1229,13 @@ def test_live_2hz_baseline_120_accounts_stays_normal_and_wave_stop_recovers() ->
 
     benign_total = 0
     benign_fp = 0
-    for _ in range(900):  # 7.5 minutes at 2Hz (1 event per tick like _demo_loop)
+    surged_in_baseline = 0
+    for _ in range(1800):  # 15 full minutes unattended at 2Hz (1 event per tick like _demo_loop)
         batch = gen.next_batch(1)
         res = det.score_batch(batch)
         mon.record_batch(res, now_ms=batch[-1].ts_ms)
+        if mon.state == "SURGE":
+            surged_in_baseline += 1
         labels = gen.last_truth_labels()
         for ev in res.events:
             if not labels.get(ev.event_id, {}).get("is_fraud_truth"):
@@ -1241,7 +1244,8 @@ def test_live_2hz_baseline_120_accounts_stays_normal_and_wave_stop_recovers() ->
                     benign_fp += 1
 
     fpr = benign_fp / max(1, benign_total)
-    assert fpr <= 0.01, f"Live 2Hz baseline benign FPR too high: {fpr:.4f} ({benign_fp}/{benign_total})"
+    assert fpr <= 0.005, f"Live 2Hz baseline benign FPR too high: {fpr:.4f} ({benign_fp}/{benign_total})"
+    assert surged_in_baseline == 0, f"Baseline falsely surged on {surged_in_baseline}/1800 ticks!"
     assert mon.state == "NORMAL", f"Baseline drifted into {mon.state}"
 
     # Inject live wave -> must escalate to SURGE within <= 20s simulated (40 ticks)

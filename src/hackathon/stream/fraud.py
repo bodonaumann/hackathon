@@ -206,6 +206,7 @@ class _AccountFraudState:
     first_risk_ts_ms: int | None = None
     wakeup_ts_ms: int | None = None
     credit_limit_chf: float = 0.0
+    first_ts_ms: int | None = None
     last_ts_ms: int | None = None
     win10m_start_ts_ms: int | None = None
     win10m_count: int = 0
@@ -371,14 +372,14 @@ class FraudSignatureDetector:
         if len(self._portfolio_spend_10m) >= 20:
             active_accts = len({aid for _, aid in self._portfolio_spend_10m})
             if active_accts >= 5:
-                # Account for heterogeneous customer activity (~1.35x upper-tier mean) during cold start.
-                lam = (len(self._portfolio_spend_10m) / float(active_accts)) * 1.35
+                # Account for heterogeneous customer activity (~1.65x upper-tier mean) during cold start.
+                lam = (len(self._portfolio_spend_10m) / float(active_accts)) * 1.65
                 cold_fence = max(4.0, lam + 4.5 * math.sqrt(lam))
                 return max(completed_fence, cold_fence)
         return completed_fence
 
     def _effective_rapid_swipe_ms_locked(self) -> float:
-        if len(self._portfolio_gaps_ms) >= 20:
+        if len(self._portfolio_gaps_ms) >= 12:
             med_gap = float(statistics.median(self._portfolio_gaps_ms))
             if med_gap > 0.0:
                 return max(2_000.0, min(float(_RAPID_SWIPE_MS), 0.10 * med_gap))
@@ -496,7 +497,11 @@ class FraudSignatureDetector:
 
         q05_port = self._q05_cache if len(self._portfolio_amounts) >= 10 else 0.0
         q90_port = self._q90_cache if len(self._portfolio_amounts) >= 10 else 0.0
-        limit_probe_cap = 0.005 * st.credit_limit_chf if st.credit_limit_chf > 0.0 else 0.0
+        # Restrict credit-limit probe cap to card-not-present (online) probes so affluent CHF 200 POS meals
+        # are never misclassified as micro-probes; card-present probes still qualify via portfolio Q05.
+        limit_probe_cap = (
+            0.004 * st.credit_limit_chf if (not card_present and st.credit_limit_chf > 0.0) else 0.0
+        )
         probe_cap = max(q05_port, limit_probe_cap)
         is_probe = probe_cap > 0.0 and amt <= probe_cap
 
@@ -523,13 +528,14 @@ class FraudSignatureDetector:
         drivers: dict[str, str] = {}
 
         # --- Monitor 1: CARD_TESTING_LADDER ---
-        if probe_cap > 0.0 and amt > probe_cap and st.history:
+        if not is_probe and st.history:
             probes_30m = sorted(
                 (
                     p
                     for p in st.history
                     if 0 <= (ts_ms - p.ts_ms) <= _THIRTY_MIN_MS
                     and p.is_probe
+                    and bool(p.mcc)
                     and not (p.card_present and p.mcc == "4111")
                 ),
                 key=lambda p: p.ts_ms,
@@ -542,7 +548,7 @@ class FraudSignatureDetector:
                 if len(cluster) >= 3 and len(cluster) > len(best_cluster):
                     best_cluster = cluster
             if len(best_cluster) >= 3:
-                probe_ref = float(statistics.median(p.amount_chf for p in best_cluster))
+                probe_ref = float(max(p.amount_chf for p in best_cluster))
                 if probe_ref > 0.0:
                     jump = amt / probe_ref
                     elevated_cashout = (
@@ -555,7 +561,7 @@ class FraudSignatureDetector:
                         )
                         evidence["CARD_TESTING_LADDER"] = e1
                         drivers["CARD_TESTING_LADDER"] = (
-                            f"CARD_TESTING_LADDER: {len(best_cluster)} micro-probes <= CHF {probe_cap:.2f} "
+                            f"CARD_TESTING_LADDER: {len(best_cluster)} micro-probes <= CHF {probe_ref:.2f} "
                             f"in 10m followed by {jump:.1f}x jump to CHF {amt:.2f}"
                         )
 
@@ -647,15 +653,26 @@ class FraudSignatureDetector:
         everyday_prior = (
             st.pre_risk_everyday_only if st.first_risk_ts_ms is not None else st.everyday_only
         )
+        acct_span_ms = (
+            (st.last_ts_ms - st.first_ts_ms)
+            if (st.first_ts_ms is not None and st.last_ts_ms is not None)
+            else 0
+        )
         is_domestic_peer = (
             persona == "EVERYDAY_DOMESTIC"
             or (persona is None and seg == "DINING_EVERYDAY")
-            or (persona is None and seg is None and st.txn_count >= 6 and everyday_prior)
+            or (
+                persona is None
+                and seg is None
+                and everyday_prior
+                and st.txn_count >= 6
+                and acct_span_ms >= _ONE_DAY_MS
+            )
         )
         if is_domestic_peer and is_high_risk and st.txn_count >= 5 and st.ewma_amount > 0.0:
-            # Verify account had zero prior FX/gambling/cash before the current 24h break window.
+            # Verify account had zero prior high-risk txns before the current 20m break window.
             had_prior_baseline_risk = (
-                st.first_risk_ts_ms is not None and (ts_ms - st.first_risk_ts_ms) > _ONE_DAY_MS
+                st.first_risk_ts_ms is not None and (ts_ms - st.first_risk_ts_ms) > _TWENTY_MIN_MS
             )
             if not had_prior_baseline_risk:
                 ref_ewma = st.pre_risk_ewma if st.pre_risk_ewma > 0.0 else st.ewma_amount
@@ -663,7 +680,7 @@ class FraudSignatureDetector:
                     prior_liq_high = sum(
                         1
                         for p in st.history
-                        if 0 <= (ts_ms - p.ts_ms) <= _ONE_DAY_MS
+                        if 0 <= (ts_ms - p.ts_ms) <= _TWENTY_MIN_MS
                         and p.is_high_risk
                         and p.amount_chf >= 3.0 * ref_ewma
                     )
@@ -780,9 +797,11 @@ class FraudSignatureDetector:
         if gap_ms is not None:
             st.recent_gaps_ms.append(gap_ms)
             st.ewma_gap_ms = gap_ms if st.ewma_gap_ms == 0.0 else (0.2 * gap_ms + 0.8 * st.ewma_gap_ms)
-            if gap_ms > 0.0:
+            if gap_ms > 0.0 and not is_suspect:
                 self._portfolio_gaps_ms.append(gap_ms)
 
+        if st.first_ts_ms is None:
+            st.first_ts_ms = ts_ms
         st.last_ts_ms = ts_ms if st.last_ts_ms is None else max(st.last_ts_ms, ts_ms)
         st.txn_count += 1
         if is_high_risk or (country not in {"", "CHE"}) or (ev.mcc_group not in _EVERYDAY_MCC_GROUPS):
@@ -1092,6 +1111,7 @@ class FraudSurgeMonitor:
         window_fraud_chf: float,
         signature_counts: Mapping[str, int] | None,
         force_emit: bool,
+        cusum_weight: float = 1.0,
     ) -> FraudSurgeEvent | None:
         w_txns = max(0, int(window_txns))
         w_fraud = min(w_txns, max(0, int(window_fraud_txns)))
@@ -1104,10 +1124,10 @@ class FraudSurgeMonitor:
         raw_ewma = self._lambda * r_spc + (1.0 - self._lambda) * self._ewma_rate
         self._ewma_rate = min(1.0, max(self._mu0, raw_ewma))
 
-        # Page's One-Sided CUSUM: S_t = max(0, S_{t-1} + (r_spc - mu_0 - 0.5*sigma_0)).
+        # Page's One-Sided CUSUM scaled by effective independent-step weight (prevents overlap inflation).
         self._cusum_stat = max(
             0.0,
-            self._cusum_stat + (r_spc - self._mu0 - self._cusum_slack_k * self._sigma0),
+            self._cusum_stat + cusum_weight * (r_spc - self._mu0 - self._cusum_slack_k * self._sigma0),
         )
 
         prev_state = self._state
@@ -1284,7 +1304,13 @@ class FraudSurgeMonitor:
             if not (force_emit or step_due):
                 return None
 
+            prev_step = self._last_step_ts_ms
             self._last_step_ts_ms = step_clock
+            if is_bulk:
+                cusum_w = 1.0
+            else:
+                dt_ms = (step_clock - prev_step) if prev_step is not None else self._step_interval_ms
+                cusum_w = min(1.0, max(0.0, dt_ms / 30_000.0))
             return self._step_spc_locked(
                 ts_ms=eff_now,
                 window_txns=self._rolling_txns,
@@ -1292,6 +1318,7 @@ class FraudSurgeMonitor:
                 window_fraud_chf=self._rolling_fraud_chf,
                 signature_counts=self._rolling_sig_counts,
                 force_emit=force_emit,
+                cusum_weight=cusum_w,
             )
 
     def current_status(self, ts_ms: int | None = None) -> FraudSurgeEvent:

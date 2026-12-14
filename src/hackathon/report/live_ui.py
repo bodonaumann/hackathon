@@ -1140,9 +1140,15 @@ def render_live_js() -> str:
       acct.textContent = String(ev.account_id || "");
       left.appendChild(acct);
       const flags = (isFraud ? " [FRAUD]" : "") + (ev.is_stress ? " [STRESS]" : "") + (ev.is_fx ? " [FX]" : "");
-      const mccDisp = (ev.payload && ev.payload.mcc) ? String(ev.payload.mcc) : String(ev.mcc_group || "");
+      const rawMcc = (ev.payload && ev.payload.mcc) ? String(ev.payload.mcc).trim() : "";
+      const semLbl = (ev.payload && ev.payload.txn_semantic)
+        ? String(ev.payload.txn_semantic).replace(/_/g, " ")
+        : String(ev.txn_role || "").replace(/_/g, " ");
+      const catDisp = rawMcc && rawMcc.toUpperCase() !== "UNKNOWN"
+        ? `MCC ${rawMcc}`
+        : (semLbl || `MCC ${String(ev.mcc_group || "")}`);
       const cityDisp = (ev.payload && ev.payload.merchant_city) ? ` · ${String(ev.payload.merchant_city)}` : "";
-      const desc = ` · MCC ${mccDisp}${cityDisp}${flags}`;
+      const desc = ` · ${catDisp}${cityDisp}${flags}`;
       left.appendChild(document.createTextNode(desc));
       if (isFraud || ev.is_stress) left.style.color = "var(--danger)";
 
