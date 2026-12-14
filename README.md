@@ -26,7 +26,15 @@ uv run ruff check src tests
   bash ci/contract.sh ci-heavy                 # + 5-scenario 250-account round-trip
   bash ~/ci-lib/gate/gate.sh ci-light          # local ci-lib verdict runner (ci/gate-verdict.json)
   ```
-- **Production classifier CLI (Phase 3):** `uv run hackathon-classify --in <dataset_dir_or_zip> --out <output_dir>`
+- **Production classifier CLI:**
+  ```bash
+  uv run hackathon-classify --in <dataset_dir_or_zip> --out <output_dir>
+  ```
+  Writes `classifications.csv`, `segment_profiles.csv`, `diagnostics.json`, and executive `summary.md`.
+- **Blind multi-world benchmark:**
+  ```bash
+  uv run python -m hackathon.eval.benchmark
+  ```
 
 ## Documentation Contract
 

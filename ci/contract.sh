@@ -31,6 +31,7 @@ for sc in ('baseline','recession-stress','affluent-fx-skew','prod-dirty-noise','
     ;;
   ci-nightly)
     bash ci/contract.sh ci-heavy
+    "$UV" run python -m hackathon.eval.benchmark
     ;;
   *)
     echo "usage: bash ci/contract.sh ci-light|ci-heavy|ci-nightly" >&2
