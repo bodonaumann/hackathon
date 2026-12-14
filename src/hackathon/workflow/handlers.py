@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import re
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from hackathon.live_contracts import AlertCaseEvent, BpmnStateEvent
+from hackathon.live_contracts import ALLOWED_FRAUD_SIGNATURES, AlertCaseEvent, BpmnStateEvent
 
 PROCESS_ID: str = "portfolioMonitor"
 GATEWAY_ID: str = "alert_or_drift_gate"
@@ -21,13 +22,40 @@ _TASK_NAMES: dict[str, str] = {
     "triage_alerts": "Triage Alerts",
 }
 
+_ACTION_CARD_FREEZE: str = "Temporary Card Freeze + 3DS Step-Up & SMS Verification"
+_ACTION_ANALYST_HOLD: str = "Real-Time Hold & Fraud Analyst Queue"
+_ACTION_SOC_WAVE: str = "SOC Fraud Wave Escalation & Rule Tightening"
+
 ALERT_ACTION_MAP: dict[str, str] = {
     "HIDDEN_RISK": "Credit Limit & Direct-Debit Review",
     "REVOLVER": "Credit Limit & Direct-Debit Review",
     "EMERGING_STRESS": "Early-Warning Outreach",
     "SILENT_ATTRITION": "Retention Offer",
     "DRIFT_SPIKE": "Portfolio Risk Committee Escalation",
+    "FRAUD_SIGNATURE": _ACTION_ANALYST_HOLD,
+    "FRAUD_SURGE": _ACTION_SOC_WAVE,
 }
+
+FRAUD_SIGNATURE_ACTION_MAP: dict[str, str] = {
+    "CARD_TESTING_LADDER": _ACTION_CARD_FREEZE,
+    "IMPOSSIBLE_TRAVEL": _ACTION_CARD_FREEZE,
+    "DORMANT_ATO": _ACTION_CARD_FREEZE,
+    "SPLIT_TICKET_STRUCTURING": _ACTION_CARD_FREEZE,
+    "VELOCITY_BURST": _ACTION_ANALYST_HOLD,
+    "PEER_CHANNEL_BREAK": _ACTION_ANALYST_HOLD,
+    "BIN_MERCHANT_WAVE": _ACTION_SOC_WAVE,
+    "FRAUD_SURGE": _ACTION_SOC_WAVE,
+}
+
+_FRAUD_ACTION_PRIORITY: dict[str, int] = {
+    _ACTION_ANALYST_HOLD: 1,
+    _ACTION_CARD_FREEZE: 2,
+    _ACTION_SOC_WAVE: 3,
+}
+
+_FRAUD_SIGNATURE_RE = re.compile(
+    r"(?<![A-Z0-9_])(" + "|".join((*ALLOWED_FRAUD_SIGNATURES, "FRAUD_SURGE")) + r")(?![A-Z0-9_])"
+)
 
 _REDACTED_KEYS: frozenset[str] = frozenset({"internalToken", "internal_token", "password", "token"})
 
@@ -50,6 +78,66 @@ def map_alert_action(alert_type: str) -> str:
     return ALERT_ACTION_MAP[alert_type]
 
 
+def map_fraud_signature_action(signature: str) -> str:
+    """Return the deterministic banking fraud action for a fraud signature or FRAUD_SURGE."""
+    if not isinstance(signature, str) or signature not in FRAUD_SIGNATURE_ACTION_MAP:
+        raise ValueError(
+            f"signature must be one of {tuple(FRAUD_SIGNATURE_ACTION_MAP.keys())}, "
+            f"got {signature!r}"
+        )
+    return FRAUD_SIGNATURE_ACTION_MAP[signature]
+
+
+def _extract_fraud_signatures(
+    drivers: Sequence[str],
+    raw: Mapping[str, Any] | None = None,
+) -> list[str]:
+    """Extract canonical fraud signature tokens from alert metadata and driver strings."""
+    found: list[str] = []
+
+    def _collect(val: Any) -> None:
+        if isinstance(val, str):
+            found.extend(m.group(1) for m in _FRAUD_SIGNATURE_RE.finditer(val.upper()))
+        elif isinstance(val, (list, tuple)):
+            for item in val:
+                _collect(item)
+
+    if raw is not None:
+        for key in ("fraud_signature", "signature", "dominant_signature", "fraud_signatures"):
+            if key in raw:
+                _collect(raw[key])
+        meta = raw.get("metadata")
+        if isinstance(meta, Mapping):
+            for key in ("fraud_signature", "signature", "dominant_signature", "fraud_signatures"):
+                if key in meta:
+                    _collect(meta[key])
+
+    for drv in drivers:
+        _collect(drv)
+
+    return found
+
+
+def _resolve_triage_action(
+    alert_type: str,
+    drivers: Sequence[str],
+    raw: Mapping[str, Any] | None = None,
+) -> str:
+    """Resolve deterministic banking action, specializing FRAUD_SIGNATURE by signature."""
+    base_action = map_alert_action(alert_type)
+    if alert_type != "FRAUD_SIGNATURE":
+        return base_action
+
+    sigs = _extract_fraud_signatures(drivers, raw)
+    if not sigs:
+        return base_action
+
+    return max(
+        (map_fraud_signature_action(sig) for sig in sigs),
+        key=lambda act: _FRAUD_ACTION_PRIORITY[act],
+    )
+
+
 def triage_alert_cases(
     alerts: Sequence[AlertCaseEvent | Mapping[str, Any]],
     *,
@@ -60,7 +148,7 @@ def triage_alert_cases(
     triaged: list[AlertCaseEvent] = []
     for raw in alerts:
         if isinstance(raw, AlertCaseEvent):
-            action = map_alert_action(raw.alert_type)
+            action = _resolve_triage_action(raw.alert_type, raw.drivers)
             triaged.append(
                 AlertCaseEvent(
                     case_id=raw.case_id,
@@ -74,7 +162,8 @@ def triage_alert_cases(
             )
         elif isinstance(raw, Mapping):
             alert_type = str(raw.get("alert_type", ""))
-            action = map_alert_action(alert_type)
+            drivers = list(raw["drivers"])
+            action = _resolve_triage_action(alert_type, drivers, raw)
             triaged.append(
                 AlertCaseEvent(
                     case_id=str(raw["case_id"]),
@@ -83,7 +172,7 @@ def triage_alert_cases(
                     alert_type=alert_type,
                     severity=str(raw["severity"]),
                     recommended_action=action,
-                    drivers=list(raw["drivers"]),
+                    drivers=drivers,
                 )
             )
         else:
@@ -235,6 +324,7 @@ class BpmnTaskHandlers:
         def _exec(p: Mapping[str, Any]) -> dict[str, Any]:
             res = dict(self._delegate.validate_drift(p))
             res["driftSpike"] = bool(res.get("driftSpike", res.get("drift_spike", False)))
+            res["fraudSurge"] = bool(res.get("fraudSurge", res.get("fraud_surge", False)))
             res["jsdValue"] = float(res.get("jsdValue", res.get("jsd_vs_baseline", 0.0)))
             res["statementMathOkRate"] = float(
                 res.get("statementMathOkRate", res.get("statement_math_ok_rate", 1.0))

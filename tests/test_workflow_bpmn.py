@@ -17,7 +17,12 @@ from typing import Any
 import httpx
 import pytest
 
-from hackathon.live_contracts import ALLOWED_ALERT_TYPES, AlertCaseEvent, BpmnStateEvent
+from hackathon.live_contracts import (
+    ALLOWED_ALERT_TYPES,
+    ALLOWED_FRAUD_SIGNATURES,
+    AlertCaseEvent,
+    BpmnStateEvent,
+)
 from hackathon.workflow import (
     ALERT_ACTION_MAP,
     DEFAULT_BPMN_PATH,
@@ -31,6 +36,7 @@ from hackathon.workflow import (
     map_alert_action,
     triage_alert_cases,
 )
+from hackathon.workflow.handlers import map_fraud_signature_action
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BPMN_NS = "http://www.omg.org/spec/BPMN/20100524/MODEL"
@@ -101,6 +107,25 @@ def test_bpmn_xml_structure_tasks_headers_and_gateway_juel() -> None:
     assert start_ids == ["startMonitor"]
     assert set(end_ids) == {"endNormal", "endAlert"}
 
+    # Canonical 9 node IDs preserved for Live Monitor BPMN SVG compatibility
+    canonical_node_ids = {
+        "startMonitor",
+        "gather_window",
+        "validate_and_drift",
+        "reclassify_portfolio",
+        "alert_or_drift_gate",
+        "publish_snapshot",
+        "triage_alerts",
+        "endNormal",
+        "endAlert",
+    }
+    actual_node_ids = {
+        el.attrib["id"]
+        for tag in ("bpmn:startEvent", "bpmn:serviceTask", "bpmn:exclusiveGateway", "bpmn:endEvent")
+        for el in process.findall(tag, NS)
+    }
+    assert actual_node_ids == canonical_node_ids
+
     # Exact 5 built-in Flowable HTTP service tasks (zero custom Java classes)
     expected_endpoints = {
         "gather_window": "${apiBaseUrl}/internal/bpmn/gather",
@@ -139,6 +164,12 @@ def test_bpmn_xml_structure_tasks_headers_and_gateway_juel() -> None:
         el.attrib.get("event") == "end" and "driftSpike" in el.attrib.get("expression", "")
         for el in validate_listeners
     )
+    assert any(
+        el.attrib.get("event") == "end"
+        and el.attrib.get("expression")
+        == "${execution.setVariable('fraudSurge', validateDriftResult.path('fraudSurge').asBoolean(false))}"
+        for el in validate_listeners
+    )
     reclassify_listeners = service_tasks["reclassify_portfolio"].findall(
         "bpmn:extensionElements/flowable:executionListener", NS
     )
@@ -175,7 +206,9 @@ def test_bpmn_xml_structure_tasks_headers_and_gateway_juel() -> None:
     cond = alert_flow.find("bpmn:conditionExpression", NS)
     assert cond is not None
     assert cond.attrib.get(f"{{{XSI_NS}}}type") == "tFormalExpression"
-    assert (cond.text or "").strip() == "${driftSpike == true || newAlertCount > 0}"
+    assert (cond.text or "").strip() == (
+        "${driftSpike == true || newAlertCount > 0 || fraudSurge == true}"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -310,6 +343,7 @@ def test_flowable_client_health_deploy_start_and_trace() -> None:
     assert vars_by_name["trigger"]["value"] == "jsd_spike"
     assert vars_by_name["scenario"]["value"] == "abrupt-drift"
     assert vars_by_name["driftSpike"] == {"name": "driftSpike", "type": "boolean", "value": False}
+    assert vars_by_name["fraudSurge"] == {"name": "fraudSurge", "type": "boolean", "value": False}
     assert vars_by_name["newAlertCount"] == {
         "name": "newAlertCount",
         "type": "integer",
@@ -365,6 +399,31 @@ def test_flowable_client_error_timeout_and_no_secret_leakage() -> None:
     asyncio.run(_run())
 
 
+def test_flowable_client_start_process_fraud_surge_override() -> None:
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(201, json={"id": "proc-inst-fraud-1"})
+
+    async def _run() -> str:
+        async with FlowableClient(
+            "http://flowable:8080/flowable-rest",
+            transport=httpx.MockTransport(handler),
+        ) as client:
+            return await client.start_process(
+                api_base_url="http://api:8000",
+                internal_token="tok",
+                trigger="fraud_surge",
+                scenario="fraud-wave",
+                variables={"fraudSurge": True},
+            )
+
+    assert asyncio.run(_run()) == "proc-inst-fraud-1"
+    vars_by_name = {v["name"]: v for v in captured[0]["variables"]}
+    assert vars_by_name["fraudSurge"] == {"name": "fraudSurge", "type": "boolean", "value": True}
+
+
 def test_flowable_client_input_validation() -> None:
     with pytest.raises(ValueError):
         FlowableClient("")
@@ -390,6 +449,8 @@ def test_alert_action_map_exact_banking_actions_and_unknown_rejection() -> None:
         "EMERGING_STRESS": "Early-Warning Outreach",
         "SILENT_ATTRITION": "Retention Offer",
         "DRIFT_SPIKE": "Portfolio Risk Committee Escalation",
+        "FRAUD_SIGNATURE": "Real-Time Hold & Fraud Analyst Queue",
+        "FRAUD_SURGE": "SOC Fraud Wave Escalation & Rule Tightening",
     }
     assert set(ALERT_ACTION_MAP.keys()) == set(ALLOWED_ALERT_TYPES)
     assert ALERT_ACTION_MAP == expected
@@ -398,6 +459,134 @@ def test_alert_action_map_exact_banking_actions_and_unknown_rejection() -> None:
 
     with pytest.raises(ValueError):
         map_alert_action("UNKNOWN_ALERT")
+
+
+def test_map_fraud_signature_action_all_seven_signatures_and_surge() -> None:
+    expected = {
+        "CARD_TESTING_LADDER": "Temporary Card Freeze + 3DS Step-Up & SMS Verification",
+        "IMPOSSIBLE_TRAVEL": "Temporary Card Freeze + 3DS Step-Up & SMS Verification",
+        "DORMANT_ATO": "Temporary Card Freeze + 3DS Step-Up & SMS Verification",
+        "SPLIT_TICKET_STRUCTURING": "Temporary Card Freeze + 3DS Step-Up & SMS Verification",
+        "VELOCITY_BURST": "Real-Time Hold & Fraud Analyst Queue",
+        "PEER_CHANNEL_BREAK": "Real-Time Hold & Fraud Analyst Queue",
+        "BIN_MERCHANT_WAVE": "SOC Fraud Wave Escalation & Rule Tightening",
+        "FRAUD_SURGE": "SOC Fraud Wave Escalation & Rule Tightening",
+    }
+    assert set(ALLOWED_FRAUD_SIGNATURES).issubset(expected.keys())
+    for sig, action in expected.items():
+        assert map_fraud_signature_action(sig) == action
+
+    with pytest.raises(ValueError):
+        map_fraud_signature_action("UNKNOWN_SIGNATURE")
+
+
+def test_triage_alert_cases_resolves_fraud_signatures_and_preserves_risk_actions() -> None:
+    raw_alerts: list[AlertCaseEvent | dict[str, Any]] = [
+        # All 7 signatures via drivers / metadata
+        {
+            "case_id": "fraud-1",
+            "account_id": "ACC-1001",
+            "alert_type": "FRAUD_SIGNATURE",
+            "severity": "CRITICAL",
+            "drivers": ["CARD_TESTING_LADDER(3 small probes -> 1200 CHF)"],
+        },
+        AlertCaseEvent(
+            case_id="fraud-2",
+            ts_ms=1_780_000_000_100,
+            account_id="ACC-1002",
+            alert_type="FRAUD_SIGNATURE",
+            severity="CRITICAL",
+            recommended_action="placeholder",
+            drivers=["signature=IMPOSSIBLE_TRAVEL", "distance_km=950"],
+        ),
+        {
+            "case_id": "fraud-3",
+            "account_id": "ACC-1003",
+            "alert_type": "FRAUD_SIGNATURE",
+            "severity": "HIGH",
+            "metadata": {"fraud_signature": "DORMANT_ATO"},
+            "drivers": ["dormant_days=120"],
+        },
+        {
+            "case_id": "fraud-4",
+            "account_id": "ACC-1004",
+            "alert_type": "FRAUD_SIGNATURE",
+            "severity": "HIGH",
+            "signature": "SPLIT_TICKET_STRUCTURING",
+            "drivers": ["split_count=4"],
+        },
+        AlertCaseEvent(
+            case_id="fraud-5",
+            ts_ms=1_780_000_000_200,
+            account_id="ACC-1005",
+            alert_type="FRAUD_SIGNATURE",
+            severity="HIGH",
+            recommended_action="placeholder",
+            drivers=["VELOCITY_BURST: 8 txns / 60s"],
+        ),
+        {
+            "case_id": "fraud-6",
+            "account_id": "ACC-1006",
+            "alert_type": "FRAUD_SIGNATURE",
+            "severity": "MEDIUM",
+            "drivers": ["PEER_CHANNEL_BREAK"],
+        },
+        {
+            "case_id": "fraud-7",
+            "account_id": "ACC-1007",
+            "alert_type": "FRAUD_SIGNATURE",
+            "severity": "CRITICAL",
+            "drivers": ["BIN_MERCHANT_WAVE(merchant=M-99)"],
+        },
+        # Multi-signature alert escalates to highest-severity action
+        {
+            "case_id": "fraud-multi",
+            "account_id": "ACC-1008",
+            "alert_type": "FRAUD_SIGNATURE",
+            "severity": "CRITICAL",
+            "drivers": ["VELOCITY_BURST(5/min)", "CARD_TESTING_LADDER(probe)"],
+        },
+        # Portfolio FRAUD_SURGE keeps SOC action even if lower signature mentioned in driver
+        {
+            "case_id": "fraud-surge",
+            "account_id": "PORTFOLIO",
+            "alert_type": "FRAUD_SURGE",
+            "severity": "CRITICAL",
+            "drivers": ["ewma=0.14>ucl_crit=0.06", "dominant=VELOCITY_BURST"],
+        },
+        # Generic FRAUD_SIGNATURE without explicit signature falls back to ALERT_ACTION_MAP
+        {
+            "case_id": "fraud-generic",
+            "account_id": "ACC-1009",
+            "alert_type": "FRAUD_SIGNATURE",
+            "severity": "HIGH",
+            "drivers": ["anomaly_score=0.91"],
+        },
+        # Existing risk alert untouched even if driver mentions a fraud term
+        {
+            "case_id": "risk-1",
+            "account_id": "ACC-1010",
+            "alert_type": "HIDDEN_RISK",
+            "severity": "HIGH",
+            "drivers": ["pay_ratio(-2.1σ)"],
+        },
+    ]
+
+    triaged = triage_alert_cases(raw_alerts, now_ms=1_780_000_000_500)
+    actions_by_id = {a.case_id: a.recommended_action for a in triaged}
+    assert actions_by_id == {
+        "fraud-1": "Temporary Card Freeze + 3DS Step-Up & SMS Verification",
+        "fraud-2": "Temporary Card Freeze + 3DS Step-Up & SMS Verification",
+        "fraud-3": "Temporary Card Freeze + 3DS Step-Up & SMS Verification",
+        "fraud-4": "Temporary Card Freeze + 3DS Step-Up & SMS Verification",
+        "fraud-5": "Real-Time Hold & Fraud Analyst Queue",
+        "fraud-6": "Real-Time Hold & Fraud Analyst Queue",
+        "fraud-7": "SOC Fraud Wave Escalation & Rule Tightening",
+        "fraud-multi": "Temporary Card Freeze + 3DS Step-Up & SMS Verification",
+        "fraud-surge": "SOC Fraud Wave Escalation & Rule Tightening",
+        "fraud-generic": "Real-Time Hold & Fraud Analyst Queue",
+        "risk-1": "Credit Limit & Direct-Debit Review",
+    }
 
 
 def test_triage_alert_cases_enforces_deterministic_banking_actions() -> None:
@@ -456,6 +645,7 @@ def test_task_handlers_normal_branch_and_ordered_bpmn_events() -> None:
     r_reclass = handlers.handle_reclassify(payload)
     assert r_gather["windowTxns"] == 250
     assert r_drift["driftSpike"] is False
+    assert r_drift["fraudSurge"] is False
     assert r_drift["jsdValue"] == pytest.approx(0.014)
     assert r_drift["statementMathOkRate"] == pytest.approx(1.0)
     assert r_reclass["newAlertCount"] == 0
@@ -489,7 +679,7 @@ def test_task_handlers_alert_branch_maps_all_five_banking_actions() -> None:
             "jsdValue": 0.24,
             "statementMathOkRate": 1.0,
         },
-        reclassify=lambda p: {"newAlertCount": 5, "snapshotId": "snap-alert-1"},
+        reclassify=lambda p: {"newAlertCount": len(ALLOWED_ALERT_TYPES), "snapshotId": "snap-alert-1"},
         publish_snapshot=lambda p: {"published": False},
         triage_alerts=lambda p: {
             "alerts": [
@@ -515,15 +705,79 @@ def test_task_handlers_alert_branch_maps_all_five_banking_actions() -> None:
     drift = handlers.handle_validate_drift(payload)
     reclass = handlers.handle_reclassify(payload)
     assert drift["driftSpike"] is True
-    assert reclass["newAlertCount"] == 5
+    assert drift["fraudSurge"] is False
+    assert reclass["newAlertCount"] == len(ALLOWED_ALERT_TYPES)
 
     triaged = handlers.handle_triage_alerts(payload)
-    assert triaged["triagedCount"] == 5
+    assert triaged["triagedCount"] == len(ALLOWED_ALERT_TYPES)
     actions_by_type = {a["alert_type"]: a["recommended_action"] for a in triaged["alerts"]}
     assert actions_by_type == ALERT_ACTION_MAP
 
     observed = [(e.task_id, e.status, e.branch) for e in events]
     assert observed[-3:] == [
+        ("alert_or_drift_gate", "GATEWAY_TAKEN", "alert"),
+        ("triage_alerts", "STARTED", "alert"),
+        ("triage_alerts", "COMPLETED", "alert"),
+    ]
+
+
+def test_task_handlers_fraud_surge_branch_projects_boolean_and_triages() -> None:
+    events: list[BpmnStateEvent] = []
+    delegate = BpmnCallbackDelegate(
+        gather=lambda p: {"windowTxns": 320},
+        validate_drift=lambda p: {
+            "drift_spike": False,
+            "fraud_surge": True,
+            "jsd_vs_baseline": 0.01,
+            "statement_math_ok_rate": 1.0,
+        },
+        reclassify=lambda p: {"newAlertCount": 0, "snapshotId": "snap-fraud-1"},
+        publish_snapshot=lambda p: {"published": False},
+        triage_alerts=lambda p: {
+            "alerts": [
+                {
+                    "case_id": "surge-case-1",
+                    "account_id": "PORTFOLIO",
+                    "alert_type": "FRAUD_SURGE",
+                    "severity": "CRITICAL",
+                    "drivers": ["ewma=0.18 > ucl_crit=0.05"],
+                },
+                {
+                    "case_id": "sig-case-1",
+                    "account_id": "ACC-9001",
+                    "alert_type": "FRAUD_SIGNATURE",
+                    "severity": "CRITICAL",
+                    "drivers": ["CARD_TESTING_LADDER: 4 micro-auth probes"],
+                },
+            ]
+        },
+    )
+    handlers = BpmnTaskHandlers(delegate, on_event=events.append, clock_ms=lambda: 1_780_000_150_000)
+    payload = {
+        "processInstanceId": "run-fraud-surge-1",
+        "scenario": "fraud-wave",
+        "trigger": "fraud_surge",
+    }
+
+    handlers.handle_gather(payload)
+    drift = handlers.handle_validate_drift(payload)
+    reclass = handlers.handle_reclassify(payload)
+    assert drift["driftSpike"] is False
+    assert drift["fraudSurge"] is True
+    assert reclass["newAlertCount"] == 0
+
+    # Gateway evaluates: driftSpike == true || newAlertCount > 0 || fraudSurge == true -> triage_alerts
+    should_triage = (
+        drift["driftSpike"] or reclass["newAlertCount"] > 0 or drift["fraudSurge"]
+    )
+    assert should_triage is True
+    triaged = handlers.handle_triage_alerts(payload)
+    assert triaged["triagedCount"] == 2
+    assert triaged["actions"] == [
+        "SOC Fraud Wave Escalation & Rule Tightening",
+        "Temporary Card Freeze + 3DS Step-Up & SMS Verification",
+    ]
+    assert [(e.task_id, e.status, e.branch) for e in events[-3:]] == [
         ("alert_or_drift_gate", "GATEWAY_TAKEN", "alert"),
         ("triage_alerts", "STARTED", "alert"),
         ("triage_alerts", "COMPLETED", "alert"),
@@ -572,13 +826,14 @@ def test_live_flowable_deploy_and_execute_both_branches() -> None:
     callback_host = os.environ.get("FLOWABLE_CALLBACK_HOST", "host.docker.internal")
     token = "live-integration-token-xyz"
 
-    mode = {"drift": False, "alerts": 0}
+    mode = {"drift": False, "alerts": 0, "fraud_surge": False}
     recorded_events: list[BpmnStateEvent] = []
 
     delegate = BpmnCallbackDelegate(
         gather=lambda p: {"windowTxns": 100},
         validate_drift=lambda p: {
             "driftSpike": mode["drift"],
+            "fraudSurge": mode["fraud_surge"],
             "jsdValue": 0.25 if mode["drift"] else 0.01,
             "statementMathOkRate": 1.0,
         },
@@ -588,10 +843,10 @@ def test_live_flowable_deploy_and_execute_both_branches() -> None:
             "alerts": [
                 {
                     "case_id": "live-case-1",
-                    "account_id": "ACC-LIVE-1",
-                    "alert_type": "DRIFT_SPIKE",
+                    "account_id": "PORTFOLIO" if mode["fraud_surge"] else "ACC-LIVE-1",
+                    "alert_type": "FRAUD_SURGE" if mode["fraud_surge"] else "DRIFT_SPIKE",
                     "severity": "CRITICAL",
-                    "drivers": ["jsd(+0.25)"],
+                    "drivers": ["ewma=0.18"] if mode["fraud_surge"] else ["jsd(+0.25)"],
                 }
             ]
         },
@@ -635,7 +890,7 @@ def test_live_flowable_deploy_and_execute_both_branches() -> None:
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
 
-    async def _run() -> tuple[list[str], list[str]]:
+    async def _run() -> tuple[list[str], list[str], list[str]]:
         api_base = f"http://{callback_host}:{port}"
         async with FlowableClient(
             flowable_url, username=flowable_user, password=flowable_pass
@@ -647,6 +902,7 @@ def test_live_flowable_deploy_and_execute_both_branches() -> None:
             # Normal branch
             mode["drift"] = False
             mode["alerts"] = 0
+            mode["fraud_surge"] = False
             normal_run = await client.start_process(
                 api_base_url=api_base,
                 internal_token=token,
@@ -655,9 +911,10 @@ def test_live_flowable_deploy_and_execute_both_branches() -> None:
             )
             normal_trace = [a["activity_id"] for a in await client.get_process_trace(normal_run)]
 
-            # Alert branch
+            # Alert branch (driftSpike + newAlertCount)
             mode["drift"] = True
             mode["alerts"] = 1
+            mode["fraud_surge"] = False
             alert_run = await client.start_process(
                 api_base_url=api_base,
                 internal_token=token,
@@ -665,10 +922,22 @@ def test_live_flowable_deploy_and_execute_both_branches() -> None:
                 scenario="abrupt-drift",
             )
             alert_trace = [a["activity_id"] for a in await client.get_process_trace(alert_run)]
-            return normal_trace, alert_trace
+
+            # Fraud surge branch (driftSpike=False, newAlertCount=0, fraudSurge=True -> triage_alerts)
+            mode["drift"] = False
+            mode["alerts"] = 0
+            mode["fraud_surge"] = True
+            surge_run = await client.start_process(
+                api_base_url=api_base,
+                internal_token=token,
+                trigger="fraud_surge",
+                scenario="fraud-wave",
+            )
+            surge_trace = [a["activity_id"] for a in await client.get_process_trace(surge_run)]
+            return normal_trace, alert_trace, surge_trace
 
     try:
-        normal_ids, alert_ids = asyncio.run(_run())
+        normal_ids, alert_ids, surge_ids = asyncio.run(_run())
     finally:
         server.shutdown()
         server.server_close()
@@ -677,3 +946,5 @@ def test_live_flowable_deploy_and_execute_both_branches() -> None:
     assert "triage_alerts" not in normal_ids
     assert "triage_alerts" in alert_ids
     assert "publish_snapshot" not in alert_ids
+    assert "triage_alerts" in surge_ids
+    assert "publish_snapshot" not in surge_ids

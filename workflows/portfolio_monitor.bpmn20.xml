@@ -75,6 +75,7 @@ X-Internal-Bpmn-Token: ${internalToken}]]></flowable:expression>
           <flowable:string><![CDATA[validateDriftResult]]></flowable:string>
         </flowable:field>
         <flowable:executionListener event="end" expression="${execution.setVariable('driftSpike', validateDriftResult.path('driftSpike').asBoolean(false))}"/>
+        <flowable:executionListener event="end" expression="${execution.setVariable('fraudSurge', validateDriftResult.path('fraudSurge').asBoolean(false))}"/>
       </extensionElements>
     </serviceTask>
 
@@ -115,7 +116,7 @@ X-Internal-Bpmn-Token: ${internalToken}]]></flowable:expression>
     <sequenceFlow id="flow_normal" name="Normal" sourceRef="alert_or_drift_gate" targetRef="publish_snapshot"/>
 
     <sequenceFlow id="flow_alert" name="Alert or Drift" sourceRef="alert_or_drift_gate" targetRef="triage_alerts">
-      <conditionExpression xsi:type="tFormalExpression"><![CDATA[${driftSpike == true || newAlertCount > 0}]]></conditionExpression>
+      <conditionExpression xsi:type="tFormalExpression"><![CDATA[${driftSpike == true || newAlertCount > 0 || fraudSurge == true}]]></conditionExpression>
     </sequenceFlow>
 
     <serviceTask id="publish_snapshot" name="Publish Snapshot" flowable:type="http">

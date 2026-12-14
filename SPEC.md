@@ -261,9 +261,16 @@ Every model revision is scored blind (ground truth withheld from training/fittin
 
 ### [FRAUD-BPMN-1] Fraud Alert Triage & Surge Escalation Workflow
 
-<!-- Reserved for Issue #15 (Wave 1): Flowable BPMN fraud routing, FRAUD_SIGNATURE / FRAUD_SURGE action mapping, and surge escalation handlers. -->
-<!-- Keep this placeholder separated by >=4 lines from surrounding sections to avoid parallel merge conflicts. -->
-<!-- Status: pending Issue #15 implementation. -->
+- **Fraud-aware Flowable gateway (`workflows/portfolio_monitor.bpmn20.xml`):** Preserves all 9 canonical node IDs (`startMonitor`, `gather_window`, `validate_and_drift`, `reclassify_portfolio`, `alert_or_drift_gate`, `publish_snapshot`, `triage_alerts`, `endNormal`, `endAlert`) for Live Monitor BPMN SVG compatibility. `validate_and_drift` projects `fraudSurge` via an `end` JUEL `executionListener` (`${execution.setVariable('fraudSurge', validateDriftResult.path('fraudSurge').asBoolean(false))}`), and `alert_or_drift_gate` evaluates `${driftSpike == true || newAlertCount > 0 || fraudSurge == true}` on `flow_alert` so any portfolio `FRAUD_SURGE` routes directly to `triage_alerts`.
+- **Client variable initialization (`src/hackathon/workflow/flowable_client.py`):** `FlowableClient.start_process(...)` initializes `fraudSurge=False` alongside `driftSpike=False` and `newAlertCount=0` (overridable via `variables=`).
+- **Deterministic fraud banking triage (`src/hackathon/workflow/handlers.py`):**
+  - `handle_validate_drift()` always returns `"fraudSurge": bool(...)` (accepting `fraudSurge` or `fraud_surge`, defaulting `False`) for Flowable JUEL projection.
+  - Extends `ALERT_ACTION_MAP` with `FRAUD_SIGNATURE` (`"Real-Time Hold & Fraud Analyst Queue"` default fallback) and `FRAUD_SURGE` (`"SOC Fraud Wave Escalation & Rule Tightening"`) while keeping all 5 existing `[BPMN-1]` risk alert mappings untouched.
+  - `FRAUD_SIGNATURE_ACTION_MAP` and `map_fraud_signature_action(signature)` map all 7 fraud signatures and `FRAUD_SURGE` deterministically:
+    - `CARD_TESTING_LADDER`, `IMPOSSIBLE_TRAVEL`, `DORMANT_ATO`, `SPLIT_TICKET_STRUCTURING` → `"Temporary Card Freeze + 3DS Step-Up & SMS Verification"`
+    - `VELOCITY_BURST`, `PEER_CHANNEL_BREAK` → `"Real-Time Hold & Fraud Analyst Queue"`
+    - `BIN_MERCHANT_WAVE`, `FRAUD_SURGE` → `"SOC Fraud Wave Escalation & Rule Tightening"`
+  - `triage_alert_cases()` inspects `FRAUD_SIGNATURE` metadata (`fraud_signature`, `signature`, `dominant_signature`, `fraud_signatures`, `metadata`) and `drivers` to assign the exact signature-specific action (escalating to highest-severity action when multiple signatures match), falling back to `ALERT_ACTION_MAP["FRAUD_SIGNATURE"]` when no signature token is present.
 
 
 ---
