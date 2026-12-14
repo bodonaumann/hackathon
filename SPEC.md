@@ -154,9 +154,24 @@ Every model revision is scored blind (ground truth withheld from training/fittin
 - **Slow path (`TwoSpeedScorer.refit_portfolio`):** Debounced (`debounce_s=30.0`, configurable `30-60s`, bypassable via `force=True`) and thread-safe for worker-thread execution. Fetches a consistent rolling window (`store.fetch_events_window` + `store.current_watermark`), materializes a canonical in-memory `DatasetBundle` with double-entry cycle statements (`statement_math_ok_rate == 1.0`), and delegates 100% of feature extraction and classification to `hackathon.features.extract_features` + `hackathon.model.CustomerClassifier.fit_predict` (zero duplicated classifier math). Emits `PortfolioSnapshotEvent` with all 6 `CUSTOMER_SEGMENTS`, all 3 diagnostic axes, `hidden_risk_count`, `emerging_stress_count`, base-2 Jensen-Shannon Divergence `jsd_vs_baseline ∈ [0.0, 1.0]` against cached baseline distribution, and per-account `AccountTransition` records (`HIDDEN_RISK`, `REVOLVER`, `EMERGING_STRESS`, `SILENT_ATTRITION`).
 - **Drift threshold derivation & transition-only alerts (`src/hackathon/stream/alerts.py`):** `derive_jsd_threshold(baseline_jsd_samples)` derives the `DRIFT_SPIKE` cutoff as `median + 3 × max(1.4826 × MAD, std_floor)` (clamped to `[0.01, 0.95]`), with documented operational fallback `DEFAULT_JSD_THRESHOLD = 0.05` when fewer than 3 baseline JSD windows exist. `AlertDetector(cooldown_s=300.0)` emits `AlertCaseEvent` strictly on newly entered account risk states (`HIDDEN_RISK`, `REVOLVER`, `EMERGING_STRESS`, `SILENT_ATTRITION`) or portfolio `DRIFT_SPIKE` threshold crossings, enforcing `(account_id, alert_type, cooldown_s)` deduplication so unchanged or flapping accounts never flood alerts or BPMN runs; exiting and re-entering after cooldown emits a fresh case.
 
-## [BPMN-1] Executable BPMN Alert Triage Engine (`SpiffWorkflow`)
+## [BPMN-1] Flowable 7.x BPMN 2.0 Control Plane (`portfolioMonitor`)
 
-- *TBD (Wave 1).*
+- **Process definition (`workflows/portfolio_monitor.bpmn20.xml`):** Standard Flowable 7.x BPMN 2.0 XML (`process id="portfolioMonitor" isExecutable="true"`, `xmlns:flowable="http://flowable.org/bpmn"`) orchestrating the **control plane** only (triggered on timer, JSD drift spike, or admin scenario switch — NEVER per raw transaction).
+- **Zero-Java built-in HTTP service tasks (`flowable:type="http"`):**
+  1. `startMonitor` → `gather_window` (`POST ${apiBaseUrl}/internal/bpmn/gather`)
+  2. `validate_and_drift` (`POST ${apiBaseUrl}/internal/bpmn/validate_drift`, `responseVariableName=validateDriftResult`, `saveResponseVariableAsJson=true`, `end` executionListener projecting `driftSpike`)
+  3. `reclassify_portfolio` (`POST ${apiBaseUrl}/internal/bpmn/reclassify`, `responseVariableName=reclassifyResult`, `saveResponseVariableAsJson=true`, `end` executionListener projecting `newAlertCount`)
+  4. `alert_or_drift_gate` (`exclusiveGateway`, `default="flow_normal"`, Flowable JUEL alert flow `flow_alert`: `${driftSpike == true || newAlertCount > 0}`):
+     - Default normal branch (`flow_normal`): `publish_snapshot` (`POST ${apiBaseUrl}/internal/bpmn/publish_snapshot`) → `endNormal`
+     - Alert branch (`flow_alert`): `triage_alerts` (`POST ${apiBaseUrl}/internal/bpmn/triage_alerts`) → `endAlert`
+  - Every HTTP task sends `Content-Type: application/json` and `X-Internal-Bpmn-Token: ${internalToken}`, passes `{"processInstanceId":"${execution.processInstanceId}","scenario":"${scenario}","trigger":"${trigger}"}`, and uses operational timeout `15000` ms (`DEFAULT_TIMEOUT_S = 15.0`).
+- **Flowable REST client (`src/hackathon/workflow/flowable_client.py`):** Async `httpx.AsyncClient` wrapper (`FlowableClient`) exposing `health()`, idempotent `deploy_process()` (`enableDuplicateFiltering=true`, `deploymentName="hackathon-portfolio-monitor"`), `start_process()` (typed Flowable variables array returning `processInstanceId`), and `get_process_trace()` (ordered `historic-activity-instances`), raising sanitized `FlowableError` with zero secret leakage.
+- **Pure Python task handlers (`src/hackathon/workflow/handlers.py`):** `BpmnTaskHandlers` + `BpmnRuntimeDelegate` / `BpmnCallbackDelegate` back all 5 `/internal/bpmn/*` endpoints, emit ordered `BpmnStateEvent` records (`STARTED`, `COMPLETED`, `GATEWAY_TAKEN`, `FAILED`) with secret-key stripping, and enforce deterministic banking action triage (`ALERT_ACTION_MAP`, `map_alert_action`, `triage_alert_cases`):
+  - `HIDDEN_RISK` / `REVOLVER` → `"Credit Limit & Direct-Debit Review"`
+  - `EMERGING_STRESS` → `"Early-Warning Outreach"`
+  - `SILENT_ATTRITION` → `"Retention Offer"`
+  - `DRIFT_SPIKE` → `"Portfolio Risk Committee Escalation"`
+- **Ponytail upgrade path:** Synchronous HTTP service tasks assume ~10–30 s callback completion (`# ponytail:` ceiling); long-running ML jobs upgrade to Flowable `external-worker` tasks (`flowable:type="external-worker"`) without BPMN graph or PostgreSQL schema changes.
 
 ## [API-1] Live Starlette API, SSE Hub & Control Plane
 
