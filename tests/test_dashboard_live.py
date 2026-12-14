@@ -425,4 +425,65 @@ def test_ticker_filter_pills_and_print_hides_fraud_controls(rendered_html: str) 
     assert "Number(p.fraud_chf || 0)" in rendered_html
 
 
+def test_fraud_surge_banner_hoisted_to_top_of_main(
+    rendered_html: str, tmp_path: Path
+) -> None:
+    # Because dashboard.py injects __LIVE_PANEL_HTML__ at bottom of <main>,
+    # live_ui.py MUST hoist #fraudSurgeBanner to main.firstChild so sticky top works on Tabs 1-3.
+    assert "function hoistFraudSurgeBanner()" in rendered_html
+    assert "mainEl.insertBefore(banner, mainEl.firstChild)" in rendered_html
+    assert rendered_html.count("hoistFraudSurgeBanner();") >= 2
+
+    node_bin = shutil.which("node")
+    if node_bin is not None:
+        m = re.search(
+            r"function hoistFraudSurgeBanner\(\)\s*\{.*?\n  \}",
+            rendered_html,
+            flags=re.DOTALL,
+        )
+        assert m is not None, "Could not extract hoistFraudSurgeBanner() body"
+        harness = f"""
+const children = [
+  {{ id: "panel-overview" }},
+  {{ id: "panel-customers" }},
+  {{ id: "panel-technical" }},
+  {{ id: "fraudSurgeBanner" }},
+  {{ id: "panel-live" }}
+];
+const mainEl = {{
+  get firstChild() {{ return children[0] || null; }},
+  insertBefore(node, ref) {{
+    const idx = children.indexOf(node);
+    if (idx !== -1) children.splice(idx, 1);
+    const refIdx = ref ? children.indexOf(ref) : children.length;
+    children.splice(refIdx === -1 ? children.length : refIdx, 0, node);
+    return node;
+  }}
+}};
+children[3].closest = sel => (sel === "main" ? mainEl : null);
+const $ = id => children.find(c => c.id === id) || null;
+const document = {{ querySelector: sel => (sel === "main" ? mainEl : null) }};
+{m.group(0)}
+hoistFraudSurgeBanner();
+if (children[0].id !== "fraudSurgeBanner") {{
+  throw new Error("Expected fraudSurgeBanner at main.firstChild, got " + children[0].id);
+}}
+// Idempotent second call
+hoistFraudSurgeBanner();
+if (children[0].id !== "fraudSurgeBanner" || children[1].id !== "panel-overview") {{
+  throw new Error("Unexpected DOM order after second hoist: " + children.map(c => c.id).join(","));
+}}
+"""
+        js_file = tmp_path / "hoist_check.js"
+        js_file.write_text(harness, encoding="utf-8")
+        proc = subprocess.run(
+            [node_bin, str(js_file)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"hoistFraudSurgeBanner runtime check failed:\n{proc.stderr}"
+
+
+
 

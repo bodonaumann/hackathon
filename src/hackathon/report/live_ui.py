@@ -2149,9 +2149,19 @@ def render_live_js() -> str:
     }).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
   }
 
+  function hoistFraudSurgeBanner() {
+    const banner = $("fraudSurgeBanner");
+    if (!banner) return;
+    const mainEl = (typeof banner.closest === "function" && banner.closest("main")) || document.querySelector("main");
+    if (mainEl && mainEl.firstChild !== banner) {
+      mainEl.insertBefore(banner, mainEl.firstChild);
+    }
+  }
+
   function enableLiveTab() {
     if (liveEnabled) return;
     liveEnabled = true;
+    hoistFraudSurgeBanner();
     const tabBtn = $("tab-live");
     if (tabBtn) tabBtn.hidden = false;
     syncTabDotState();
@@ -2164,6 +2174,8 @@ def render_live_js() -> str:
       setTab("live", { updateUrl: true, replaceUrl: true });
     }
   }
+
+  hoistFraudSurgeBanner();
 
   window.__onLiveTabToggle = function onLiveTabToggle(isLive) {
     liveTabActive = !!isLive;
