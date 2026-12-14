@@ -1,0 +1,945 @@
+#!/usr/bin/env python3
+"""Stdlib-only synthetic Swiss credit-card data generator with variation-cluster scenarios.
+
+Generates 7 linked CSV tables matching the canonical Swiss card issuer schema, with zero real
+PII/card/account data, deterministic seeding, and 5 distribution-shift scenarios for blind
+out-of-distribution testing.
+"""
+
+from __future__ import annotations
+
+import argparse
+import calendar
+import csv
+import datetime as dt
+import math
+import random
+import sys
+from pathlib import Path
+
+MONTH_ABBR = (
+    "JAN", "FEB", "MAR", "APR", "MAY", "JUN",
+    "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
+)
+
+BRANCHES = ("CHZH", "CHBE", "CHGE", "CHBS", "CHSG", "CHTI")
+LANGUAGES = (("GERM", 0.56), ("FREN", 0.23), ("ENGL", 0.13), ("ITAL", 0.08))
+GENDERS = ("MALE", "FEML")
+
+MERCHANT_CATEGORIES: tuple[tuple[str, str, str, str], ...] = (
+    ("5411", "Grocery stores, supermarkets", "10", "Groceries"),
+    ("5499", "Misc. food stores, convenience", "10", "Groceries"),
+    ("5812", "Restaurants", "20", "Dining"),
+    ("5814", "Fast food", "20", "Dining"),
+    ("5813", "Bars, pubs", "20", "Dining"),
+    ("5311", "Department stores", "30", "Retail"),
+    ("5651", "Family clothing stores", "30", "Retail"),
+    ("5732", "Electronics stores", "30", "Retail"),
+    ("5941", "Sporting goods", "30", "Retail"),
+    ("5977", "Cosmetics stores", "30", "Retail"),
+    ("5999", "Misc. retail / online shops", "40", "E-commerce"),
+    ("5964", "Direct marketing – catalogue / online", "40", "E-commerce"),
+    ("4511", "Airlines", "50", "Travel"),
+    ("7011", "Hotels, resorts", "50", "Travel"),
+    ("4722", "Travel agencies", "50", "Travel"),
+    ("7512", "Car rental", "51", "Rental cars"),
+    ("4111", "Commuter transport, rail", "60", "Transport"),
+    ("4121", "Taxis, ride sharing", "60", "Transport"),
+    ("5541", "Fuel stations", "60", "Transport"),
+    ("6011", "ATM cash withdrawal", "70", "ATM / cash"),
+    ("4814", "Telecom services", "80", "Bills & subscriptions"),
+    ("4899", "Streaming, cable TV", "80", "Bills & subscriptions"),
+    ("5912", "Pharmacies", "90", "Health"),
+    ("8099", "Medical services", "90", "Health"),
+    ("7832", "Cinemas", "95", "Entertainment"),
+    ("7922", "Theatre, concert tickets", "95", "Entertainment"),
+    ("5944", "Jewellery, watches", "31", "Luxury"),
+    ("5094", "Precious stones, luxury goods", "31", "Luxury"),
+    ("7995", "Betting, casino gambling", "96", "Gambling"),
+)
+
+TXN_TYPE_CODES: tuple[tuple[str, str, str, str, str], ...] = (
+    ("ABC", "1010", "Debit Interest transaction", "INTR", "DEBT"),
+    ("ABC", "1020", "Credit interest transaction", "INTR", "CRED"),
+    ("ABC", "1030", "Retail Purchase Transaction", "PRES", "DEBT"),
+    ("ABC", "1040", "Gambling Transaction", "PRES", "DEBT"),
+    ("ABC", "1050", "Gaming credit transaction", "PYMT", "CRED"),
+    ("ABC", "1060", "General Fee transaction", "INTR", "DEBT"),
+    ("ABC", "1070", "Membership Fee", "INTR", "DEBT"),
+    ("ABC", "1080", "Account Payment", "PYMT", "CRED"),
+    ("ABC", "1090", "Account Payment Reversal", "PYMT", "DEBT"),
+    ("ABC", "1100", "Reversal of DEBIT", "NO", "CRED"),
+    ("ABC", "1110", "Reversal of Credit", "NO", "DEBT"),
+    ("ABC", "1120", "Reversal of Retail Purchase", "NO", "CRED"),
+    ("ABC", "1130", "Reversal of eCom Debit", "NO", "CRED"),
+    ("ABC", "1140", "Cash withdrawal/Cash Advance ATM", "PRES", "DEBT"),
+    ("ABC", "1150", "Cash withdrawal Reversal", "NO", "CRED"),
+    ("ABC", "1160", "TWINT Transaction", "NO", "DEBT"),
+    ("ABC", "1170", "TWINT Transaction Reversal", "NO", "CRED"),
+    ("ABC", "1180", "General Reversal of FEE", "NO", "CRED"),
+)
+
+MERCHANTS_BY_MCC: dict[str, tuple[str, ...]] = {
+    "5411": ("ALPEN MARKT", "HELVETIA FRESH", "TAL SUPERMARKT"),
+    "5499": ("ECK LADEN", "KIOSK NORD", "QUARTIER SHOP"),
+    "5812": ("BISTRO SEEBLICK", "TRATTORIA MONTE", "GASTHOF LINDE"),
+    "5814": ("QUICK BITE", "BURGER ECK", "SNACK EXPRESS"),
+    "5813": ("BAR CENTRAL", "PUB HELVETIA", "LOUNGE WEST"),
+    "5311": ("CITYSTORE", "KAUFHAUS MITTE", "GALERIA NORD"),
+    "5651": ("MODE HAUS", "TEXTIL WERKE", "STIL ATELIER"),
+    "5732": ("TECH POINT", "ELEKTRO WELT", "DIGI HAUS"),
+    "5941": ("ALPIN SPORT", "BERG GEAR", "VELO PRO"),
+    "5977": ("PARFUMERIA NOVA", "BEAUTY QUELLE", "GLANZ SHOP"),
+    "5999": ("SHOPONLINE.EXAMPLE", "MARKETPLACE.EXAMPLE", "WEBSTORE.EXAMPLE"),
+    "5964": ("DIRECTMAIL.EXAMPLE", "CATALOG.EXAMPLE", "CLICKBUY.EXAMPLE"),
+    "4511": ("HELVETIA AIR", "ALPINE WINGS", "EUROJET EXAMPLE"),
+    "7011": ("HOTEL GRAND ALP", "RESORT SEE", "CITY HOTEL EXAMPLE"),
+    "4722": ("REISEBUERO NORD", "HOLIDAY PLANNER", "TOUR EXPRESS"),
+    "7512": ("MOBIL RENT", "AUTO MIETE", "DRIVE SWISS"),
+    "4111": ("BAHN PASS", "TRANSIT CH", "REGIO RAIL"),
+    "4121": ("CITY TAXI", "RIDE SWISS", "CAB EXPRESS"),
+    "5541": ("AUTO TANK", "ENERGIE STATION", "FUEL STOP"),
+    "6011": ("ATM CASH", "BANCOMAT CH"),
+    "4814": ("SWISSCOMEX TEL", "MOBILE NET CH"),
+    "4899": ("STREAMFLIX.EXAMPLE", "CABLEPLUS.EXAMPLE"),
+    "5912": ("APOTHEKE STADT", "PHARMA PLUS"),
+    "8099": ("MED PRAXIS", "DENTAL ZENTRUM"),
+    "7832": ("KINO ARENA", "CINE PALACE"),
+    "7922": ("KONZERT HALLE", "TICKET PORTAL"),
+    "5944": ("UHREN ATELIER", "JUWELIER GOLD"),
+    "5094": ("LUXURY MAISON", "DIAMANT HAUS"),
+    "7995": ("ALPINE CASINO", "BETONLINE.EXAMPLE"),
+}
+
+SWISS_CITIES = ("ZURICH", "BASEL", "BERN", "GENEVA", "LAUSANNE", "ST. GALLEN", "ZUG", "LUGANO")
+FOREIGN_DESTS: tuple[tuple[str, str, str, float], ...] = (
+    ("978", "DEU", "MUNICH", 0.94),
+    ("978", "AUT", "VIENNA", 0.94),
+    ("978", "FRA", "PARIS", 0.94),
+    ("978", "ITA", "MILAN", 0.94),
+    ("978", "ESP", "BARCELONA", 0.94),
+    ("826", "GBR", "LONDON", 1.12),
+    ("840", "USA", "NEW YORK", 0.88),
+    ("764", "THA", "BANGKOK", 0.026),
+)
+
+SCENARIOS: dict[str, dict[str, object]] = {
+    "baseline": {
+        "payment_weights": {
+            "TRANSACTOR": 0.62,
+            "CONVENIENCE_REVOLVER": 0.12,
+            "CHRONIC_REVOLVER": 0.10,
+            "CASH_GAMBLING_STRESS": 0.08,
+            "DELINQUENT_DISTRESSED": 0.08,
+        },
+        "persona_weights": {
+            "EVERYDAY_DOMESTIC": 0.42,
+            "AFFLUENT_TRAVEL_FX": 0.16,
+            "DIGITAL_ECOM": 0.20,
+            "COMMERCIAL_BUSINESS": 0.12,
+            "LOW_ACTIVITY_DORMANT": 0.10,
+        },
+        "trajectory_weights": {
+            "STABLE": 0.64,
+            "GROWING": 0.14,
+            "SILENT_ATTRITION": 0.12,
+            "EMERGING_STRESS": 0.10,
+        },
+        "spend_scale": 1.0,
+        "fx_boost": 0.0,
+        "dirty": False,
+    },
+    "recession-stress": {
+        "payment_weights": {
+            "TRANSACTOR": 0.36,
+            "CONVENIENCE_REVOLVER": 0.14,
+            "CHRONIC_REVOLVER": 0.22,
+            "CASH_GAMBLING_STRESS": 0.14,
+            "DELINQUENT_DISTRESSED": 0.14,
+        },
+        "persona_weights": {
+            "EVERYDAY_DOMESTIC": 0.48,
+            "AFFLUENT_TRAVEL_FX": 0.08,
+            "DIGITAL_ECOM": 0.18,
+            "COMMERCIAL_BUSINESS": 0.10,
+            "LOW_ACTIVITY_DORMANT": 0.16,
+        },
+        "trajectory_weights": {
+            "STABLE": 0.44,
+            "GROWING": 0.06,
+            "SILENT_ATTRITION": 0.24,
+            "EMERGING_STRESS": 0.26,
+        },
+        "spend_scale": 0.82,
+        "fx_boost": -0.04,
+        "dirty": False,
+    },
+    "affluent-fx-skew": {
+        "payment_weights": {
+            "TRANSACTOR": 0.70,
+            "CONVENIENCE_REVOLVER": 0.12,
+            "CHRONIC_REVOLVER": 0.08,
+            "CASH_GAMBLING_STRESS": 0.05,
+            "DELINQUENT_DISTRESSED": 0.05,
+        },
+        "persona_weights": {
+            "EVERYDAY_DOMESTIC": 0.24,
+            "AFFLUENT_TRAVEL_FX": 0.34,
+            "DIGITAL_ECOM": 0.16,
+            "COMMERCIAL_BUSINESS": 0.20,
+            "LOW_ACTIVITY_DORMANT": 0.06,
+        },
+        "trajectory_weights": {
+            "STABLE": 0.58,
+            "GROWING": 0.24,
+            "SILENT_ATTRITION": 0.10,
+            "EMERGING_STRESS": 0.08,
+        },
+        "spend_scale": 1.65,
+        "fx_boost": 0.18,
+        "dirty": False,
+    },
+    "prod-dirty-noise": {
+        # Mirrors baseline latent accounts 1:1 on the same seed, then injects real prod dirt
+        "payment_weights": {
+            "TRANSACTOR": 0.62,
+            "CONVENIENCE_REVOLVER": 0.12,
+            "CHRONIC_REVOLVER": 0.10,
+            "CASH_GAMBLING_STRESS": 0.08,
+            "DELINQUENT_DISTRESSED": 0.08,
+        },
+        "persona_weights": {
+            "EVERYDAY_DOMESTIC": 0.42,
+            "AFFLUENT_TRAVEL_FX": 0.16,
+            "DIGITAL_ECOM": 0.20,
+            "COMMERCIAL_BUSINESS": 0.12,
+            "LOW_ACTIVITY_DORMANT": 0.10,
+        },
+        "trajectory_weights": {
+            "STABLE": 0.64,
+            "GROWING": 0.14,
+            "SILENT_ATTRITION": 0.12,
+            "EMERGING_STRESS": 0.10,
+        },
+        "spend_scale": 1.0,
+        "fx_boost": 0.0,
+        "dirty": True,
+    },
+    "abrupt-drift": {
+        "payment_weights": {
+            "TRANSACTOR": 0.52,
+            "CONVENIENCE_REVOLVER": 0.16,
+            "CHRONIC_REVOLVER": 0.12,
+            "CASH_GAMBLING_STRESS": 0.10,
+            "DELINQUENT_DISTRESSED": 0.10,
+        },
+        "persona_weights": {
+            "EVERYDAY_DOMESTIC": 0.38,
+            "AFFLUENT_TRAVEL_FX": 0.16,
+            "DIGITAL_ECOM": 0.22,
+            "COMMERCIAL_BUSINESS": 0.14,
+            "LOW_ACTIVITY_DORMANT": 0.10,
+        },
+        "trajectory_weights": {
+            "STABLE": 0.32,
+            "GROWING": 0.10,
+            "SILENT_ATTRITION": 0.30,
+            "EMERGING_STRESS": 0.28,
+        },
+        "spend_scale": 1.0,
+        "fx_boost": 0.0,
+        "dirty": False,
+    },
+}
+
+PERSONA_PROFILES: dict[str, dict[str, object]] = {
+    "EVERYDAY_DOMESTIC": {
+        "txns_per_month": (11, 20),
+        "ticket_log_mu": 3.7,
+        "ticket_log_sigma": 0.6,
+        "fx_prob": 0.04,
+        "twint_prob": 0.20,
+        "mccs": ("5411", "5499", "5812", "5814", "4111", "5541", "5912", "5311", "7832"),
+        "limit_choices": (3000, 5000, 6000, 8000, 10000),
+    },
+    "AFFLUENT_TRAVEL_FX": {
+        "txns_per_month": (12, 22),
+        "ticket_log_mu": 5.0,
+        "ticket_log_sigma": 0.75,
+        "fx_prob": 0.42,
+        "twint_prob": 0.04,
+        "mccs": ("4511", "7011", "4722", "7512", "5944", "5094", "5812", "5813", "7922"),
+        "limit_choices": (15000, 20000, 30000, 40000, 48000),
+    },
+    "DIGITAL_ECOM": {
+        "txns_per_month": (10, 19),
+        "ticket_log_mu": 3.9,
+        "ticket_log_sigma": 0.65,
+        "fx_prob": 0.18,
+        "twint_prob": 0.14,
+        "mccs": ("5999", "5964", "4899", "4814", "5732", "5651", "5977", "5814"),
+        "limit_choices": (4000, 6000, 8000, 12000),
+    },
+    "COMMERCIAL_BUSINESS": {
+        "txns_per_month": (9, 17),
+        "ticket_log_mu": 4.85,
+        "ticket_log_sigma": 0.7,
+        "fx_prob": 0.24,
+        "twint_prob": 0.02,
+        "mccs": ("4511", "7011", "7512", "5812", "5732", "4121", "4814", "5541", "5311"),
+        "limit_choices": (12000, 18000, 25000, 35000),
+    },
+    "LOW_ACTIVITY_DORMANT": {
+        "txns_per_month": (1, 3),
+        "ticket_log_mu": 3.5,
+        "ticket_log_sigma": 0.55,
+        "fx_prob": 0.05,
+        "twint_prob": 0.05,
+        "mccs": ("5411", "5499", "5999", "4814", "5912"),
+        "limit_choices": (2000, 3000, 5000),
+    },
+}
+
+SYLLABLES = (
+    "BRAG", "ZER", "USH", "DEC", "ATN", "ZOT", "IEZ", "UMK", "TSO", "URT",
+    "SUI", "YIF", "IJU", "MTR", "KAL", "VON", "PEL", "GOR", "TAN", "BEL",
+)
+
+
+def _fmt_date(d: dt.date) -> str:
+    return f"{d.day:02d}-{MONTH_ABBR[d.month - 1]}-{d.year % 100:02d}"
+
+
+def _fmt_chf(val: float) -> str:
+    s = f"{round(val, 2):.2f}".rstrip("0").rstrip(".")
+    return s if s else "0"
+
+
+def _hex16(rng: random.Random, prefix: str) -> str:
+    rest = "".join(rng.choices("0123456789ABCDEF", k=16 - len(prefix)))
+    return prefix + rest
+
+
+def _weighted_choice(rng: random.Random, weights: dict[str, float]) -> str:
+    keys = list(weights.keys())
+    vals = [weights[k] for k in keys]
+    return rng.choices(keys, weights=vals, k=1)[0]
+
+
+def _nonsense_name(rng: random.Random, suffix: str) -> str:
+    parts = "".join(rng.choices(SYLLABLES, k=rng.randint(2, 3)))
+    return f"{parts}-{suffix}"
+
+
+def _add_months(year: int, month: int, delta: int) -> tuple[int, int]:
+    total = (year * 12 + (month - 1)) + delta
+    return divmod(total, 12)[0], divmod(total, 12)[1] + 1
+
+
+def _safe_date(year: int, month: int, day: int) -> dt.date:
+    last_day = calendar.monthrange(year, month)[1]
+    return dt.date(year, month, min(day, last_day))
+
+
+def _write_csv(
+    path: Path,
+    header: tuple[str, ...],
+    rows: list[list[str]],
+    sample_dir: Path | None,
+    sample_n: int | None,
+) -> None:
+    with path.open("w", encoding="utf-8", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(header)
+        w.writerows(rows)
+    if sample_dir is not None and sample_n is not None and sample_n > 0:
+        sample_dir.mkdir(parents=True, exist_ok=True)
+        with (sample_dir / path.name).open("w", encoding="utf-8", newline="") as sf:
+            sw = csv.writer(sf)
+            sw.writerow(header)
+            sw.writerows(rows[:sample_n])
+
+
+def generate_dataset(
+    *,
+    customers_n: int,
+    months: int,
+    end_ym: str,
+    seed: int,
+    out_dir: Path,
+    scenario: str = "baseline",
+    sample_n: int | None = None,
+    truth_out: Path | None = None,
+) -> None:
+    if scenario not in SCENARIOS:
+        raise ValueError(f"Unknown scenario '{scenario}'. Valid: {sorted(SCENARIOS)}")
+
+    cfg = SCENARIOS[scenario]
+    pay_weights: dict[str, float] = cfg["payment_weights"]  # type: ignore[assignment]
+    persona_weights: dict[str, float] = cfg["persona_weights"]  # type: ignore[assignment]
+    traj_weights: dict[str, float] = cfg["trajectory_weights"]  # type: ignore[assignment]
+    spend_scale = float(cfg["spend_scale"])  # type: ignore[arg-type]
+    fx_boost = float(cfg["fx_boost"])  # type: ignore[arg-type]
+    is_dirty = bool(cfg["dirty"])
+
+    end_year, end_month = (int(p) for p in end_ym.split("-"))
+    rng = random.Random(seed)
+    noise_rng = random.Random(seed ^ 0x5F3759DF)
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    sample_dir = out_dir / "sample" if sample_n else None
+
+    cust_rows: list[list[str]] = []
+    acct_rows: list[list[str]] = []
+    card_rows: list[list[str]] = []
+    stmt_rows: list[list[str]] = []
+    txn_rows: list[list[str]] = []
+    truth_rows: list[list[str]] = []
+
+    txn_seq = 100000
+
+    for _ in range(customers_n):
+        payment_class = _weighted_choice(rng, pay_weights)
+        spend_persona = _weighted_choice(rng, persona_weights)
+        trajectory_class = _weighted_choice(rng, traj_weights)
+
+        # Keep persona/trajectory coherent: dormant accounts don't drop from zero
+        if spend_persona == "LOW_ACTIVITY_DORMANT" and trajectory_class == "SILENT_ATTRITION":
+            trajectory_class = "STABLE"
+
+        profile = PERSONA_PROFILES[spend_persona]
+
+        # Main customer
+        cust_id = _hex16(rng, "0D")
+        contact_id = _hex16(rng, "0D")
+        first_name = _nonsense_name(rng, "TESTFN")
+        family_name = _nonsense_name(rng, "TESTDATALN")
+        birth_year = rng.randint(1948, 2002)
+        birth_month = rng.randint(1, 12)
+        birth_date = dt.date(birth_year, birth_month, 1)
+        lang = rng.choices([x[0] for x in LANGUAGES], weights=[x[1] for x in LANGUAGES], k=1)[0]
+        gender = rng.choice(GENDERS)
+        branch = rng.choice(BRANCHES)
+
+        cust_rows.append([
+            cust_id, first_name, family_name, _fmt_date(birth_date),
+            lang, gender, branch, contact_id,
+        ])
+
+        # Account setup
+        acct_id = _hex16(rng, "04")
+        limit_choices: tuple[int, ...] = profile["limit_choices"]  # type: ignore[assignment]
+        credit_limit_chf = float(rng.choice(limit_choices))
+        if spend_scale > 1.2:
+            credit_limit_chf = round(credit_limit_chf * 1.4 / 1000.0) * 1000.0
+        cash_limit_chf = float(min(credit_limit_chf * 0.5, rng.choice((800, 1500, 2000, 4000))))
+
+        # Contract fixed_payment_code is intentionally imperfectly correlated with true behavior
+        if payment_class in {"CHRONIC_REVOLVER", "CASH_GAMBLING_STRESS", "DELINQUENT_DISTRESSED"}:
+            fixed_pay_code = "MINP" if rng.random() < 0.72 else "FULL"
+        else:
+            fixed_pay_code = "FULL" if rng.random() < 0.78 else "MINP"
+
+        # Segment code also imperfectly correlated so static leakage cannot cheat
+        if spend_persona == "COMMERCIAL_BUSINESS":
+            segment_code = "COMMERCIAL" if rng.random() < 0.70 else "PRIVATE"
+        else:
+            segment_code = "PRIVATE" if rng.random() < 0.94 else "COMMERCIAL"
+
+        acct_type_code = "0003" if segment_code == "COMMERCIAL" or rng.random() < 0.28 else "0001"
+        pref_cycle_day = rng.randint(8, 18)
+        open_years_ago = rng.randint(2, 22)
+        open_date = dt.date(
+            max(2000, end_year - open_years_ago), rng.randint(1, 12), rng.randint(1, 25)
+        )
+        base_cycle_nbr = max(months + 5, (end_year - open_date.year) * 12)
+        direct_debit = (
+            "1"
+            if (payment_class == "TRANSACTOR" and rng.random() < 0.45) or rng.random() < 0.15
+            else "0"
+        )
+        guarantee_code = rng.choices(("NOGR", "BANK", "BLCK"), weights=(0.86, 0.08, 0.06), k=1)[0]
+        travel_ins = (
+            "1"
+            if (spend_persona == "AFFLUENT_TRAVEL_FX" and rng.random() < 0.70) or rng.random() < 0.18
+            else "0"
+        )
+
+        # Cards (1 main + ~30% additional cardholder)
+        has_addl = rng.random() < 0.30
+        num_active_cards = 2 if has_addl else 1
+        product_map = {
+            "LOW_ACTIVITY_DORMANT": ("CLASSIC", "SILVER"),
+            "EVERYDAY_DOMESTIC": ("CLASSIC", "SILVER"),
+            "DIGITAL_ECOM": ("CLASSIC", "SILVER", "GOLD"),
+            "COMMERCIAL_BUSINESS": ("SILVER", "GOLD"),
+            "AFFLUENT_TRAVEL_FX": ("GOLD", "DIAMOND"),
+        }
+        product = rng.choice(product_map[spend_persona])
+        org_code = "VISA" if rng.random() < 0.72 else "MC"
+        bin_prefix = "411111" if org_code == "VISA" else "555555"
+
+        main_card_hash = _hex16(rng, "15")
+        card_hashes = [main_card_hash]
+
+        # Additional cardholder customer
+        addl_info = None
+        if has_addl:
+            a_cid = _hex16(rng, "0D")
+            a_fn = _nonsense_name(rng, "TESTFN")
+            a_ln = _nonsense_name(rng, "TESTDATALN")
+            a_bd = dt.date(rng.randint(1952, 2004), rng.randint(1, 12), 1)
+            a_br = rng.choice(BRANCHES)
+            cust_rows.append([
+                a_cid, a_fn, a_ln, _fmt_date(a_bd),
+                lang, rng.choice(GENDERS), a_br, _hex16(rng, "0D"),
+            ])
+            addl_hash = _hex16(rng, "1A")
+            card_hashes.append(addl_hash)
+            addl_info = (a_cid, a_fn, a_ln, a_bd, a_br, addl_hash)
+
+        # Simulate billing cycles from oldest to newest
+        opening_rappen = 0
+        history_chars: list[str] = []
+        highest_pay_chf = 0.0
+        highest_pay_date = open_date
+        delinq_count = 0
+
+        tx_min, tx_max = profile["txns_per_month"]  # type: ignore[misc]
+        ticket_mu = float(profile["ticket_log_mu"])  # type: ignore[arg-type]
+        ticket_sigma = float(profile["ticket_log_sigma"])  # type: ignore[arg-type]
+        base_fx_prob = max(0.01, min(0.85, float(profile["fx_prob"]) + fx_boost))  # type: ignore[arg-type]
+        twint_prob = float(profile["twint_prob"])  # type: ignore[arg-type]
+        persona_mccs: tuple[str, ...] = profile["mccs"]  # type: ignore[assignment]
+
+        # Per-account organic noise multipliers
+        acct_freq_mult = rng.uniform(0.75, 1.30)
+        acct_amt_mult = rng.uniform(0.75, 1.35) * spend_scale
+
+        for m_idx in range(months):
+            # Month offset so m_idx = months - 1 is end_ym
+            offset = m_idx - (months - 1)
+            cy_year, cy_month = _add_months(end_year, end_month, offset)
+            prev_year, prev_month = _add_months(cy_year, cy_month, -1)
+
+            period_end = _safe_date(cy_year, cy_month, pref_cycle_day)
+            period_start = _safe_date(prev_year, prev_month, pref_cycle_day) + dt.timedelta(days=1)
+            due_date = period_end + dt.timedelta(days=25)
+            cycle_nbr = base_cycle_nbr - (months - 1 - m_idx)
+            stmt_id = f"{acct_id}{cycle_nbr:03d}"
+
+            progress = m_idx / max(1, months - 1)  # 0.0 -> 1.0
+            in_second_half = progress >= 0.5
+
+            # Trajectory multipliers
+            spend_mult = 1.0
+            if trajectory_class == "GROWING":
+                spend_mult = 0.72 + 0.65 * progress
+            elif trajectory_class == "SILENT_ATTRITION":
+                spend_mult = 1.25 - 0.95 * progress if not in_second_half else max(0.18, 0.75 - 0.65 * (progress - 0.5) * 2)
+            elif trajectory_class == "EMERGING_STRESS":
+                spend_mult = 1.0 + 0.25 * progress
+
+            debits_rappen = 0
+            credits_rappen = 0
+
+            # Annual membership fee in month 0
+            if m_idx == 0:
+                fee_chf = 50.0 if product in ("CLASSIC", "SILVER") else 150.0
+                fee_r = round(fee_chf * 100)
+                debits_rappen += fee_r
+                txn_seq += 1
+                txn_rows.append([
+                    f"{period_start.year}{txn_seq:012d}", acct_id, "1070",
+                    _fmt_date(period_start), "756", _fmt_chf(fee_chf), "756", _fmt_chf(fee_chf),
+                    "", "DEBT", "", "1", "00.00.00", "JAHRESGEBUEHR", _fmt_date(period_start),
+                    "", "", "", "", "", "", "", "", "", "0",
+                ])
+
+            # Payment on previous cycle's opening_rappen
+            pay_char = "Z"
+            if opening_rappen > 0:
+                eff_pay = payment_class
+                if trajectory_class == "EMERGING_STRESS" and in_second_half:
+                    if eff_pay in {"TRANSACTOR", "CONVENIENCE_REVOLVER"}:
+                        eff_pay = "CHRONIC_REVOLVER"
+                    elif eff_pay == "CHRONIC_REVOLVER" and progress >= 0.75:
+                        eff_pay = "DELINQUENT_DISTRESSED"
+
+                if eff_pay == "TRANSACTOR":
+                    pay_ratio = 1.0
+                    pay_char = "B"
+                elif eff_pay == "CONVENIENCE_REVOLVER":
+                    if rng.random() < 0.28:
+                        pay_ratio = rng.uniform(0.35, 0.75)
+                        pay_char = "M"
+                    else:
+                        pay_ratio = 1.0
+                        pay_char = "B"
+                elif eff_pay == "CHRONIC_REVOLVER":
+                    pay_ratio = rng.uniform(0.08, 0.22)
+                    pay_char = "M"
+                elif eff_pay == "CASH_GAMBLING_STRESS":
+                    if rng.random() < 0.70:
+                        pay_ratio = rng.uniform(0.08, 0.30)
+                        pay_char = "M"
+                    else:
+                        pay_ratio = 1.0
+                        pay_char = "B"
+                else:  # DELINQUENT_DISTRESSED
+                    roll = rng.random()
+                    if roll < 0.38:
+                        pay_ratio = 0.0
+                        pay_char = "N"
+                        delinq_count += 1
+                    elif roll < 0.75:
+                        pay_ratio = rng.uniform(0.05, 0.15)
+                        pay_char = "1"
+                        delinq_count += 1
+                    else:
+                        pay_ratio = rng.uniform(0.15, 0.40)
+                        pay_char = "M"
+
+                pay_rappen = opening_rappen if pay_ratio >= 0.999 else round(opening_rappen * pay_ratio)
+                pay_date = min(period_end, period_start + dt.timedelta(days=rng.randint(5, 22)))
+                if pay_rappen > 0:
+                    credits_rappen += pay_rappen
+                    pay_chf = pay_rappen / 100.0
+                    if pay_chf > highest_pay_chf:
+                        highest_pay_chf = pay_chf
+                        highest_pay_date = pay_date
+                    txn_seq += 1
+                    txn_rows.append([
+                        f"{pay_date.year}{txn_seq:012d}", acct_id, "1080",
+                        _fmt_date(pay_date), "756", _fmt_chf(pay_chf), "756", _fmt_chf(pay_chf),
+                        "", "CRED", "", "1", "00.00.00", "ZAHLUNG - DANKE", _fmt_date(pay_date),
+                        "", "", "", "", "", "", "", "", "", "0",
+                    ])
+
+                # Interest on revolved balance
+                unpaid_rappen = max(0, opening_rappen - pay_rappen)
+                if unpaid_rappen > 500:
+                    int_rappen = max(100, round(unpaid_rappen * 0.011))
+                    debits_rappen += int_rappen
+                    int_chf = int_rappen / 100.0
+                    txn_seq += 1
+                    txn_rows.append([
+                        f"{period_end.year}{txn_seq:012d}", acct_id, "1010",
+                        _fmt_date(period_end), "756", _fmt_chf(int_chf), "756", _fmt_chf(int_chf),
+                        "", "DEBT", "", "1", "00.00.00", "ZINSEN", _fmt_date(period_end),
+                        "", "", "", "", "", "", "", "", "", "0",
+                    ])
+
+                # Late / reminder fee for delinquency
+                if pay_char in {"N", "1"}:
+                    late_rappen = 3000  # CHF 30
+                    debits_rappen += late_rappen
+                    txn_seq += 1
+                    txn_rows.append([
+                        f"{period_end.year}{txn_seq:012d}", acct_id, "1060",
+                        _fmt_date(period_end), "756", "30", "756", "30",
+                        "", "DEBT", "", "1", "00.00.00", "MAHNGEBUEHR", _fmt_date(period_end),
+                        "", "", "", "", "", "", "", "", "", "0",
+                    ])
+
+            history_chars.append(pay_char)
+
+            # Generate organic transactions for this billing cycle
+            n_tx = max(0, round(rng.uniform(tx_min, tx_max) * acct_freq_mult * spend_mult))
+            cycle_days = max(1, (period_end - period_start).days)
+
+            for _ in range(n_tx):
+                t_date = period_start + dt.timedelta(days=rng.randint(0, cycle_days))
+                post_lag = rng.randint(0, 1)
+                if is_dirty:
+                    post_lag = noise_rng.randint(0, 4)
+                p_date = min(period_end, t_date + dt.timedelta(days=post_lag))
+                c_hash = rng.choice(card_hashes)
+
+                # Decide txn type: cash/gambling stress vs TWINT vs retail
+                if payment_class == "CASH_GAMBLING_STRESS" and rng.random() < 0.24:
+                    if rng.random() < 0.50:
+                        t_code, mcc = "1140", "6011"
+                        amt_chf = round(rng.choice((100.0, 200.0, 300.0, 400.0)) * spend_scale, 2)
+                    else:
+                        t_code, mcc = "1040", "7995"
+                        amt_chf = round(math.exp(rng.gauss(4.4, 0.6)) * spend_scale, 2)
+                elif (
+                    trajectory_class == "EMERGING_STRESS"
+                    and in_second_half
+                    and rng.random() < 0.10
+                ):
+                    t_code, mcc = "1140", "6011"
+                    amt_chf = round(rng.choice((100.0, 200.0)) * spend_scale, 2)
+                elif rng.random() < twint_prob:
+                    t_code, mcc = "1160", ""
+                    amt_chf = round(max(5.0, math.exp(rng.gauss(3.2, 0.55)) * spend_scale), 2)
+                else:
+                    t_code = "1030"
+                    mcc = rng.choice(persona_mccs)
+                    raw_amt = math.exp(rng.gauss(ticket_mu, ticket_sigma)) * acct_amt_mult
+                    amt_chf = round(max(4.5, min(raw_amt, credit_limit_chf * 0.35)), 2)
+
+                # FX handling for retail txns
+                if t_code == "1030" and rng.random() < base_fx_prob:
+                    t_curr, m_country, m_city, fx_rate = rng.choice(FOREIGN_DESTS)
+                    markup_pct = "1.75"
+                    orig_amt = round(amt_chf / fx_rate, 2)
+                    markup_amt = round(amt_chf * 0.0175, 2)
+                    post_amt = round(amt_chf + markup_amt, 2)
+                    dcc_flag = "1" if rng.random() < 0.16 else "0"
+                    ex_str = f"{fx_rate:.3f}".rstrip("0").rstrip(".")
+                    mk_amt_str = _fmt_chf(markup_amt)
+                else:
+                    t_curr, m_country, m_city = "756", "CHE", rng.choice(SWISS_CITIES)
+                    orig_amt = amt_chf
+                    post_amt = amt_chf
+                    markup_pct, mk_amt_str, ex_str, dcc_flag = "", "", "", "0"
+
+                if t_code == "1160":
+                    m_name, m_city, m_country, m_id, term_id, auth_code = (
+                        "", "", "", "", "", ""
+                    )
+                    desc = "TWINT TRANSFER"
+                else:
+                    m_name = rng.choice(MERCHANTS_BY_MCC.get(mcc, ("MERCHANT EXAMPLE",)))
+                    desc = f"{m_name:<22} {m_city:<12} {m_country}"
+                    m_id = str(rng.randint(100000000000000, 999999999999999))
+                    term_id = "".join(rng.choices("0123456789ABCDEFGHJKLMNPQRSTUVWX", k=8))
+                    auth_code = f"{rng.randint(0, 999999):06d}"
+
+                t_time = f"{rng.randint(0, 23):02d}.{rng.randint(0, 59):02d}.{rng.randint(0, 59):02d}"
+
+                # Dirty-noise mutations (uses isolated noise_rng so latent accounts match baseline!)
+                out_t_code = t_code
+                out_mcc = mcc
+                if is_dirty:
+                    if t_code in {"1030", "1040", "1140"} and noise_rng.random() < 0.07:
+                        out_mcc = ""
+                    if noise_rng.random() < 0.015:
+                        out_t_code = "9999"
+                    if noise_rng.random() < 0.05:
+                        t_time = ""
+
+                post_rappen = round(post_amt * 100)
+                debits_rappen += post_rappen
+                txn_seq += 1
+                txn_rows.append([
+                    f"{t_date.year}{txn_seq:012d}", acct_id, out_t_code,
+                    _fmt_date(t_date), t_curr, _fmt_chf(orig_amt), "756", _fmt_chf(post_amt),
+                    c_hash, "DEBT", out_mcc, "1", t_time, desc, _fmt_date(p_date),
+                    markup_pct, mk_amt_str, ex_str, auth_code, m_id, m_name, m_city, m_country,
+                    term_id, dcc_flag,
+                ])
+
+                # Occasional retail/ecom reversal
+                rev_prob = 0.035 if is_dirty else 0.012
+                if t_code == "1030" and rng.random() < rev_prob:
+                    rev_code = "1130" if mcc in {"5999", "5964"} else "1120"
+                    credits_rappen += post_rappen
+                    txn_seq += 1
+                    txn_rows.append([
+                        f"{p_date.year}{txn_seq:012d}", acct_id, rev_code,
+                        _fmt_date(p_date), "756", _fmt_chf(post_amt), "756", _fmt_chf(post_amt),
+                        c_hash, "CRED", out_mcc, "1", "00.00.00", desc, _fmt_date(p_date),
+                        "", "", "", auth_code, m_id, m_name, m_city, m_country, term_id, "0",
+                    ])
+
+            # Dirty-noise: inject occasional one-off whale spike (~5% of accounts in a middle cycle)
+            if is_dirty and m_idx == months // 2 and noise_rng.random() < 0.06:
+                whale_chf = round(noise_rng.uniform(12000.0, 28000.0), 2)
+                whale_rappen = round(whale_chf * 100)
+                debits_rappen += whale_rappen
+                w_date = period_start + dt.timedelta(days=5)
+                txn_seq += 1
+                txn_rows.append([
+                    f"{w_date.year}{txn_seq:012d}", acct_id, "1030",
+                    _fmt_date(w_date), "756", _fmt_chf(whale_chf), "756", _fmt_chf(whale_chf),
+                    main_card_hash, "DEBT", "8099", "1", "10.15.00",
+                    "MED PRAXIS             ZURICH       CHE", _fmt_date(w_date),
+                    "", "", "", "999111", "999999999999999", "MED PRAXIS", "ZURICH", "CHE",
+                    "WHALE001", "0",
+                ])
+
+            closing_rappen = opening_rappen + debits_rappen - credits_rappen
+            if closing_rappen < 0:
+                # Rebalance credits so statement balance never goes negative
+                credits_rappen += closing_rappen
+                closing_rappen = 0
+
+            min_pay_rappen = (
+                closing_rappen
+                if fixed_pay_code == "FULL"
+                else min(closing_rappen, max(5000, round(closing_rappen * 0.05)))
+            )
+            limit_rappen = round(credit_limit_chf * 100)
+
+            stmt_rows.append([
+                stmt_id, acct_id, _fmt_date(period_end),
+                _fmt_date(period_start), _fmt_date(period_end), _fmt_date(due_date),
+                "756", str(opening_rappen), str(debits_rappen), str(credits_rappen),
+                str(closing_rappen), str(min_pay_rappen), str(limit_rappen),
+                fixed_pay_code, "REGL",
+            ])
+            opening_rappen = closing_rappen
+
+        # Payment history: 24 chars, newest cycles on left, padded with Z
+        ph_recent = "".join(reversed(history_chars))[:24]
+        payment_history = ph_recent.ljust(24, "Z")
+
+        auto_status = "DQPD" if delinq_count >= 3 else ""
+        manual_status = "CLOS" if (spend_persona == "LOW_ACTIVITY_DORMANT" and rng.random() < 0.15) else ""
+
+        acct_rows.append([
+            "ABC1", acct_type_code, acct_id, cust_id,
+            _fmt_chf(credit_limit_chf), _fmt_chf(cash_limit_chf),
+            str(base_cycle_nbr), str(pref_cycle_day), str(num_active_cards),
+            str(opening_rappen), auto_status, manual_status, direct_debit,
+            _fmt_date(open_date), payment_history,
+            _fmt_date(highest_pay_date), _fmt_chf(highest_pay_chf),
+            guarantee_code, fixed_pay_code, travel_ins, segment_code,
+        ])
+
+        # Cards rows (using final opening_rappen so available_amt reconciles)
+        bal_chf = opening_rappen / 100.0
+        issue_d = dt.date(max(2021, end_year - rng.randint(1, 3)), rng.randint(1, 12), rng.randint(1, 25))
+        valid_from = dt.date(issue_d.year, issue_d.month, 1)
+        valid_to = _safe_date(issue_d.year + 5, issue_d.month, 31)
+        is_virtual = "1" if (spend_persona == "DIGITAL_ECOM" and rng.random() < 0.45) or rng.random() < 0.08 else "0"
+        card_status = "CLOSED" if manual_status == "CLOS" else "READY"
+        avail_chf = 0.0 if card_status != "READY" else max(0.0, round(credit_limit_chf - bal_chf, 2))
+
+        card_rows.append([
+            _hex16(rng, "0C"), acct_id, cust_id, product, org_code, main_card_hash,
+            bin_prefix + "".join(rng.choices("0123456789", k=10)),
+            card_status, "", _hex16(rng, "0C"), str(rng.randint(1, 3)), "0603", "PROD",
+            _fmt_date(issue_d), _fmt_date(valid_from), _fmt_date(valid_to),
+            f"{family_name} {first_name}"[:20], "CHF",
+            _fmt_chf(credit_limit_chf), _fmt_chf(cash_limit_chf), _fmt_chf(avail_chf), "0",
+            first_name, family_name, _fmt_date(birth_date), branch, "1", is_virtual, "1",
+        ])
+
+        if addl_info is not None:
+            a_cid, a_fn, a_ln, a_bd, a_br, addl_hash = addl_info
+            a_limit = round(credit_limit_chf * 0.5, 2)
+            card_rows.append([
+                _hex16(rng, "0C"), acct_id, a_cid, product, org_code, addl_hash,
+                bin_prefix + "".join(rng.choices("0123456789", k=10)),
+                "READY", "", _hex16(rng, "0C"), "1", "0603", "PROD",
+                _fmt_date(issue_d), _fmt_date(valid_from), _fmt_date(valid_to),
+                f"{a_ln} {a_fn}"[:20], "CHF",
+                _fmt_chf(a_limit), _fmt_chf(cash_limit_chf), _fmt_chf(a_limit), "0",
+                a_fn, a_ln, _fmt_date(a_bd), a_br, "1", "0", "1",
+            ])
+
+        truth_rows.append([acct_id, payment_class, spend_persona, trajectory_class])
+
+    # Write exact 7 tables
+    _write_csv(
+        out_dir / "customers.csv",
+        ("customer_id", "first_name", "family_name", "birth_date", "language_code",
+         "gender_code", "branch_code", "main_contact_id"),
+        cust_rows, sample_dir, sample_n,
+    )
+    _write_csv(
+        out_dir / "accounts.csv",
+        ("institution_code", "account_type_code", "account_id", "customer_id", "credit_limit_amt",
+         "cash_limit_amt", "current_cycle_nbr", "preferred_cycle_day", "number_active_cards",
+         "current_balance_amt", "auto_status_code", "manual_status_code", "direct_debit_flag",
+         "open_date", "payment_history", "highest_payment_date", "highest_payment_amt",
+         "guarantee_type_code", "fixed_payment_code", "travel_insurance_flag", "segment_code"),
+        acct_rows, sample_dir, sample_n,
+    )
+    _write_csv(
+        out_dir / "cards.csv",
+        ("card_id", "account_id", "customer_id", "product", "card_organization_code",
+         "card_number_hash", "pan", "card_status", "plastic_status_code", "plastic_id",
+         "plastic_issue_nbr", "plastic_style_code", "production_status_code", "issue_date",
+         "valid_from_date", "valid_to_date", "embosser_name", "currency_code",
+         "spending_limit_amt", "cash_limit_amt", "available_amt", "transferable_credit_amt",
+         "holder_first_name", "holder_family_name", "holder_birth_date", "branch_code",
+         "secure3d_enrolled", "is_virtual", "money_send_flag"),
+        card_rows, sample_dir, sample_n,
+    )
+    _write_csv(
+        out_dir / "account_statements.csv",
+        ("statement_id", "account_id", "statement_date", "period_start_date", "period_end_date",
+         "payment_due_date", "currency_code", "opening_balance_amt", "total_debits_amt",
+         "total_credits_amt", "closing_balance_amt", "closing_min_payment_amt",
+         "credit_limit_amt", "fixed_payment_code", "statement_type_code"),
+        stmt_rows, sample_dir, sample_n,
+    )
+    _write_csv(
+        out_dir / "cleared_transactions.csv",
+        ("transaction_id", "account_id", "txn_type_code", "txn_date", "txn_currency",
+         "txn_amount", "posting_currency", "posting_amount", "card_number_hash",
+         "debit_credit_code", "mcc", "on_statement_flag", "txn_time", "txn_description",
+         "posting_date", "markup_pct", "markup_amt", "exchange_rate", "authorization_code",
+         "merchant_id", "merchant_name", "merchant_city", "merchant_country",
+         "terminal_id", "dcc_flag"),
+        txn_rows, sample_dir, sample_n,
+    )
+    _write_csv(
+        out_dir / "merchant_categories.csv",
+        ("mcc", "category_name", "mcc_group", "group_name"),
+        [list(r) for r in MERCHANT_CATEGORIES], sample_dir, sample_n,
+    )
+    _write_csv(
+        out_dir / "txn_type_codes.csv",
+        ("institution_code", "txn_type_code", "description", "type_group", "debit_credit_code"),
+        [list(r) for r in TXN_TYPE_CODES], sample_dir, sample_n,
+    )
+
+    if truth_out is not None:
+        truth_out.parent.mkdir(parents=True, exist_ok=True)
+        with truth_out.open("w", encoding="utf-8", newline="") as tf:
+            tw = csv.writer(tf)
+            tw.writerow(("account_id", "payment_class", "spend_persona", "trajectory_class"))
+            tw.writerows(truth_rows)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="Generate synthetic Swiss credit-card data (Python 3 stdlib only)."
+    )
+    p.add_argument("--customers", type=int, default=500, help="Number of main accounts")
+    p.add_argument("--months", type=int, default=12, help="Statement months per account")
+    p.add_argument("--end", default="2026-11", help="Last statement month (YYYY-MM)")
+    p.add_argument("--seed", type=int, default=2026, help="PRNG seed")
+    p.add_argument("--out", required=True, help="Output folder for 7 CSV tables")
+    p.add_argument("--sample", type=int, default=None, help="Also write N-row sample per table")
+    p.add_argument(
+        "--scenario",
+        default="baseline",
+        choices=sorted(SCENARIOS),
+        help="Variation-cluster stress scenario",
+    )
+    p.add_argument(
+        "--truth-out",
+        default=None,
+        help="Optional isolated CSV path for latent 3-axis ground truth (outside --out)",
+    )
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    out_dir = Path(args.out)
+    truth_out = Path(args.truth_out) if args.truth_out else None
+    if truth_out is not None and out_dir.resolve() in truth_out.resolve().parents:
+        raise ValueError("--truth-out must be outside --out to preserve model blindness")
+    generate_dataset(
+        customers_n=args.customers,
+        months=args.months,
+        end_ym=args.end,
+        seed=args.seed,
+        out_dir=out_dir,
+        scenario=args.scenario,
+        sample_n=args.sample,
+        truth_out=truth_out,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

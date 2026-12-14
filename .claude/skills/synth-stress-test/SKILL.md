@@ -10,9 +10,9 @@ description: Read BEFORE writing or modifying src/hackathon/synth/generate.py or
 2. **Deterministic seeding:** Same `--seed` + args MUST produce byte-identical CSVs.
 3. **Zero real data:** Nonsense test names (`*-TESTFN`, `*-TESTDATALN`), synthetic 16-char hex IDs, test BINs (`411111`, `555555`), invented branch codes (`CHZH`, `CHBE`, `CHGE`, `CHBS`, `CHSG`, `CHTI`), fictional merchant names.
 4. **Exact schema & CLI (`SPEC.md` [DATA-1], [SYNTH-1]):**
-   - `--customers` (500), `--months` (12), `--end` (`2026-11`), `--seed` (`2026`), `--out`, `--sample N`, `--scenario` (`baseline`), `--write-truth`.
+   - `--customers` (500), `--months` (12), `--end` (`2026-11`), `--seed` (`2026`), `--out`, `--sample N`, `--scenario` (`baseline`), `--truth-out PATH`.
    - Exact column order across all 7 tables; empty cell = null; Rappen scaling matches canonical dataset.
-5. **Ground-truth isolation:** `--write-truth` writes `ground_truth.csv` to a separate sidecar path (never inside the 7-table CSV input directory consumed by the classifier).
+5. **Ground-truth isolation:** `--truth-out PATH` writes `ground_truth.csv` strictly outside `--out` (refuses paths inside `--out`).
 
 ## Required 5 Variation-Cluster Scenarios
 

@@ -70,13 +70,21 @@ Every account is classified along three orthogonal behavioral axes (plus soft pr
 ## [SYNTH-1] Synthetic Generator & Variation Clusters
 
 - `src/hackathon/synth/generate.py` uses **Python 3 standard library only**.
-- CLI flags: `--customers` (default `500`), `--months` (default `12`), `--end` (default `2026-11`), `--seed` (default `2026`), `--out` (folder), `--sample N` (optional N-row sample per table), `--scenario` (default `baseline`), `--write-truth` (optional flag writing `ground_truth.csv` to a separate sidecar path).
+- CLI flags: `--customers` (default `500`), `--months` (default `12`), `--end` (default `2026-11`), `--seed` (default `2026`), `--out` (folder), `--sample N` (optional N-row sample per table in `<out>/sample/`), `--scenario` (default `baseline`), `--truth-out PATH` (optional isolated CSV path strictly outside `--out`).
 - **5 Variation-Cluster Scenarios:**
   1. `baseline` — Swiss portfolio baseline matching [DATA-1]/[DATA-2].
   2. `recession-stress` — 2× revolver & delinquency prevalence, lower discretionary spend.
-  3. `affluent-fx-skew` — 1.6× spend scale, heavy FX/travel/luxury, higher commercial share.
-  4. `prod-dirty-noise` — missing MCCs/times, unknown `txn_type_code`, posting lags, extra reversals, whale spike outliers.
+  3. `affluent-fx-skew` — 1.65× spend scale, heavy FX/travel/luxury, higher commercial share.
+  4. `prod-dirty-noise` — shares exact latent accounts/truth with `baseline` for the same seed, plus missing MCCs/times, unknown `txn_type_code` (`9999`), posting lags, elevated reversals, and one-off whale spikes.
   5. `abrupt-drift` — strong mid-year behavioral switches (transactor→revolver, active→attrition).
+
+## [SYNTH-2] External Public Dataset Adapters
+
+- `src/hackathon/adapters/public_mapper.py` maps real **UCI Default of Credit Card Clients** (`UCI_Credit_Card.csv`, 30k real accounts with 6-month limits, bills, payments, and delinquency codes) — optionally paired with **Sparkov** swipe streams (`SPARKOV_TO_MCC`) — into the canonical 7-table Swiss schema for generator-free testing.
+
+## [CI-1] Unified `ci-lib` & GitHub Actions Contract
+
+- `ci/manifest.env` + `ci/contract.sh` implement the `ci-lib` workspace contract (`ci-light`, `ci-heavy`, `ci-nightly`), runnable locally via `bash ~/ci-lib/gate/gate.sh ci-light` (producing `ci/gate-verdict.json`), ready for GitHub Actions (`ci/github-ci.example.yml` → `.github/workflows/ci.yml` once PAT has `Workflows: write`), and ready for local Gitea + `ci-ops` onboarding without rewrite.
 
 ---
 

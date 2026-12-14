@@ -1,0 +1,145 @@
+from __future__ import annotations
+
+import csv
+import subprocess
+import sys
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+from hackathon.contract import EXPECTED_TABLES, load_dataset
+
+GEN_SCRIPT = Path(__file__).resolve().parent.parent / "src" / "hackathon" / "synth" / "generate.py"
+
+
+def _run_gen(
+    out_dir: Path,
+    *,
+    customers: int = 80,
+    months: int = 12,
+    seed: int = 2026,
+    scenario: str = "baseline",
+    sample: int | None = None,
+    truth_out: Path | None = None,
+) -> None:
+    cmd = [
+        sys.executable,
+        str(GEN_SCRIPT),
+        "--customers",
+        str(customers),
+        "--months",
+        str(months),
+        "--end",
+        "2026-11",
+        "--seed",
+        str(seed),
+        "--out",
+        str(out_dir),
+        "--scenario",
+        scenario,
+    ]
+    if sample is not None:
+        cmd += ["--sample", str(sample)]
+    if truth_out is not None:
+        cmd += ["--truth-out", str(truth_out)]
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    assert res.returncode == 0, f"generate.py failed: {res.stderr}\n{res.stdout}"
+
+
+def test_baseline_schema_determinism_sample_and_contract_roundtrip(tmp_path: Path) -> None:
+    out1 = tmp_path / "run1"
+    out2 = tmp_path / "run2"
+    truth1 = tmp_path / "truth1.csv"
+
+    _run_gen(out1, customers=60, months=12, seed=42, sample=5, truth_out=truth1)
+    _run_gen(out2, customers=60, months=12, seed=42)
+
+    # Exact 7 tables, no ground_truth leaked inside dataset dir
+    assert not (out1 / "ground_truth.csv").exists()
+    assert truth1.exists()
+
+    for tbl, expected_cols in EXPECTED_TABLES.items():
+        p1 = out1 / tbl
+        p2 = out2 / tbl
+        assert p1.exists(), f"missing {tbl}"
+        # Byte-identical determinism for same seed
+        assert p1.read_bytes() == p2.read_bytes(), f"non-deterministic output in {tbl}"
+        with p1.open(encoding="utf-8") as f:
+            header = next(csv.reader(f))
+        assert tuple(header) == expected_cols
+
+        sample_p = out1 / "sample" / tbl
+        assert sample_p.exists()
+        with sample_p.open(encoding="utf-8") as f:
+            sample_rows = list(csv.reader(f))
+        assert 1 <= len(sample_rows) - 1 <= 5
+
+    # Round-trip through contract loader
+    bundle = load_dataset(out1)
+    assert bundle.diagnostics.row_counts["accounts.csv"] == 60
+    assert bundle.diagnostics.row_counts["customers.csv"] > 60  # additional cardholders exist
+    assert bundle.diagnostics.row_counts["account_statements.csv"] == 60 * 12
+    assert bundle.diagnostics.statement_scale == 100.0
+    assert bundle.diagnostics.balance_scale == 100.0
+    assert bundle.diagnostics.statement_math_ok_rate == pytest.approx(1.0, abs=1e-6)
+    assert bundle.diagnostics.out_of_cycle_txn_rate < 0.02
+
+    # Verify zero real data patterns
+    assert bundle.customers["first_name"].str.endswith("-TESTFN").all()
+    assert bundle.customers["family_name"].str.endswith("-TESTDATALN").all()
+    assert bundle.cards["pan"].str.startswith(("411111", "555555")).all()
+
+    # Ground truth has all 3 axes for every account
+    gt = pd.read_csv(truth1)
+    assert len(gt) == 60
+    assert set(gt.columns) >= {"account_id", "payment_class", "spend_persona", "trajectory_class"}
+    assert set(gt["account_id"]) == set(bundle.accounts["account_id"])
+
+
+def test_five_variation_cluster_scenarios_shift_as_specified(tmp_path: Path) -> None:
+    scenarios = [
+        "baseline",
+        "recession-stress",
+        "affluent-fx-skew",
+        "prod-dirty-noise",
+        "abrupt-drift",
+    ]
+    bundles = {}
+    truths = {}
+    for sc in scenarios:
+        out_dir = tmp_path / sc
+        truth_p = tmp_path / f"{sc}_truth.csv"
+        _run_gen(out_dir, customers=100, months=12, seed=2026, scenario=sc, truth_out=truth_p)
+        bundles[sc] = load_dataset(out_dir)
+        truths[sc] = pd.read_csv(truth_p)
+        assert bundles[sc].diagnostics.statement_math_ok_rate == pytest.approx(1.0, abs=1e-6)
+
+    # 1. recession-stress has higher stress/revolver/delinquent share than baseline
+    stress_classes = {"CHRONIC_REVOLVER", "CASH_GAMBLING_STRESS", "DELINQUENT_DISTRESSED"}
+    base_stress = truths["baseline"]["payment_class"].isin(stress_classes).mean()
+    rec_stress = truths["recession-stress"]["payment_class"].isin(stress_classes).mean()
+    assert rec_stress > base_stress + 0.10
+
+    # 2. affluent-fx-skew has higher median organic spend and FX share than baseline
+    base_org = bundles["baseline"].transactions.query("txn_role == 'organic_spend'")
+    aff_org = bundles["affluent-fx-skew"].transactions.query("txn_role == 'organic_spend'")
+    assert aff_org["posting_amount"].median() > base_org["posting_amount"].median() * 1.25
+    assert (
+        bundles["affluent-fx-skew"].diagnostics.fx_share_organic
+        > bundles["baseline"].diagnostics.fx_share_organic + 0.05
+    )
+
+    # 3. prod-dirty-noise shares EXACT latent truth with baseline for same seed, plus real dirt
+    pd.testing.assert_frame_equal(truths["baseline"], truths["prod-dirty-noise"])
+    dirty_d = bundles["prod-dirty-noise"].diagnostics
+    assert dirty_d.missing_mcc_rate_organic > 0.03
+    assert dirty_d.unknown_txn_type_rate > 0.005
+    assert dirty_d.whale_spike_count >= 1
+    assert dirty_d.reversal_rate > bundles["baseline"].diagnostics.reversal_rate
+
+    # 4. abrupt-drift has elevated SILENT_ATTRITION + EMERGING_STRESS share
+    drift_classes = {"SILENT_ATTRITION", "EMERGING_STRESS"}
+    base_drift = truths["baseline"]["trajectory_class"].isin(drift_classes).mean()
+    abrupt_drift = truths["abrupt-drift"]["trajectory_class"].isin(drift_classes).mean()
+    assert abrupt_drift > base_drift + 0.15

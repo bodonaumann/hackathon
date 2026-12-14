@@ -14,9 +14,19 @@ uv run ruff check src tests
 
 ## Architecture
 
-- **Synthetic stress-test generator (stdlib-only):** `python3 src/hackathon/synth/generate.py --out out/baseline --scenario baseline`
-- **Production classifier CLI:** `uv run hackathon-classify --in <dataset_dir_or_zip> --out <output_dir>`
-- **Multi-world benchmark:** runs the classifier blind across 5 synthetic shift scenarios (`baseline`, `recession-stress`, `affluent-fx-skew`, `prod-dirty-noise`, `abrupt-drift`) plus the seed dataset.
+- **Data contract & denoiser:** `src/hackathon/contract/` — loads dir or `.zip`, auto-normalizes CHF vs Rappen, aligns transactions to billing cycles, denoises unknown codes/missing MCCs/whale spikes.
+- **Synthetic stress-test generator (stdlib-only):**
+  ```bash
+  python3 src/hackathon/synth/generate.py --out out/baseline --scenario baseline --truth-out out/baseline_truth.csv
+  ```
+- **Public real-data adapter:** `src/hackathon/adapters/public_mapper.py` maps real UCI Credit Card Clients (+ optional Sparkov swipes) into the 7-table Swiss schema for generator-free testing.
+- **Unified CI (`ci-lib` + GitHub Actions):**
+  ```bash
+  bash ci/contract.sh ci-light                 # lint + full pytest suite
+  bash ci/contract.sh ci-heavy                 # + 5-scenario 250-account round-trip
+  bash ~/ci-lib/gate/gate.sh ci-light          # local ci-lib verdict runner (ci/gate-verdict.json)
+  ```
+- **Production classifier CLI (Phase 3):** `uv run hackathon-classify --in <dataset_dir_or_zip> --out <output_dir>`
 
 ## Documentation Contract
 

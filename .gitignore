@@ -14,3 +14,6 @@ runs/
 !tests/fixtures/**/*.csv
 .env
 .env.*
+ci/gate-*.log
+ci/gate-verdict.json
+
