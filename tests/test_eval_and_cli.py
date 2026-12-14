@@ -56,17 +56,21 @@ def test_multiworld_benchmark_enforces_invariance_and_cross_world_bars() -> None
     assert report.scale_invariance_pay >= 0.98
     assert report.scale_invariance_spend >= 0.95
     assert report.scale_invariance_traj >= 0.95
+    assert report.scale_invariance_segment >= 0.95
     assert report.noise_invariance_pay >= 0.90
     assert report.noise_invariance_spend >= 0.85
+    assert report.noise_invariance_segment >= 0.85
 
     mean_pay_f1 = sum(w.payment_macro_f1 for w in report.worlds) / len(report.worlds)
     mean_spend_ari = sum(w.spend_ari for w in report.worlds) / len(report.worlds)
     mean_spend_f1 = sum(w.spend_macro_f1 for w in report.worlds) / len(report.worlds)
     mean_traj_f1 = sum(w.trajectory_macro_f1 for w in report.worlds) / len(report.worlds)
+    mean_seg_f1 = sum(w.segment_macro_f1 for w in report.worlds) / len(report.worlds)
     assert mean_pay_f1 >= 0.75, f"mean payment macro-F1 {mean_pay_f1:.3f}"
     assert mean_spend_ari >= 0.80, f"mean spend ARI {mean_spend_ari:.3f}"
     assert mean_spend_f1 >= 0.80, f"mean spend macro-F1 {mean_spend_f1:.3f}"
     assert mean_traj_f1 >= 0.80, f"mean trajectory macro-F1 {mean_traj_f1:.3f}"
+    assert mean_seg_f1 >= 0.75, f"mean 6-segment macro-F1 {mean_seg_f1:.3f}"
 
 
 def test_permute_static_fields_mutates_all_static_columns(tmp_path: Path) -> None:

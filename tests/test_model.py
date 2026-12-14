@@ -9,6 +9,7 @@ from sklearn.metrics import adjusted_rand_score, f1_score
 from hackathon.contract import load_dataset
 from hackathon.features import FEATURE_BLOCKS, extract_features
 from hackathon.model import (
+    CUSTOMER_SEGMENTS,
     PAYMENT_CLASSES,
     SPEND_PERSONAS,
     TRAJECTORY_CLASSES,
@@ -70,6 +71,9 @@ def test_classifier_outputs_valid_3_axes_and_hits_accuracy_bars_on_baseline(
     preds = res.predictions
 
     assert len(preds) == 250
+    assert set(preds["customer_segment"]) <= set(CUSTOMER_SEGMENTS)
+    assert ((preds["segment_conf"] >= 0.0) & (preds["segment_conf"] <= 1.0)).all()
+    assert "secondary_segments" in preds.columns
     assert set(preds["payment_class"]) <= set(PAYMENT_CLASSES)
     assert set(preds["spend_persona"]) <= set(SPEND_PERSONAS)
     assert set(preds["trajectory_class"]) <= set(TRAJECTORY_CLASSES)
@@ -93,6 +97,38 @@ def test_classifier_outputs_valid_3_axes_and_hits_accuracy_bars_on_baseline(
     assert res.cluster_quality.spend_silhouette > 0.15
     assert res.cluster_quality.spend_davies_bouldin > 0.0
     assert np.isfinite(res.cluster_quality.gmm_bic)
+    assert np.isfinite(res.cluster_quality.segment_silhouette)
+
+
+def test_six_issue2_customer_segments_separate_cleanly_on_seed_dataset() -> None:
+    seed_zip = Path("/home/flapci/dataset/full_dataset.zip")
+    if not seed_zip.exists():
+        return
+    bundle = load_dataset(seed_zip)
+    res = CustomerClassifier(seed=2026).fit_predict(bundle)
+    preds = res.predictions
+    feat = res.feature_matrix
+    ctx = res.profile_context
+
+    counts = preds["customer_segment"].value_counts()
+    for seg in CUSTOMER_SEGMENTS:
+        assert counts.get(seg, 0) >= 20, f"Segment {seg} under-populated on seed: {counts.to_dict()}"
+
+    joined = preds.join(feat).join(ctx)
+    fs = joined[joined["customer_segment"] == "FREQUENT_SHOPPERS"]
+    tr = joined[joined["customer_segment"] == "TRAVEL_ORIENTED"]
+    hv = joined[joined["customer_segment"] == "HIGH_VALUE_HIGH_ENGAGEMENT"]
+    de = joined[joined["customer_segment"] == "DINING_EVERYDAY"]
+    dc = joined[joined["customer_segment"] == "DECLINING_ACTIVITY"]
+    rv = joined[joined["customer_segment"] == "REVOLVER"]
+
+    assert fs["mcc_retail_ecom_share"].median() >= 0.65
+    assert tr["fx_txn_share"].median() >= 0.35
+    assert tr["mcc_travel_only_share"].median() >= 0.35
+    assert hv["mean_cycle_spend_chf"].median() > de["mean_cycle_spend_chf"].median() * 3.0
+    assert de["mcc_dining_grocery_share"].median() >= 0.45
+    assert dc["spend_velocity_ratio"].median() < -0.35
+    assert rv["full_pay_rate"].median() < 0.85
 
 
 def test_classifier_is_noise_invariant_between_clean_and_dirty_twin(tmp_path: Path) -> None:

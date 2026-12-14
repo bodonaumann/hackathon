@@ -1,6 +1,7 @@
-"""Dataset-adaptive feature weighting and 3-axis soft customer classifier."""
+"""Dataset-adaptive feature weighting, 6-segment classification, and 3-axis diagnostics."""
 
 from hackathon.model.classifier import (
+    CUSTOMER_SEGMENTS,
     PAYMENT_CLASSES,
     SPEND_PERSONAS,
     TRAJECTORY_CLASSES,
@@ -12,6 +13,7 @@ from hackathon.model.classifier import (
 )
 
 __all__ = [
+    "CUSTOMER_SEGMENTS",
     "PAYMENT_CLASSES",
     "SPEND_PERSONAS",
     "TRAJECTORY_CLASSES",

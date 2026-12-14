@@ -45,6 +45,8 @@ class WorldMetrics:
     attrition_precision: float
     emerging_stress_recall: float
     emerging_stress_precision: float
+    segment_macro_f1: float = 0.0
+    segment_ari: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -56,9 +58,11 @@ class BenchmarkReport:
     noise_invariance_pay: float
     noise_invariance_spend: float
     noise_invariance_traj: float
+    noise_invariance_segment: float
     scale_invariance_pay: float
     scale_invariance_spend: float
     scale_invariance_traj: float
+    scale_invariance_segment: float
     static_leakage_agreement: float
 
     def to_dict(self) -> dict[str, Any]:
@@ -67,9 +71,11 @@ class BenchmarkReport:
             "noise_invariance_pay": self.noise_invariance_pay,
             "noise_invariance_spend": self.noise_invariance_spend,
             "noise_invariance_traj": self.noise_invariance_traj,
+            "noise_invariance_segment": self.noise_invariance_segment,
             "scale_invariance_pay": self.scale_invariance_pay,
             "scale_invariance_spend": self.scale_invariance_spend,
             "scale_invariance_traj": self.scale_invariance_traj,
+            "scale_invariance_segment": self.scale_invariance_segment,
             "static_leakage_agreement": self.static_leakage_agreement,
         }
 
@@ -162,6 +168,7 @@ def measure_bootstrap_stability(
     n_sub = max(20, round(len(all_ids) * 0.80))
 
     aris: dict[str, list[float]] = {
+        "customer_segment": [],
         "payment_class": [],
         "spend_persona": [],
         "trajectory_class": [],
@@ -278,6 +285,18 @@ def run_multiworld_benchmark(
                         ),
                         4,
                     ),
+                    segment_macro_f1=round(
+                        float(
+                            f1_score(
+                                gt["customer_segment"], preds["customer_segment"], average="macro"
+                            )
+                        ),
+                        4,
+                    ),
+                    segment_ari=round(
+                        float(adjusted_rand_score(gt["customer_segment"], preds["customer_segment"])),
+                        4,
+                    ),
                 )
             )
 
@@ -295,7 +314,8 @@ def run_multiworld_benchmark(
 
         static_agree = float(
             (
-                (p_base["payment_class"] == p_perm["payment_class"])
+                (p_base["customer_segment"] == p_perm["customer_segment"])
+                & (p_base["payment_class"] == p_perm["payment_class"])
                 & (p_base["spend_persona"] == p_perm["spend_persona"])
                 & (p_base["trajectory_class"] == p_perm["trajectory_class"])
             ).mean()
@@ -312,6 +332,9 @@ def run_multiworld_benchmark(
         noise_invariance_traj=round(
             float((p_base["trajectory_class"] == p_dirty["trajectory_class"]).mean()), 4
         ),
+        noise_invariance_segment=round(
+            float((p_base["customer_segment"] == p_dirty["customer_segment"]).mean()), 4
+        ),
         scale_invariance_pay=round(
             float((p_base["payment_class"] == p_scaled["payment_class"]).mean()), 4
         ),
@@ -320,6 +343,9 @@ def run_multiworld_benchmark(
         ),
         scale_invariance_traj=round(
             float((p_base["trajectory_class"] == p_scaled["trajectory_class"]).mean()), 4
+        ),
+        scale_invariance_segment=round(
+            float((p_base["customer_segment"] == p_scaled["customer_segment"]).mean()), 4
         ),
         static_leakage_agreement=round(static_agree, 4),
     )

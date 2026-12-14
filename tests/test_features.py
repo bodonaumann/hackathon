@@ -59,6 +59,12 @@ def test_features_complete_finite_and_zero_static_leakage(tmp_path: Path) -> Non
 
     expected_cols = [c for cols in FEATURE_BLOCKS.values() for c in cols]
     assert list(f1.features.columns) == expected_cols
+    assert {
+        "mcc_retail_ecom_share",
+        "mcc_dining_grocery_share",
+        "mcc_travel_only_share",
+        "spend_stability",
+    } <= set(f1.features.columns)
     assert len(f1.features) == 80
     assert np.isfinite(f1.features.to_numpy(dtype=float)).all()
 

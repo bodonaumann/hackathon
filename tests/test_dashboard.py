@@ -47,6 +47,13 @@ def test_render_dashboard_html_embeds_profiles_pca_weights_and_accounts(tmp_path
     assert "tab-technical" in html
     assert "heroTakeaway" in html
     assert "why" in html  # plain-English per-account explanation
+    # Issue #2: 6 Canonical Customer Segments featured in dashboard
+    assert "HIGH_VALUE_HIGH_ENGAGEMENT" in html
+    assert "FREQUENT_SHOPPERS" in html
+    assert "TRAVEL_ORIENTED" in html
+    assert "DINING_EVERYDAY" in html
+    assert "DECLINING_ACTIVITY" in html
+    assert "REVOLVER" in html
     # Must be self-contained (zero external CDN script/stylesheet links)
     assert "https://cdn." not in html
     assert "unpkg.com" not in html

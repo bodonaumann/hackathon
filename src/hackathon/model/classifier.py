@@ -15,6 +15,15 @@ from sklearn.mixture import GaussianMixture
 from hackathon.contract.loader import DatasetBundle
 from hackathon.features.extract import FEATURE_BLOCKS, FeatureFrame, extract_features
 
+CUSTOMER_SEGMENTS: tuple[str, ...] = (
+    "HIGH_VALUE_HIGH_ENGAGEMENT",
+    "FREQUENT_SHOPPERS",
+    "TRAVEL_ORIENTED",
+    "DINING_EVERYDAY",
+    "DECLINING_ACTIVITY",
+    "REVOLVER",
+)
+
 PAYMENT_CLASSES: tuple[str, ...] = (
     "TRANSACTOR",
     "CONVENIENCE_REVOLVER",
@@ -120,6 +129,7 @@ class ClusterQuality:
     spend_davies_bouldin: float
     gmm_bic: float
     pca_explained_variance: tuple[float, float]
+    segment_silhouette: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -127,6 +137,7 @@ class ClusterQuality:
             "spend_davies_bouldin": self.spend_davies_bouldin,
             "gmm_bic": self.gmm_bic,
             "pca_explained_variance": list(self.pca_explained_variance),
+            "segment_silhouette": self.segment_silhouette,
         }
 
 
@@ -450,11 +461,18 @@ def _classify_spend_persona_axis(
             0.0,
         )
 
-    # Exclude whale_spike_flag from GMM geometry (SPEC [DATA-3]: spikes must not corrupt personas)
+    # Exclude whale_spike_flag and Issue #2 granular slices from legacy 5-persona GMM geometry
+    _excluded_persona_cols = {
+        "whale_spike_flag",
+        "mcc_retail_ecom_share",
+        "mcc_dining_grocery_share",
+        "mcc_travel_only_share",
+        "spend_stability",
+    }
     cols = [
         c
         for c in (list(FEATURE_BLOCKS["spend_mix"]) + list(FEATURE_BLOCKS["channel_fx"]))
-        if c != "whale_spike_flag"
+        if c not in _excluded_persona_cols
     ]
     active = [c for c in cols if aw.feature_weights.get(c, 0.0) > 0.0]
 
@@ -660,6 +678,238 @@ def _classify_trajectory_axis(
     return labels, confs
 
 
+def _classify_customer_segments(
+    feat: pd.DataFrame,
+    z_feat: pd.DataFrame,
+    aw: AdaptiveWeights,
+    pay_labels: np.ndarray,
+    traj_labels: np.ndarray,
+    *,
+    seed: int,
+) -> tuple[np.ndarray, np.ndarray, list[str], float]:
+    """Primary 6-segment business classification anchored in adaptive transaction/payment/drift signals."""
+    n = len(feat)
+    if n == 0:
+        return np.array([], dtype=object), np.array([], dtype=float), [], 0.0
+
+    revolve = feat["revolving_cycle_rate"].to_numpy(dtype=float)
+    late = feat["missed_or_late_rate"].to_numpy(dtype=float)
+    interest = feat["interest_cycle_rate"].to_numpy(dtype=float)
+    late_fee = feat["late_fee_cycle_rate"].to_numpy(dtype=float)
+    delinq = feat["delinq_status_flag"].to_numpy(dtype=float)
+    cg_cyc = feat["cash_or_gambling_cycle_rate"].to_numpy(dtype=float)
+
+    sp_vel = feat["spend_velocity_ratio"].to_numpy(dtype=float)
+    fr_vel = feat["freq_velocity_ratio"].to_numpy(dtype=float)
+    sp_slp = feat["spend_slope_norm"].to_numpy(dtype=float)
+
+    ret_ecom = feat["mcc_retail_ecom_share"].to_numpy(dtype=float)
+    din_groc = feat["mcc_dining_grocery_share"].to_numpy(dtype=float)
+    groc_din = feat["mcc_groceries_dining_share"].to_numpy(dtype=float)
+    trav_only = feat["mcc_travel_only_share"].to_numpy(dtype=float)
+    trav_lux = feat["mcc_travel_luxury_share"].to_numpy(dtype=float)
+    biz_sh = feat["mcc_business_share"].to_numpy(dtype=float)
+    biz_non_trav = np.maximum(0.0, biz_sh - trav_only)
+    fx_sh = feat["fx_txn_share"].to_numpy(dtype=float)
+    fx_long = feat["fx_travel_longhaul_share"].to_numpy(dtype=float)
+    dcc_sh = feat["dcc_txn_share"].to_numpy(dtype=float)
+
+    sp_rel = feat["spend_rel_log"].to_numpy(dtype=float)
+    sp_rank = feat["spend_rank_pct"].to_numpy(dtype=float)
+    fr_rank = feat["txn_freq_rank_pct"].to_numpy(dtype=float)
+    act_cyc = feat["active_cycle_rate"].to_numpy(dtype=float)
+    stab = feat["spend_stability"].to_numpy(dtype=float)
+    mcc_ent = feat["mcc_entropy"].to_numpy(dtype=float)
+
+    w_rev = _presence(aw, "revolving_cycle_rate")
+    w_late = _presence(aw, "missed_or_late_rate")
+    w_int = _presence(aw, "interest_cycle_rate")
+    w_fee = _presence(aw, "late_fee_cycle_rate")
+    w_del = _presence(aw, "delinq_status_flag")
+    w_cg = _presence(aw, "cash_or_gambling_cycle_rate")
+    w_sp = _presence(aw, "spend_velocity_ratio")
+    w_fr = _presence(aw, "freq_velocity_ratio")
+    w_sl = _presence(aw, "spend_slope_norm")
+    w_ret = _presence(aw, "mcc_retail_ecom_share")
+    w_din = _presence(aw, "mcc_dining_grocery_share")
+    w_gd = _presence(aw, "mcc_groceries_dining_share")
+    w_trav = _presence(aw, "mcc_travel_only_share")
+    w_tlux = _presence(aw, "mcc_travel_luxury_share")
+    w_biz = _presence(aw, "mcc_business_share")
+    w_fx = _presence(aw, "fx_txn_share")
+    w_fxl = _presence(aw, "fx_travel_longhaul_share")
+    w_dcc = _presence(aw, "dcc_txn_share")
+    w_frk = _presence(aw, "txn_freq_rank_pct")
+    w_act = _presence(aw, "active_cycle_rate")
+    w_stab = _presence(aw, "spend_stability")
+    w_ent = _presence(aw, "mcc_entropy")
+
+    # Dataset-level evidence gates prevent hallucinating segments unsupported by dataset schema
+    has_traj = (w_sp > 0.0) or (w_fr > 0.0) or (w_sl > 0.0)
+    travel_seg_ok = (w_trav > 0.0 and float(np.quantile(trav_only, 0.95)) >= 0.25) or (
+        w_fx > 0.0 and float(np.quantile(fx_sh, 0.90)) >= 0.15
+    )
+    shop_seg_ok = w_ret > 0.0 and float(np.quantile(ret_ecom, 0.90)) >= 0.35
+
+    pay_is_revolver = np.isin(
+        pay_labels, ("CHRONIC_REVOLVER", "CASH_GAMBLING_STRESS", "DELINQUENT_DISTRESSED")
+    ).astype(float)
+    is_attrit = (traj_labels == "SILENT_ATTRITION").astype(float) if has_traj else np.zeros(n)
+
+    rev_intensity = (
+        1.6 * w_rev * revolve
+        + 1.2 * w_late * late
+        + 0.9 * w_int * interest
+        + 0.9 * w_fee * late_fee
+        + 0.8 * w_del * delinq
+        + 0.8 * w_cg * cg_cyc
+    )
+    drop_sig = -(
+        0.55 * w_sp * sp_vel
+        + 0.30 * w_fr * np.clip(fr_vel, -1.5, 1.5)
+        + 0.20 * w_sl * np.clip(sp_slp, -2.5, 2.5)
+    )
+    active_pen = 3.5 * pay_is_revolver + 3.0 * is_attrit
+
+    scores = np.zeros((n, len(CUSTOMER_SEGMENTS)), dtype=float)
+
+    # 0: HIGH_VALUE_HIGH_ENGAGEMENT — high net spend, frequent activity, stable broad relationship
+    hv_spend_sig = (
+        2.2 * np.clip(sp_rel, -1.5, 2.0)
+        + 1.6 * (sp_rank - 0.55)
+        + 0.7 * w_act * act_cyc
+        + 0.9 * w_stab * stab
+        + 0.6 * w_ent * mcc_ent
+        + 1.4 * w_biz * biz_non_trav
+    )
+    specialist_pen = (
+        3.2 * np.maximum(0.0, trav_only + fx_sh - 0.60) * (1.0 if travel_seg_ok else 0.0)
+        + 3.2 * np.maximum(0.0, trav_lux - 0.38) * (1.0 if travel_seg_ok else 0.0)
+        + 3.0 * np.maximum(0.0, ret_ecom - 0.52) * (1.0 if shop_seg_ok else 0.0)
+    )
+    scores[:, 0] = hv_spend_sig - specialist_pen - 1.25 - active_pen
+
+    # 1: FREQUENT_SHOPPERS — high share of retail and e-commerce spend
+    if shop_seg_ok:
+        scores[:, 1] = (
+            5.2 * w_ret * ret_ecom
+            + 0.7 * w_frk * fr_rank
+            + 0.4 * w_act * act_cyc
+            - 2.6 * w_din * din_groc
+            - 2.8 * w_trav * trav_only
+            - 1.0 * np.maximum(0.0, sp_rel - 0.65)
+            - 1.65
+            - active_pen
+        )
+    else:
+        scores[:, 1] = -12.0
+
+    # 2: TRAVEL_ORIENTED — airline, hotel, travel MCC activity & cross-border spend
+    if travel_seg_ok:
+        travel_sig = (
+            3.6 * w_trav * trav_only
+            + 1.6 * w_tlux * trav_lux
+            + 2.4 * w_fx * fx_sh
+            + 1.6 * w_fxl * fx_long
+            + 0.8 * w_dcc * dcc_sh
+        )
+        scores[:, 2] = (
+            travel_sig
+            - 3.4 * w_ret * ret_ecom
+            - 1.8 * w_din * din_groc
+            - 2.6 * w_biz * biz_non_trav
+            - 0.75
+            - active_pen
+        )
+    else:
+        scores[:, 2] = -12.0
+
+    # 3: DINING_EVERYDAY — restaurant, grocery, food delivery & everyday domestic mix
+    scores[:, 3] = (
+        2.8 * w_din * din_groc
+        + 1.2 * w_gd * groc_din
+        - 1.6 * w_ret * ret_ecom
+        - 2.2 * w_trav * trav_only
+        - 1.1 * np.maximum(0.0, sp_rel - 0.35)
+        + 0.45
+        - active_pen
+    )
+
+    # 4: DECLINING_ACTIVITY — meaningful drop versus own historical baseline
+    if has_traj:
+        scores[:, 4] = (
+            3.8 * is_attrit
+            + 2.2 * np.maximum(0.0, drop_sig - 0.20)
+            - 2.8 * (1.0 - is_attrit) * (drop_sig < 0.30).astype(float)
+            - 3.5 * pay_is_revolver
+        )
+    else:
+        scores[:, 4] = -12.0
+
+    # 5: REVOLVER — partial or no payments
+    scores[:, 5] = (
+        4.6 * pay_is_revolver
+        + 1.4 * np.maximum(0.0, rev_intensity - 0.65)
+        - 2.6 * (1.0 - pay_is_revolver) * (revolve < 0.45).astype(float)
+    )
+
+    probs = softmax(scores, axis=1)
+    idx = np.argmax(probs, axis=1)
+    labels = np.array([CUSTOMER_SEGMENTS[i] for i in idx])
+    confs = probs[np.arange(n), idx]
+
+    secondary: list[str] = []
+    for i in range(n):
+        prim = labels[i]
+        tags: list[str] = []
+        if prim != "REVOLVER" and (revolve[i] >= 0.15 or late[i] >= 0.15):
+            tags.append("REVOLVER")
+        if prim != "DECLINING_ACTIVITY" and has_traj and (is_attrit[i] > 0.5 or sp_vel[i] <= -0.35):
+            tags.append("DECLINING_ACTIVITY")
+        if prim != "TRAVEL_ORIENTED" and travel_seg_ok and (trav_only[i] >= 0.25 or fx_sh[i] >= 0.25):
+            tags.append("TRAVEL_ORIENTED")
+        if prim != "FREQUENT_SHOPPERS" and shop_seg_ok and ret_ecom[i] >= 0.45:
+            tags.append("FREQUENT_SHOPPERS")
+        if (
+            prim != "HIGH_VALUE_HIGH_ENGAGEMENT"
+            and sp_rank[i] >= 0.75
+            and act_cyc[i] >= 0.80
+            and sp_vel[i] > -0.25
+        ):
+            tags.append("HIGH_VALUE_HIGH_ENGAGEMENT")
+        if prim != "DINING_EVERYDAY" and din_groc[i] >= 0.45:
+            tags.append("DINING_EVERYDAY")
+        secondary.append(", ".join(tags[:2]))
+
+    seg_cols = [
+        c
+        for c in (
+            "revolving_cycle_rate",
+            "missed_or_late_rate",
+            "spend_velocity_ratio",
+            "mcc_retail_ecom_share",
+            "mcc_dining_grocery_share",
+            "mcc_travel_only_share",
+            "fx_txn_share",
+            "spend_rel_log",
+            "txn_freq_rank_pct",
+            "spend_stability",
+        )
+        if c in z_feat.columns and aw.feature_weights.get(c, 0.0) > 0.0
+    ]
+    n_unique = len(set(idx.tolist()))
+    if len(seg_cols) >= 2 and 2 <= n_unique < n:
+        w_seg = np.array([aw.feature_weights[c] for c in seg_cols], dtype=float)
+        x_seg = z_feat[seg_cols].to_numpy(dtype=float) * w_seg
+        seg_sil = float(
+            silhouette_score(x_seg, idx, sample_size=min(n, 5000), random_state=seed)
+        )
+    else:
+        seg_sil = 0.0
+
+    return labels, confs, secondary, round(seg_sil, 4)
+
+
 def _compute_pca_projection(
     z_feat: pd.DataFrame, aw: AdaptiveWeights
 ) -> tuple[np.ndarray, np.ndarray, tuple[float, float]]:
@@ -711,7 +961,7 @@ def _build_segment_profiles(preds: pd.DataFrame, ff: FeatureFrame) -> pd.DataFra
         return pd.DataFrame(columns=list(_PROFILE_COLS))
     joined = preds.join(ff.profile_context)
     rows: list[dict[str, Any]] = []
-    for axis in ("payment_class", "spend_persona", "trajectory_class"):
+    for axis in ("customer_segment", "payment_class", "spend_persona", "trajectory_class"):
         for seg, grp in joined.groupby(axis, sort=True):
             rows.append({
                 "axis": axis,
@@ -747,11 +997,17 @@ class CustomerClassifier:
             feat, z_feat, aw, seed=self.seed
         )
         traj_labels, traj_confs = _classify_trajectory_axis(feat, aw)
+        seg_labels, seg_confs, sec_segs, seg_sil = _classify_customer_segments(
+            feat, z_feat, aw, pay_labels, traj_labels, seed=self.seed
+        )
         pc1, pc2, evr = _compute_pca_projection(z_feat, aw)
         drivers = _format_top_drivers(z_feat, aw)
 
         preds = pd.DataFrame(
             {
+                "customer_segment": seg_labels,
+                "segment_conf": np.round(seg_confs, 4),
+                "secondary_segments": sec_segs,
                 "payment_class": pay_labels,
                 "payment_conf": np.round(pay_confs, 4),
                 "spend_persona": spend_labels,
@@ -771,6 +1027,7 @@ class CustomerClassifier:
             spend_davies_bouldin=db,
             gmm_bic=bic,
             pca_explained_variance=evr,
+            segment_silhouette=seg_sil,
         )
         return ClassificationResult(
             predictions=preds,

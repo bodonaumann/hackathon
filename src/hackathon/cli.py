@@ -79,9 +79,10 @@ def _render_summary_md(
     ]
 
     axis_titles = (
-        ("payment_class", "## 2. Payment Behavior"),
-        ("spend_persona", "## 3. Spend & Usage Persona"),
-        ("trajectory_class", "## 4. Temporal Trajectory (Drift)"),
+        ("customer_segment", "## 2. Customer Segmentation (6 Core Segments)"),
+        ("payment_class", "## 3. Payment Behavior"),
+        ("spend_persona", "## 4. Spend & Usage Persona"),
+        ("trajectory_class", "## 5. Temporal Trajectory (Drift)"),
     )
     for axis_key, heading in axis_titles:
         sub = profiles[profiles["axis"] == axis_key].drop(columns=["axis"])
@@ -90,17 +91,19 @@ def _render_summary_md(
         lines.append(_render_markdown_table(sub))
         lines.append("")
 
-    # Watchlist: highest-confidence EMERGING_STRESS / DELINQUENT_DISTRESSED / SILENT_ATTRITION
+    # Watchlist: highest-confidence EMERGING_STRESS / DELINQUENT_DISTRESSED / SILENT_ATTRITION / REVOLVER
     watch = preds[
         preds["trajectory_class"].isin({"EMERGING_STRESS", "SILENT_ATTRITION"})
         | (preds["payment_class"] == "DELINQUENT_DISTRESSED")
+        | preds["customer_segment"].isin({"REVOLVER", "DECLINING_ACTIVITY"})
     ].sort_values(["trajectory_conf", "payment_conf"], ascending=False)
-    lines.append("## 5. Priority Drift & Stress Watchlist (Top 10)")
+    lines.append("## 6. Priority Drift & Stress Watchlist (Top 10)")
     lines.append("")
     if not watch.empty:
         top10 = watch.head(10).reset_index()[
             [
                 "account_id",
+                "customer_segment",
                 "payment_class",
                 "spend_persona",
                 "trajectory_class",

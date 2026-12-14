@@ -14,6 +14,7 @@ from hackathon.contract.loader import DatasetBundle, load_dataset
 from hackathon.eval.benchmark import BenchmarkReport, run_multiworld_benchmark
 from hackathon.features.extract import FEATURE_BLOCKS, extract_features
 from hackathon.model.classifier import (
+    CUSTOMER_SEGMENTS,
     PAYMENT_CLASSES,
     SPEND_PERSONAS,
     TRAJECTORY_CLASSES,
@@ -22,6 +23,12 @@ from hackathon.model.classifier import (
 )
 
 SEGMENT_DESCRIPTIONS: dict[str, str] = {
+    "HIGH_VALUE_HIGH_ENGAGEMENT": "High net spend, frequent activity, and a stable multi-category relationship.",
+    "FREQUENT_SHOPPERS": "High share of retail and e-commerce spend with frequent card purchases.",
+    "TRAVEL_ORIENTED": "Airline, hotel, and travel merchant activity with cross-border FX spend.",
+    "DINING_EVERYDAY": "Restaurant, grocery, and everyday domestic food & daily-life spend mix.",
+    "DECLINING_ACTIVITY": "Meaningful spend or frequency drop versus own historical baseline.",
+    "REVOLVER": "Customer makes partial or no payments, carries balances, or shows payment stress.",
     "TRANSACTOR": "Always pays the full statement on time with no interest charges.",
     "CONVENIENCE_REVOLVER": "Usually pays in full, with an occasional partial-payment month.",
     "CHRONIC_REVOLVER": "Carries an unpaid balance most months and pays ongoing debit interest.",
@@ -39,6 +46,12 @@ SEGMENT_DESCRIPTIONS: dict[str, str] = {
 }
 
 SEGMENT_ACTIONS: dict[str, str] = {
+    "HIGH_VALUE_HIGH_ENGAGEMENT": "VIP retention & premium tier perks",
+    "FREQUENT_SHOPPERS": "Retail/e-com cashback & purchase protection",
+    "TRAVEL_ORIENTED": "Travel lounge, insurance & zero-FX perks",
+    "DINING_EVERYDAY": "Dining & supermarket rewards / TWINT",
+    "DECLINING_ACTIVITY": "Proactive win-back offer before churn",
+    "REVOLVER": "Repayment support & credit-risk review",
     "TRANSACTOR": "Retain & reward loyalty",
     "CONVENIENCE_REVOLVER": "Monitor balance trend",
     "CHRONIC_REVOLVER": "Offer structured repayment plan",
@@ -56,6 +69,12 @@ SEGMENT_ACTIONS: dict[str, str] = {
 }
 
 HUMAN_LABELS: dict[str, str] = {
+    "HIGH_VALUE_HIGH_ENGAGEMENT": "High-Value / High-Engagement",
+    "FREQUENT_SHOPPERS": "Frequent Shoppers",
+    "TRAVEL_ORIENTED": "Travel-Oriented",
+    "DINING_EVERYDAY": "Dining & Everyday Spend",
+    "DECLINING_ACTIVITY": "Declining Activity",
+    "REVOLVER": "Revolver",
     "TRANSACTOR": "Full Payer",
     "CONVENIENCE_REVOLVER": "Occasional Partial Payer",
     "CHRONIC_REVOLVER": "Chronic Revolver",
@@ -90,12 +109,16 @@ def _plain_why(row: pd.Series, f_row: pd.Series) -> str:
     pay = str(row["payment_class"])
     sp = str(row["spend_persona"])
     tr = str(row["trajectory_class"])
+    seg6 = str(row.get("customer_segment", ""))
 
     late = float(f_row.get("missed_or_late_rate", 0.0))
     fpr = float(f_row.get("full_pay_rate", 1.0))
     util = float(f_row.get("median_utilization", 0.0))
     cg = float(f_row.get("cash_advance_share", 0.0)) + float(f_row.get("gambling_share", 0.0))
     fx = float(f_row.get("fx_txn_share", 0.0))
+    ret_ecom = float(f_row.get("mcc_retail_ecom_share", 0.0))
+    trav_only = float(f_row.get("mcc_travel_only_share", 0.0))
+    din_groc = float(f_row.get("mcc_dining_grocery_share", 0.0))
     pdel = float(f_row.get("pay_ratio_delta", 0.0))
     svel = float(f_row.get("spend_velocity_ratio", 0.0))
 
@@ -121,8 +144,14 @@ def _plain_why(row: pd.Series, f_row: pd.Series) -> str:
     elif tr == "GROWING":
         reasons.append("Spending rising steadily")
 
-    if sp == "AFFLUENT_TRAVEL_FX" and fx >= 0.15:
-        reasons.append(f"{fx * 100:.0f}% foreign currency spend")
+    if seg6 == "TRAVEL_ORIENTED" or (sp == "AFFLUENT_TRAVEL_FX" and fx >= 0.15):
+        reasons.append(f"{trav_only * 100:.0f}% travel MCC · {fx * 100:.0f}% FX")
+    elif seg6 == "FREQUENT_SHOPPERS":
+        reasons.append(f"{ret_ecom * 100:.0f}% retail & e-commerce spend")
+    elif seg6 == "HIGH_VALUE_HIGH_ENGAGEMENT":
+        reasons.append("High stable multi-category spend")
+    elif seg6 == "DINING_EVERYDAY" and din_groc >= 0.30:
+        reasons.append(f"{din_groc * 100:.0f}% dining & grocery mix")
     elif sp == "DIGITAL_ECOM":
         reasons.append("Mostly online & subscription spend")
     elif sp == "LOW_ACTIVITY_DORMANT":
@@ -250,8 +279,10 @@ def _serialize_dataset(
         "spend_velocity_ratio",
     ]
     fingerprints: dict[str, dict[str, float]] = {}
-    joined_fp = preds[["payment_class", "spend_persona", "trajectory_class"]].join(feat[fp_cols])
-    for axis in ("payment_class", "spend_persona", "trajectory_class"):
+    joined_fp = preds[
+        ["customer_segment", "payment_class", "spend_persona", "trajectory_class"]
+    ].join(feat[fp_cols])
+    for axis in ("customer_segment", "payment_class", "spend_persona", "trajectory_class"):
         for seg, grp in joined_fp.groupby(axis):
             fingerprints[str(seg)] = {c: round(float(grp[c].median()), 3) for c in fp_cols}
 
@@ -310,6 +341,9 @@ def _serialize_dataset(
         f_row = feat.loc[aid]
         accounts_list.append({
             "id": str(aid),
+            "seg6": str(row["customer_segment"]),
+            "seg6_c": round(float(row["segment_conf"]), 3),
+            "sec6": str(row["secondary_segments"]),
             "pay": str(row["payment_class"]),
             "pay_c": round(float(row["payment_conf"]), 3),
             "sp": str(row["spend_persona"]),
@@ -378,6 +412,7 @@ def render_dashboard_html(
         "actions": SEGMENT_ACTIONS,
         "labels": HUMAN_LABELS,
         "axes": {
+            "customer_segment": list(CUSTOMER_SEGMENTS),
             "payment_class": list(PAYMENT_CLASSES),
             "spend_persona": list(SPEND_PERSONAS),
             "trajectory_class": list(TRAJECTORY_CLASSES),
@@ -552,6 +587,20 @@ main { max-width: 1360px; margin: 0 auto; padding: 20px 24px 64px; }
 
 .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(340px, 100%), 1fr)); gap: 16px; margin-bottom: 20px; }
 .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(460px, 100%), 1fr)); gap: 16px; margin-bottom: 20px; }
+.seg6-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(360px, 100%), 1fr)); gap: 12px; }
+.seg6-tile {
+  background: var(--surface2); border: 1px solid var(--border); border-left: 4px solid var(--accent);
+  border-radius: 10px; padding: 12px 14px; cursor: pointer; transition: transform .12s, border-color .15s;
+}
+.seg6-tile:hover { transform: translateY(-1px); border-color: var(--accent); }
+.seg6-meta { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 4px; font-variant-numeric: tabular-nums; }
+.seg6-title { font-weight: 700; font-size: 13.5px; display: flex; align-items: center; gap: 7px; }
+.seg6-desc { font-size: 11.5px; color: var(--muted); margin-bottom: 8px; }
+.seg6-foot { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-top: 7px; font-size: 11px; color: var(--muted); }
+.sec-tag {
+  display: inline-block; margin-top: 3px; font-size: 10px; color: var(--muted);
+  background: var(--stat-bg); border: 1px solid var(--border); padding: 1px 6px; border-radius: 999px;
+}
 .card {
   background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
   padding: 18px 20px; margin-bottom: 20px;
@@ -747,7 +796,7 @@ tr:hover td { background: rgba(56,189,248,.06); }
     <div class="badge-ch">CH</div>
     <div>
       <h1>__TITLE__</h1>
-      <small>Customer Payment Health, Spending Habits &amp; Early Risk Warnings</small>
+      <small>6 Customer Segments · Payment Health, Spending Habits &amp; Early Risk Warnings</small>
     </div>
   </div>
   <div class="header-right">
@@ -780,16 +829,28 @@ tr:hover td { background: rgba(56,189,248,.06); }
 
     <section class="kpi-grid" id="kpiGrid"></section>
 
+    <section class="card" id="customerSegmentsCard">
+      <div class="card-head">
+        <div>
+          <h2>Customer Segmentation (6 Core Segments)</h2>
+          <div class="hint">Primary customer groups derived from transaction types, spend intensity, activity trends, and repayment behavior — click any segment to inspect accounts</div>
+        </div>
+        <span class="shift-tag" id="seg6ShiftTag" style="display:none"></span>
+      </div>
+      <div class="seg6-grid" id="seg6Grid"></div>
+    </section>
+
     <section class="grid-3" id="axesGrid"></section>
 
     <section class="card" id="shiftStripSection" style="display:none">
       <div class="card-head">
         <div>
           <h2>How Customer Groups Change Across Datasets</h2>
-          <div class="hint">Click any row to switch datasets and see how payment risk, spending habits, and trends shift</div>
+          <div class="hint">Click any row to switch datasets and see how customer segments, payment risk, spending habits, and trends shift</div>
         </div>
         <div class="toggle-group" id="stripAxisToggle">
-          <button class="tbtn active" data-axis="payment_class">How They Pay</button>
+          <button class="tbtn active" data-axis="customer_segment">Customer Segment</button>
+          <button class="tbtn" data-axis="payment_class">How They Pay</button>
           <button class="tbtn" data-axis="spend_persona">How They Spend</button>
           <button class="tbtn" data-axis="trajectory_class">Trend</button>
         </div>
@@ -823,7 +884,8 @@ tr:hover td { background: rgba(56,189,248,.06); }
           <div class="hint">Click any group card to filter the customer list below</div>
         </div>
         <div class="toggle-group" id="profileAxisToggle">
-          <button class="tbtn active" data-axis="payment_class">How They Pay</button>
+          <button class="tbtn active" data-axis="customer_segment">Customer Segment</button>
+          <button class="tbtn" data-axis="payment_class">How They Pay</button>
           <button class="tbtn" data-axis="spend_persona">How They Spend</button>
           <button class="tbtn" data-axis="trajectory_class">Trend</button>
         </div>
@@ -848,6 +910,7 @@ tr:hover td { background: rgba(56,189,248,.06); }
       </div>
       <div class="filter-bar">
         <input id="searchInput" type="search" placeholder="Search account ID or reason..." />
+        <select id="fSeg6"><option value="">All Customer Segments</option></select>
         <select id="fPay"><option value="">All Payment Types</option></select>
         <select id="fSp"><option value="">All Spending Habits</option></select>
         <select id="fTr"><option value="">All Trends</option></select>
@@ -863,6 +926,7 @@ tr:hover td { background: rgba(56,189,248,.06); }
           <thead>
             <tr>
               <th>Account</th>
+              <th>Customer Segment</th>
               <th>How They Pay</th>
               <th>How They Spend</th>
               <th>Trend</th>
@@ -895,7 +959,8 @@ tr:hover td { background: rgba(56,189,248,.06); }
             <div class="hint" id="pcaHint">Each dot is one account · Closer dots behave more alike · Click a dot to inspect it</div>
           </div>
           <div class="toggle-group" id="pcaColorToggle">
-            <button class="tbtn active" data-axis="sp">Spend</button>
+            <button class="tbtn active" data-axis="seg6">6 Segments</button>
+            <button class="tbtn" data-axis="sp">Spend</button>
             <button class="tbtn" data-axis="pay">Payment</button>
             <button class="tbtn" data-axis="tr">Trend</button>
             <button class="tbtn" data-axis="out">Outliers</button>
@@ -958,6 +1023,12 @@ tr:hover td { background: rgba(56,189,248,.06); }
 const DATA = __PAYLOAD_JSON__;
 
 const DARK_COLORS = {
+  HIGH_VALUE_HIGH_ENGAGEMENT: "#34d399",
+  FREQUENT_SHOPPERS: "#2dd4bf",
+  TRAVEL_ORIENTED: "#c4b5fd",
+  DINING_EVERYDAY: "#38bdf8",
+  DECLINING_ACTIVITY: "#fbbf24",
+  REVOLVER: "#f87171",
   TRANSACTOR: "#34d399",
   CONVENIENCE_REVOLVER: "#38bdf8",
   CHRONIC_REVOLVER: "#fbbf24",
@@ -976,6 +1047,12 @@ const DARK_COLORS = {
   INLIER: "#475569"
 };
 const LIGHT_COLORS = {
+  HIGH_VALUE_HIGH_ENGAGEMENT: "#059669",
+  FREQUENT_SHOPPERS: "#0d9488",
+  TRAVEL_ORIENTED: "#7c3aed",
+  DINING_EVERYDAY: "#0284c7",
+  DECLINING_ACTIVITY: "#d97706",
+  REVOLVER: "#dc2626",
   TRANSACTOR: "#059669",
   CONVENIENCE_REVOLVER: "#0284c7",
   CHRONIC_REVOLVER: "#d97706",
@@ -997,13 +1074,13 @@ const LIGHT_COLORS = {
 let activeTab = "overview";
 let currentDs = DATA.datasetOrder[0];
 let refDs = DATA.datasetOrder.length > 1 ? DATA.datasetOrder[0] : "";
-let stripAxis = "payment_class";
-let pcaAxis = "sp";
+let stripAxis = "customer_segment";
+let pcaAxis = "seg6";
 let pcaHighlight = null;
 let selectedAccountId = null;
 let alluvialMode = "count";
 let hmMode = "count";
-let profileAxis = "payment_class";
+let profileAxis = "customer_segment";
 let sortCol = "risk";
 let sortDir = -1;
 const PAGE_SIZE = 100;
@@ -1073,6 +1150,7 @@ function switchDataset(name) {
 }
 
 function applyFilter(patch, {jumpToCustomers = true} = {}) {
+  if ("seg6" in patch) document.getElementById("fSeg6").value = patch.seg6 || "";
   if ("pay" in patch) document.getElementById("fPay").value = patch.pay || "";
   if ("sp" in patch) document.getElementById("fSp").value = patch.sp || "";
   if ("tr" in patch) document.getElementById("fTr").value = patch.tr || "";
@@ -1092,11 +1170,12 @@ function applyFilter(patch, {jumpToCustomers = true} = {}) {
 
 function clearFilters() {
   selectedAccountId = null;
-  applyFilter({pay:"", sp:"", tr:"", fp:"", out:false, watch:false, hidden:false, q:""}, {jumpToCustomers:false});
+  applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", out:false, watch:false, hidden:false, q:""}, {jumpToCustomers:false});
   if (activeTab === "technical") renderPCA();
 }
 
 function syncPresetButtons() {
+  const f6 = document.getElementById("fSeg6").value;
   const fp = document.getElementById("fPay").value;
   const fs = document.getElementById("fSp").value;
   const ft = document.getElementById("fTr").value;
@@ -1105,11 +1184,11 @@ function syncPresetButtons() {
   const fw = document.getElementById("fWatch").checked;
   const fh = document.getElementById("fHidden").checked;
   let active = "";
-  if (!fp && !fs && !ft && !fc && !fo && !fw && !fh) active = "all";
-  else if (fw && !fp && !fs && !ft && !fc && !fo && !fh) active = "watch";
-  else if (fh && !fp && !fs && !ft && !fc && !fo && !fw) active = "hidden";
-  else if (fc === "MINP" && fp === "TRANSACTOR" && !fs && !ft && !fo && !fw && !fh) active = "upgrade";
-  else if (fo && !fp && !fs && !ft && !fc && !fw && !fh) active = "outlier";
+  if (!f6 && !fp && !fs && !ft && !fc && !fo && !fw && !fh) active = "all";
+  else if (fw && !f6 && !fp && !fs && !ft && !fc && !fo && !fh) active = "watch";
+  else if (fh && !f6 && !fp && !fs && !ft && !fc && !fo && !fw) active = "hidden";
+  else if (fc === "MINP" && fp === "TRANSACTOR" && !f6 && !fs && !ft && !fo && !fw && !fh) active = "upgrade";
+  else if (fo && !f6 && !fp && !fs && !ft && !fc && !fw && !fh) active = "outlier";
   document.querySelectorAll("#presetRow .preset-btn").forEach(b => b.classList.toggle("active", b.dataset.preset === active));
 }
 
@@ -1162,11 +1241,11 @@ function initControls() {
   document.querySelectorAll("#presetRow .preset-btn").forEach(btn => {
     btn.onclick = () => {
       const p = btn.dataset.preset;
-      if (p === "all") applyFilter({pay:"", sp:"", tr:"", fp:"", out:false, watch:false, hidden:false, q:""}, {jumpToCustomers:false});
-      else if (p === "watch") applyFilter({pay:"", sp:"", tr:"", fp:"", out:false, watch:true, hidden:false}, {jumpToCustomers:false});
-      else if (p === "hidden") applyFilter({pay:"", sp:"", tr:"", fp:"", out:false, watch:false, hidden:true}, {jumpToCustomers:false});
-      else if (p === "upgrade") applyFilter({pay:"TRANSACTOR", sp:"", tr:"", fp:"MINP", out:false, watch:false, hidden:false}, {jumpToCustomers:false});
-      else if (p === "outlier") applyFilter({pay:"", sp:"", tr:"", fp:"", out:true, watch:false, hidden:false}, {jumpToCustomers:false});
+      if (p === "all") applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", out:false, watch:false, hidden:false, q:""}, {jumpToCustomers:false});
+      else if (p === "watch") applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", out:false, watch:true, hidden:false}, {jumpToCustomers:false});
+      else if (p === "hidden") applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", out:false, watch:false, hidden:true}, {jumpToCustomers:false});
+      else if (p === "upgrade") applyFilter({seg6:"", pay:"TRANSACTOR", sp:"", tr:"", fp:"MINP", out:false, watch:false, hidden:false}, {jumpToCustomers:false});
+      else if (p === "outlier") applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", out:true, watch:false, hidden:false}, {jumpToCustomers:false});
     };
   });
 
@@ -1175,6 +1254,7 @@ function initControls() {
     vals.forEach(v => { const o = document.createElement("option"); o.value = v; o.textContent = lbl(v); s.appendChild(o); });
     s.onchange = () => { currentPage = 1; syncPresetButtons(); renderExplorer(); };
   };
+  fillSel("fSeg6", DATA.axes.customer_segment);
   fillSel("fPay", DATA.axes.payment_class);
   fillSel("fSp", DATA.axes.spend_persona);
   fillSel("fTr", DATA.axes.trajectory_class);
@@ -1230,18 +1310,26 @@ function renderHeroAndKPIs(ds) {
   const watchPct = ((p.watch_count / n) * 100).toFixed(0);
   const riskSpendPct = (p.risk_spend / Math.max(1, p.total_spend)) * 100;
 
+  const segProfs = ds.profiles.filter(pr => pr.axis === "customer_segment").slice().sort((a, b) => b.count - a.count);
+  const topSeg = segProfs[0] ? `${lbl(segProfs[0].segment)} (${segProfs[0].share_pct}%)` : "—";
+  const revProf = segProfs.find(pr => pr.segment === "REVOLVER");
+  const decProf = segProfs.find(pr => pr.segment === "DECLINING_ACTIVITY");
+  const segSummary = ` Largest segment: <strong>${esc(topSeg)}</strong>` +
+    (revProf ? `, with <strong>${revProf.count} Revolvers (${revProf.share_pct}%)</strong>` : "") +
+    (decProf ? ` and <strong>${decProf.count} Declining Activity (${decProf.share_pct}%)</strong>.` : ".");
+
   // Auto-generated plain-English takeaway sentence
   let compareSentence = "";
   if (ref) {
-    const curPay = shareMap(ds, "payment_class");
-    const refPay = shareMap(ref, "payment_class");
+    const curSeg = shareMap(ds, "customer_segment");
+    const refSeg = shareMap(ref, "customer_segment");
     let bigSeg = "", bigDelta = 0;
-    DATA.axes.payment_class.forEach(k => {
-      const d = ((curPay[k] || 0) - (refPay[k] || 0)) * 100;
+    DATA.axes.customer_segment.forEach(k => {
+      const d = ((curSeg[k] || 0) - (refSeg[k] || 0)) * 100;
       if (Math.abs(d) > Math.abs(bigDelta)) { bigDelta = d; bigSeg = k; }
     });
-    const jsd = calcJSD(curPay, refPay, DATA.axes.payment_class);
-    compareSentence = ` Compared to <strong>${esc(refDs)}</strong>, payment behavior shows a <strong>${shiftWord(jsd).toLowerCase()}</strong>` +
+    const jsd = calcJSD(curSeg, refSeg, DATA.axes.customer_segment);
+    compareSentence = ` Compared to <strong>${esc(refDs)}</strong>, customer segments show a <strong>${shiftWord(jsd).toLowerCase()}</strong>` +
       (Math.abs(bigDelta) >= 2 ? ` (biggest change: <strong>${esc(lbl(bigSeg))} ${bigDelta>0?"+":""}${bigDelta.toFixed(0)}pp</strong>).` : ".");
   }
 
@@ -1250,7 +1338,7 @@ function renderHeroAndKPIs(ds) {
     <p class="hero-text">
       Across <strong>${n.toLocaleString()} accounts</strong> (${fmtChf(p.total_spend)}/mo total spend),
       <strong>${fullPct}% pay in full</strong>, while <strong>${p.watch_count} accounts (${watchPct}%)</strong> need attention
-      for dropping spend or payment stress (<strong>${fmtChf(p.risk_spend)}/mo</strong> at risk).
+      for dropping spend or payment stress (<strong>${fmtChf(p.risk_spend)}/mo</strong> at risk).${segSummary}
       <strong>${p.hidden_risk_count} accounts</strong> on a Full-Pay contract are already showing payment stress, and
       <strong>${p.silent_good_count}</strong> on a Min-Pay contract consistently pay in full.${compareSentence}
     </p>
@@ -1290,14 +1378,14 @@ function renderHeroAndKPIs(ds) {
       <div class="sub">${fmtChf(p.hidden_risk_limit)} limit on stressed Full-Pay · Click to view</div>
     </div>`;
 
-  document.getElementById("kpiHealthy").onclick = () => applyFilter({pay:"TRANSACTOR", sp:"", tr:"", fp:"", out:false, watch:false, hidden:false});
-  document.getElementById("kpiWatch").onclick = () => applyFilter({pay:"", sp:"", tr:"", fp:"", out:false, watch:true, hidden:false});
-  document.getElementById("kpiMismatch").onclick = () => applyFilter({pay:"", sp:"", tr:"", fp:"", out:false, watch:false, hidden:true});
+  document.getElementById("kpiHealthy").onclick = () => applyFilter({seg6:"", pay:"TRANSACTOR", sp:"", tr:"", fp:"", out:false, watch:false, hidden:false});
+  document.getElementById("kpiWatch").onclick = () => applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", out:false, watch:true, hidden:false});
+  document.getElementById("kpiMismatch").onclick = () => applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", out:false, watch:false, hidden:true});
 
   // Technical tab trust strip
   const d = ds.diagnostics, q = ds.cluster_quality;
   const minScaleInv = DATA.benchmark
-    ? Math.min(DATA.benchmark.scale_invariance_pay, DATA.benchmark.scale_invariance_spend, DATA.benchmark.scale_invariance_traj)
+    ? Math.min(DATA.benchmark.scale_invariance_pay, DATA.benchmark.scale_invariance_spend, DATA.benchmark.scale_invariance_traj, DATA.benchmark.scale_invariance_segment ?? 1)
     : 1;
   const invChip = DATA.benchmark
     ? `<span class="trust-chip verified">&#10003; Verified: ${fmtPct(minScaleInv)} Inflation-Invariant · 0% Contract Leakage</span>`
@@ -1305,10 +1393,58 @@ function renderHeroAndKPIs(ds) {
   document.getElementById("trustStrip").innerHTML = `
     <span class="trust-chip">Detected Currency Units: <strong>${d.statement_scale === 100 ? "100× Rappen → CHF" : "1× CHF"}</strong></span>
     <span class="trust-chip">Statement Math Exact: <strong>${(d.statement_math_ok_rate*100).toFixed(1)}%</strong></span>
-    <span class="trust-chip">Cluster Separation (Silhouette): <strong>${q.spend_silhouette.toFixed(3)}</strong></span>
+    <span class="trust-chip">6-Seg Silhouette: <strong>${(q.segment_silhouette ?? 0).toFixed(3)}</strong></span>
+    <span class="trust-chip">Spend Silhouette: <strong>${q.spend_silhouette.toFixed(3)}</strong></span>
     <span class="trust-chip">2D Map Variance: <strong>${fmtPct(q.pca_explained_variance[0] + q.pca_explained_variance[1])}</strong></span>
     <span class="trust-chip">Unusual Accounts: <strong>${p.outlier_count}</strong></span>
     ${invChip}`;
+}
+
+function renderCustomerSegments(ds) {
+  const ref = (refDs && refDs !== currentDs) ? DATA.datasets[refDs] : null;
+  const order = DATA.axes.customer_segment || [];
+  const curM = {};
+  ds.profiles.filter(p => p.axis === "customer_segment").forEach(p => { curM[p.segment] = p; });
+  const refM = {};
+  if (ref) ref.profiles.filter(p => p.axis === "customer_segment").forEach(p => { refM[p.segment] = p; });
+
+  const shiftEl = document.getElementById("seg6ShiftTag");
+  if (ref) {
+    const jsd = calcJSD(shareMap(ds, "customer_segment"), shareMap(ref, "customer_segment"), order);
+    shiftEl.style.display = "inline-block";
+    shiftEl.title = `Jensen-Shannon Divergence = ${jsd.toFixed(3)} vs ${refDs}`;
+    shiftEl.textContent = shiftWord(jsd);
+  } else {
+    shiftEl.style.display = "none";
+  }
+
+  document.getElementById("seg6Grid").innerHTML = order.map(seg => {
+    const p = curM[seg] || { count: 0, share_pct: 0, median_cycle_spend_chf: 0 };
+    const rp = ref ? (refM[seg] || { share_pct: 0 }) : null;
+    const c = colOf(seg);
+    let deltaBadge = "", refTick = "";
+    if (rp) {
+      const dpp = p.share_pct - rp.share_pct;
+      const dc = Math.abs(dpp) < 1.0 ? "var(--muted)" : (dpp > 0 ? "var(--accent)" : "var(--warn)");
+      deltaBadge = `<span style="color:${dc};font-weight:700;margin-left:4px">(${dpp>=0?"+":""}${dpp.toFixed(0)}pp)</span>`;
+      refTick = `<div class="bar-ref-tick" style="left:${Math.min(99, rp.share_pct).toFixed(1)}%" title="${esc(refDs)}: ${rp.share_pct}%"></div>`;
+    }
+    const act = (DATA.actions && DATA.actions[seg]) || "";
+    const spendTxt = p.count > 0 ? `Typical: ${fmtChf(p.median_cycle_spend_chf)}/mo` : "No accounts in dataset";
+    return `<div class="seg6-tile" data-seg6="${seg}" style="border-left-color:${c}" role="button" tabindex="0">
+      <div class="seg6-meta">
+        <span class="seg6-title"><span class="dot" style="background:${c}"></span>${esc(lbl(seg))}</span>
+        <span><strong>${p.count}</strong> (${p.share_pct}%)${deltaBadge}</span>
+      </div>
+      <div class="seg6-desc">${esc(DATA.descriptions[seg] || "")}</div>
+      <div class="bar-track"><div class="bar-fill" style="width:${p.share_pct}%;background:${c}"></div>${refTick}</div>
+      <div class="seg6-foot"><span>${spendTxt}</span><span style="color:var(--ok);font-weight:600">${esc(act)}</span></div>
+    </div>`;
+  }).join("");
+
+  document.querySelectorAll("#seg6Grid .seg6-tile").forEach(tile => {
+    tile.onclick = () => applyFilter({seg6: tile.dataset.seg6, pay:"", sp:"", tr:"", fp:"", out:false, watch:false, hidden:false});
+  });
 }
 
 function renderAxes(ds) {
@@ -1357,7 +1493,7 @@ function renderAxes(ds) {
   }).join("");
 
   document.querySelectorAll("#axesGrid .bar-row").forEach(r => {
-    r.onclick = () => applyFilter({pay:"", sp:"", tr:"", fp:"", out:false, watch:false, hidden:false, [r.dataset.fkey]: r.dataset.seg});
+    r.onclick = () => applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", out:false, watch:false, hidden:false, [r.dataset.fkey]: r.dataset.seg});
   });
 }
 
@@ -1413,8 +1549,8 @@ function renderAlluvial(ds) {
       <strong>${pInfo.silent_good_count} ${pInfo.silent_good_count===1?"customer":"customers"} · ${fmtChf(pInfo.silent_good_spend)}/mo spend</strong>
       <span style="color:var(--muted);font-size:11.5px">Click to see these accounts in Customer Lookup</span>
     </div>`;
-  document.getElementById("akHidden").onclick = () => applyFilter({fp:"", pay:"", sp:"", tr:"", out:false, watch:false, hidden:true});
-  document.getElementById("akSilent").onclick = () => applyFilter({fp:"MINP", pay:"TRANSACTOR", sp:"", tr:"", out:false, watch:false, hidden:false});
+  document.getElementById("akHidden").onclick = () => applyFilter({seg6:"", fp:"", pay:"", sp:"", tr:"", out:false, watch:false, hidden:true});
+  document.getElementById("akSilent").onclick = () => applyFilter({seg6:"", fp:"MINP", pay:"TRANSACTOR", sp:"", tr:"", out:false, watch:false, hidden:false});
 
   const W = 640, H = 290, leftX = 128, rightX = 365, barW = 14, padY = 16, gap = 10;
   const leftTot = {}, rightTot = {}, leftCnt = {}, rightCnt = {};
@@ -1491,7 +1627,7 @@ function renderAlluvial(ds) {
   svg += "</svg>";
   document.getElementById("alluvialBox").innerHTML = svg;
   document.querySelectorAll(".alluvial-ribbon").forEach(el => {
-    el.onclick = () => applyFilter({fp: el.dataset.fp, pay: el.dataset.pay, sp:"", tr:"", out:false, watch:false, hidden:false});
+    el.onclick = () => applyFilter({seg6:"", fp: el.dataset.fp, pay: el.dataset.pay, sp:"", tr:"", out:false, watch:false, hidden:false});
   });
 }
 
@@ -1506,7 +1642,7 @@ function renderProfiles() {
   const refMap = {};
   if (ref) ref.profiles.filter(p => p.axis === profileAxis).forEach(p => { refMap[p.segment] = p; });
 
-  const fkey = profileAxis === "payment_class" ? "pay" : (profileAxis === "spend_persona" ? "sp" : "tr");
+  const fkey = profileAxis === "customer_segment" ? "seg6" : (profileAxis === "payment_class" ? "pay" : (profileAxis === "spend_persona" ? "sp" : "tr"));
   document.getElementById("profileCards").innerHTML = profs.map(p => {
     const c = colOf(p.segment);
     const fp = ds.fingerprints[p.segment] || {};
@@ -1529,13 +1665,14 @@ function renderProfiles() {
     </div>`;
   }).join("");
   document.querySelectorAll("#profileCards .pcard").forEach(card => {
-    card.onclick = () => applyFilter({pay:"", sp:"", tr:"", fp:"", out:false, watch:false, hidden:false, [card.dataset.fkey]: card.dataset.seg}, {jumpToCustomers:false});
+    card.onclick = () => applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", out:false, watch:false, hidden:false, [card.dataset.fkey]: card.dataset.seg}, {jumpToCustomers:false});
   });
 }
 
 function renderExplorer() {
   const ds = DATA.datasets[currentDs];
   const q = document.getElementById("searchInput").value.trim().toLowerCase();
+  const f6 = document.getElementById("fSeg6").value;
   const fp = document.getElementById("fPay").value;
   const fs = document.getElementById("fSp").value;
   const ft = document.getElementById("fTr").value;
@@ -1545,6 +1682,7 @@ function renderExplorer() {
   const fh = document.getElementById("fHidden").checked;
 
   const filtered = ds.accounts.filter(a =>
+    (!f6 || a.seg6 === f6) &&
     (!fp || a.pay === fp) &&
     (!fs || a.sp === fs) &&
     (!ft || a.tr === ft) &&
@@ -1552,7 +1690,7 @@ function renderExplorer() {
     (!fo || a.out) &&
     (!fw || isWatch(a)) &&
     (!fh || isHiddenRisk(a)) &&
-    (!q || a.id.toLowerCase().includes(q) || (a.why || "").toLowerCase().includes(q) || a.drv.toLowerCase().includes(q))
+    (!q || a.id.toLowerCase().includes(q) || lbl(a.seg6).toLowerCase().includes(q) || (a.why || "").toLowerCase().includes(q) || a.drv.toLowerCase().includes(q))
   );
   lastFiltered = filtered;
 
@@ -1583,6 +1721,7 @@ function renderExplorer() {
   }
 
   const chips = [];
+  if (f6) chips.push(["Segment: " + lbl(f6), {seg6:""}]);
   if (fp) chips.push(["Pay: " + lbl(fp), {pay:""}]);
   if (fs) chips.push(["Spend: " + lbl(fs), {sp:""}]);
   if (ft) chips.push(["Trend: " + lbl(ft), {tr:""}]);
@@ -1601,8 +1740,13 @@ function renderExplorer() {
   const cb = document.getElementById("clearFiltersBtn");
   if (cb) cb.onclick = clearFilters;
 
-  document.getElementById("explorerBody").innerHTML = shown.map(a => `<tr>
+  document.getElementById("explorerBody").innerHTML = shown.map(a => {
+    const secHtml = a.sec6
+      ? `<div><span class="sec-tag" title="Secondary affinity">+ ${esc(a.sec6.split(", ").map(lbl).join(" · "))}</span></div>`
+      : "";
+    return `<tr>
     <td class="mono">${esc(a.id)} ${a.out ? '<span class="pill" style="background:#f43f5e22;color:var(--danger)">Unusual</span>' : ''}</td>
+    <td>${badge(a.seg6, a.seg6_c)}${secHtml}</td>
     <td>${badge(a.pay, a.pay_c)}</td>
     <td>${badge(a.sp, a.sp_c)}</td>
     <td>${badge(a.tr, a.tr_c)}</td>
@@ -1610,7 +1754,8 @@ function renderExplorer() {
     <td class="num">${fmtChf(a.limit)}</td>
     <td class="num mono" title="Limit Used / Bill Paid / Late Cycles">${((a.util||0)*100).toFixed(0)}% · ${((a.payr||0)*100).toFixed(0)}% · ${((a.late||0)*100).toFixed(0)}%</td>
     <td style="white-space:normal;line-height:1.35" title="Technical z-scores: ${esc(a.drv)}">${esc(a.why || a.drv)}</td>
-  </tr>`).join("");
+  </tr>`;
+  }).join("");
 
   document.getElementById("pageInfo").textContent = `Page ${currentPage} of ${totalPages}`;
   document.getElementById("prevPageBtn").disabled = currentPage <= 1;
@@ -1618,7 +1763,7 @@ function renderExplorer() {
 }
 
 function exportFilteredCsv() {
-  const cols = ["account_id","payment_class","payment_conf","spend_persona","spend_conf","trajectory_class","trajectory_conf","is_outlier","mean_cycle_spend_chf","credit_limit_chf","median_utilization","median_pay_ratio","full_pay_rate","missed_or_late_rate","pay_ratio_delta","spend_velocity_ratio","fixed_payment_code","segment_code","product","plain_reason","top_drivers"];
+  const cols = ["account_id","customer_segment","segment_conf","secondary_segments","payment_class","payment_conf","spend_persona","spend_conf","trajectory_class","trajectory_conf","is_outlier","mean_cycle_spend_chf","credit_limit_chf","median_utilization","median_pay_ratio","full_pay_rate","missed_or_late_rate","pay_ratio_delta","spend_velocity_ratio","fixed_payment_code","segment_code","product","plain_reason","top_drivers"];
   const escCsv = v => {
     let s = String(v ?? "");
     if (typeof v === "string" && /^[=+\-@\t\r]/.test(s)) s = "'" + s;
@@ -1626,7 +1771,7 @@ function exportFilteredCsv() {
   };
   const lines = [cols.join(",")];
   lastFiltered.forEach(a => {
-    lines.push([a.id,a.pay,a.pay_c,a.sp,a.sp_c,a.tr,a.tr_c,a.out,a.spend,a.limit,a.util,a.payr,a.fpr,a.late,a.pdel,a.svel,a.fp,a.seg,a.prod,a.why||"",a.drv].map(escCsv).join(","));
+    lines.push([a.id,a.seg6,a.seg6_c,a.sec6||"",a.pay,a.pay_c,a.sp,a.sp_c,a.tr,a.tr_c,a.out,a.spend,a.limit,a.util,a.payr,a.fpr,a.late,a.pdel,a.svel,a.fp,a.seg,a.prod,a.why||"",a.drv].map(escCsv).join(","));
   });
   const blob = new Blob([lines.join("\n")], {type: "text/csv;charset=utf-8"});
   const url = URL.createObjectURL(blob);
@@ -1761,7 +1906,7 @@ function renderPCA() {
 
   const legend = document.getElementById("pcaLegend");
   const order = pcaAxis === "out" ? ["OUTLIER", "INLIER"] :
-    (pcaAxis === "sp" ? DATA.axes.spend_persona : pcaAxis === "pay" ? DATA.axes.payment_class : DATA.axes.trajectory_class);
+    (pcaAxis === "seg6" ? DATA.axes.customer_segment : pcaAxis === "sp" ? DATA.axes.spend_persona : pcaAxis === "pay" ? DATA.axes.payment_class : DATA.axes.trajectory_class);
   legend.innerHTML = order.filter(k => groups[k]).map(k =>
     `<span class="leg-chip ${pcaHighlight && pcaHighlight !== k ? 'dim' : ''}" data-lbl="${k}" role="button" tabindex="0">
       <span class="dot" style="background:${colOf(k)}"></span>${esc(lbl(k))} (${groups[k].length})
@@ -1797,7 +1942,7 @@ function renderPCA() {
       const a = best.a;
       tip.innerHTML = `
         <div class="mono" style="color:var(--accent);font-weight:700;margin-bottom:4px">${esc(a.id)}</div>
-        <div style="display:flex;flex-wrap:wrap;gap:4px;margin-bottom:6px">${badge(a.pay, a.pay_c)} ${badge(a.sp, a.sp_c)} ${badge(a.tr, a.tr_c)}</div>
+        <div style="display:flex;flex-wrap:wrap;gap:4px;margin-bottom:6px">${badge(a.seg6, a.seg6_c)} ${badge(a.pay, a.pay_c)} ${badge(a.tr, a.tr_c)}</div>
         <div style="margin-bottom:4px">${esc(a.why || "")}</div>
         <div style="color:var(--muted)">Spend: <strong>${fmtChf(a.spend)}/mo</strong> · Limit: <strong>${fmtChf(a.limit)}</strong></div>`;
       tip.style.display = "block";
@@ -1810,7 +1955,7 @@ function renderPCA() {
     const { best } = findNearest(e);
     if (!best) return;
     selectedAccountId = best.a.id;
-    applyFilter({pay:"", sp:"", tr:"", fp:"", out:false, watch:false, hidden:false, q: best.a.id});
+    applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", out:false, watch:false, hidden:false, q: best.a.id});
   });
 })();
 
@@ -1856,7 +2001,7 @@ function renderHeatmap(ds) {
   html += "</tbody></table>";
   document.getElementById("heatmapBox").innerHTML = html;
   document.querySelectorAll("#heatmapBox .hm-cell").forEach(cell => {
-    cell.onclick = () => applyFilter({pay: cell.dataset.pay, sp: cell.dataset.sp, tr:"", fp:"", out:false, watch:false, hidden:false});
+    cell.onclick = () => applyFilter({seg6:"", pay: cell.dataset.pay, sp: cell.dataset.sp, tr:"", fp:"", out:false, watch:false, hidden:false});
   });
 }
 
@@ -1936,8 +2081,9 @@ function renderBenchmark() {
   if (!b) return;
   document.getElementById("benchmarkSection").style.display = "block";
   const gauges = [
-    ["1.8× Inflation Scale Invariance", Math.min(b.scale_invariance_pay, b.scale_invariance_spend, b.scale_invariance_traj)],
+    ["1.8× Inflation Scale Invariance", Math.min(b.scale_invariance_pay, b.scale_invariance_spend, b.scale_invariance_traj, b.scale_invariance_segment ?? 1)],
     ["Zero Contract Leakage", b.static_leakage_agreement],
+    ["Dirty-Noise Invariance (6-Seg)", b.noise_invariance_segment ?? b.noise_invariance_spend],
     ["Dirty-Noise Invariance (Pay)", b.noise_invariance_pay],
     ["Dirty-Noise Invariance (Spend)", b.noise_invariance_spend],
     ["Dirty-Noise Invariance (Trend)", b.noise_invariance_traj]
@@ -1952,11 +2098,12 @@ function renderBenchmark() {
   const H = topPad + b.worlds.length * rowH + 22;
   const sx = v => leftPad + ((Math.max(0.45, Math.min(1.0, v)) - 0.45) / 0.55) * (W - leftPad - rightPad);
   const metrics = [
-    ["payment_macro_f1", "Pay F1", "#38bdf8", -4],
+    ["segment_macro_f1", "6-Seg F1", "#10b981", -5],
+    ["payment_macro_f1", "Pay F1", "#38bdf8", -2],
     ["payment_ari", "Pay ARI", "#0ea5e9", 4],
     ["spend_ari", "Spend ARI", "#a78bfa", -4],
-    ["trajectory_macro_f1", "Trend F1", "#34d399", 4],
-    ["attrition_recall", "Churn Rec", "#fbbf24", -2],
+    ["trajectory_macro_f1", "Trend F1", "#34d399", 5],
+    ["attrition_recall", "Churn Rec", "#fbbf24", -1],
     ["emerging_stress_recall", "Stress Rec", "#fb7185", 2]
   ];
   let svg = `<svg style="width:100%;max-width:880px;height:auto;display:block" viewBox="0 0 ${W} ${H}">`;
@@ -1979,7 +2126,7 @@ function renderBenchmark() {
   document.getElementById("benchmarkDotPlot").innerHTML = svg + `<div class="legend" style="margin-top:4px">${leg}</div>`;
 
   let html = `<thead><tr>
-    <th>Stress Scenario</th><th class="num">Accounts</th><th class="num">Pay F1</th><th class="num">Pay ARI</th>
+    <th>Stress Scenario</th><th class="num">Accounts</th><th class="num">6-Seg F1</th><th class="num">Pay F1</th><th class="num">Pay ARI</th>
     <th class="num">Spend ARI</th><th class="num">Trend F1</th>
     <th class="num">Churn Rec/Prec</th><th class="num">Stress Rec/Prec</th>
   </tr></thead><tbody>`;
@@ -1989,6 +2136,7 @@ function renderBenchmark() {
     html += `<tr>
       <td style="font-weight:700">${esc(w.scenario)}</td>
       <td class="num">${w.n_accounts}</td>
+      <td class="num" style="font-weight:700;color:var(--ok)">${(w.segment_macro_f1 ?? 0).toFixed(3)}</td>
       <td class="num">${w.payment_macro_f1.toFixed(3)}</td>
       <td class="num">${w.payment_ari.toFixed(3)}</td>
       <td class="num">${w.spend_ari.toFixed(3)}</td>
@@ -2006,6 +2154,7 @@ function renderAll() {
   const refTxt = (refDs && refDs !== currentDs) ? ` · Compared vs: ${refDs}` : "";
   document.getElementById("printMeta").textContent = `Dataset: ${currentDs}${refTxt} · Generated: ${new Date().toISOString().slice(0,16)}Z`;
   renderHeroAndKPIs(ds);
+  renderCustomerSegments(ds);
   renderAxes(ds);
   renderShiftStrip();
   renderAlluvial(ds);

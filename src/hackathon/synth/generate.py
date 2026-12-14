@@ -306,6 +306,22 @@ SYLLABLES = (
 )
 
 
+def _derive_customer_segment(
+    payment_class: str, spend_persona: str, trajectory_class: str
+) -> str:
+    if payment_class in {"CHRONIC_REVOLVER", "CASH_GAMBLING_STRESS", "DELINQUENT_DISTRESSED"}:
+        return "REVOLVER"
+    if trajectory_class == "SILENT_ATTRITION":
+        return "DECLINING_ACTIVITY"
+    if spend_persona == "AFFLUENT_TRAVEL_FX":
+        return "TRAVEL_ORIENTED"
+    if spend_persona == "DIGITAL_ECOM":
+        return "FREQUENT_SHOPPERS"
+    if spend_persona == "COMMERCIAL_BUSINESS":
+        return "HIGH_VALUE_HIGH_ENGAGEMENT"
+    return "DINING_EVERYDAY"
+
+
 def _fmt_date(d: dt.date) -> str:
     return f"{d.day:02d}-{MONTH_ABBR[d.month - 1]}-{d.year % 100:02d}"
 
@@ -832,7 +848,13 @@ def generate_dataset(
                 a_fn, a_ln, _fmt_date(a_bd), a_br, "1", "0", "1",
             ])
 
-        truth_rows.append([acct_id, payment_class, spend_persona, trajectory_class])
+        truth_rows.append([
+            acct_id,
+            payment_class,
+            spend_persona,
+            trajectory_class,
+            _derive_customer_segment(payment_class, spend_persona, trajectory_class),
+        ])
 
     # Write exact 7 tables
     _write_csv(
@@ -894,7 +916,13 @@ def generate_dataset(
         truth_out.parent.mkdir(parents=True, exist_ok=True)
         with truth_out.open("w", encoding="utf-8", newline="") as tf:
             tw = csv.writer(tf)
-            tw.writerow(("account_id", "payment_class", "spend_persona", "trajectory_class"))
+            tw.writerow((
+                "account_id",
+                "payment_class",
+                "spend_persona",
+                "trajectory_class",
+                "customer_segment",
+            ))
             tw.writerows(truth_rows)
 
 

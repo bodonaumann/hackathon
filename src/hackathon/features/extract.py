@@ -40,6 +40,10 @@ FEATURE_BLOCKS: dict[str, tuple[str, ...]] = {
         "mcc_travel_luxury_share",
         "mcc_ecom_subs_share",
         "mcc_business_share",
+        "mcc_retail_ecom_share",
+        "mcc_dining_grocery_share",
+        "mcc_travel_only_share",
+        "spend_stability",
         "mcc_entropy",
         "recurring_merchant_share",
         "business_hours_share",
@@ -68,6 +72,10 @@ FEATURE_BLOCKS: dict[str, tuple[str, ...]] = {
 GROCERIES_DINING_GROUPS: frozenset[str] = frozenset({"10", "20", "60"})
 TRAVEL_LUXURY_GROUPS: frozenset[str] = frozenset({"50", "51", "31"})
 ECOM_SUBS_GROUPS: frozenset[str] = frozenset({"40", "80"})
+# Granular transaction-type MCC group buckets (Issue #2 customer segmentation)
+RETAIL_ECOM_GROUPS: frozenset[str] = frozenset({"30", "40"})
+DINING_GROCERY_GROUPS: frozenset[str] = frozenset({"10", "20"})
+TRAVEL_ONLY_GROUPS: frozenset[str] = frozenset({"50", "51"})
 # Business-oriented MCCs (strictly excludes groceries/dining groups 10 & 20)
 BUSINESS_MCCS: frozenset[str] = frozenset({"4511", "7011", "7512", "5732", "4121", "4814"})
 NEIGHBOR_COUNTRIES: frozenset[str] = frozenset({"DEU", "FRA", "ITA", "AUT"})
@@ -290,6 +298,9 @@ def extract_features(bundle: DatasetBundle) -> FeatureFrame:
     groc_din_s = _grp_share(GROCERIES_DINING_GROUPS)
     trav_lux_s = _grp_share(TRAVEL_LUXURY_GROUPS)
     ecom_sub_s = _grp_share(ECOM_SUBS_GROUPS)
+    retail_ecom_s = _grp_share(RETAIL_ECOM_GROUPS)
+    dining_groc_s = _grp_share(DINING_GROCERY_GROUPS)
+    travel_only_s = _grp_share(TRAVEL_ONLY_GROUPS)
     mcc_ent_s = _vectorized_mcc_entropy(net_grp, acct_idx)
 
     # Cash, gambling, and business shares (reversal-netted & bounded in [0, 1])
@@ -524,6 +535,7 @@ def extract_features(bundle: DatasetBundle) -> FeatureFrame:
     n_cycles_arr = np.ones(n_accts, dtype=float)
     cyc_spend_arr = np.zeros(n_accts, dtype=float)
     cyc_freq_arr = np.zeros(n_accts, dtype=float)
+    spend_stab_arr = np.zeros(n_accts, dtype=float)
 
     un_amt_arr = unaligned_net_amt.to_numpy(dtype=float)
     un_cnt_arr = unaligned_net_cnt.to_numpy(dtype=float)
@@ -607,6 +619,8 @@ def extract_features(bundle: DatasetBundle) -> FeatureFrame:
             mean_sp = float(cyc_sp.mean())
             if mean_sp > 1e-6:
                 sp_slp_arr[idx_i] = _theil_sen_slope(cyc_sp / mean_sp) * float(n_cycles - 1) * shrink
+                cv_sp = float(np.std(cyc_sp)) / mean_sp
+                spend_stab_arr[idx_i] = 1.0 / (1.0 + cv_sp)
 
     # --- 3. Payment history DPD severity & recency ---
     late_rate_arr = np.zeros(n_accts, dtype=float)
@@ -672,6 +686,10 @@ def extract_features(bundle: DatasetBundle) -> FeatureFrame:
             "mcc_travel_luxury_share": trav_lux_s.to_numpy(dtype=float),
             "mcc_ecom_subs_share": ecom_sub_s.to_numpy(dtype=float),
             "mcc_business_share": biz_share_s.to_numpy(dtype=float),
+            "mcc_retail_ecom_share": retail_ecom_s.to_numpy(dtype=float),
+            "mcc_dining_grocery_share": dining_groc_s.to_numpy(dtype=float),
+            "mcc_travel_only_share": travel_only_s.to_numpy(dtype=float),
+            "spend_stability": spend_stab_arr,
             "mcc_entropy": mcc_ent_s.to_numpy(dtype=float),
             "recurring_merchant_share": recurring_s.to_numpy(dtype=float),
             "business_hours_share": biz_hours_s.to_numpy(dtype=float),

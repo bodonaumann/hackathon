@@ -34,6 +34,17 @@ The canonical dataset mixes CHF and Rappen (1/100 CHF):
 
 ---
 
+## [MODEL-0] Six Canonical Customer Segments (Issue #2)
+
+Alongside the three underlying diagnostic axes (`payment_class`, `spend_persona`, `trajectory_class`), every account receives a primary business `customer_segment` (`CUSTOMER_SEGMENTS`), calibrated confidence `segment_conf`, and comma-separated `secondary_segments` (e.g., when a revolver also exhibits declining activity or travel affinity):
+
+1. `HIGH_VALUE_HIGH_ENGAGEMENT`: High net spend (`spend_rel_log`, `spend_rank_pct`), frequent activity, stable multi-category spend (`spend_stability`, `mcc_entropy`).
+2. `FREQUENT_SHOPPERS`: High share of retail (`30`) and e-commerce (`40`) spend (`mcc_retail_ecom_share`) with high purchase frequency.
+3. `TRAVEL_ORIENTED`: Airline, hotel, and travel MCC activity (`50`/`51`, `mcc_travel_only_share`) paired with cross-border FX spend (`fx_txn_share`); dataset-level evidence-gated so 0%-FX / 0%-travel portfolios emit zero hallucinated travel accounts.
+4. `DINING_EVERYDAY`: Restaurant, grocery, and everyday domestic food spend mix (`10`/`20`, `mcc_dining_grocery_share`).
+5. `DECLINING_ACTIVITY`: Meaningful spend or frequency drop versus the customer's own historical baseline (`spend_velocity_ratio`, `freq_velocity_ratio`, `spend_slope_norm`).
+6. `REVOLVER`: Customer does partial or no payments (`revolving_cycle_rate`, `missed_or_late_rate`, `interest_cycle_rate`, `late_fee_cycle_rate`, delinquency flags).
+
 ## [MODEL-1] Three-Axis Customer Classification Taxonomy
 
 Every account is classified along three orthogonal behavioral axes (plus soft probabilities, confidence, outlier flag, and top-3 feature explanations):
@@ -89,9 +100,9 @@ Every account is classified along three orthogonal behavioral axes (plus soft pr
 ## [EVAL-1] Multi-World Benchmark Bars
 
 Every model revision is scored blind (ground truth withheld from training/fitting) across all 5 scenarios:
-- **Hidden-label accuracy:** Adjusted Rand Index (ARI), Normalized Mutual Information (NMI), and macro-F1 on Payment Behavior (`>=0.75`), Spend Persona (`ARI >= 0.80`), and Trajectory (`>=0.80`) axes, plus `SILENT_ATTRITION` and `EMERGING_STRESS` Recall & Precision.
-- **Noise invariance:** Agreement (ARI / label-match rate) between clean `baseline` and its noisy twin `prod-dirty-noise` (same seed) across all 3 axes.
-- **Scale invariance:** Agreement between `baseline` and `1.8×` rescaled CHF twin (`>=0.98` pay, `>=0.95` spend/traj).
+- **Hidden-label accuracy:** Adjusted Rand Index (ARI), Normalized Mutual Information (NMI), and macro-F1 on the 6 Canonical Customer Segments (`>=0.75`), Payment Behavior (`>=0.75`), Spend Persona (`ARI >= 0.80`), and Trajectory (`>=0.80`) axes, plus `SILENT_ATTRITION` and `EMERGING_STRESS` Recall & Precision.
+- **Noise invariance:** Agreement (ARI / label-match rate) between clean `baseline` and its noisy twin `prod-dirty-noise` (same seed) across all 6-segment and 3-axis outputs (`>=0.85` 6-segment & spend, `>=0.90` pay).
+- **Scale invariance:** Agreement between `baseline` and `1.8×` rescaled CHF twin (`>=0.98` pay, `>=0.95` 6-segment/spend/traj).
 - **Bootstrap stability:** Mean ARI across resampled fits on target dataset (including `full_dataset.zip` and real UCI 500).
 
 ## [REPORT-1] Interactive Visual Dashboard & Printable Report
