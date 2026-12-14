@@ -122,12 +122,12 @@ Every model revision is scored blind (ground truth withheld from training/fittin
 
 ## [STORE-1] Live Contracts & PostgreSQL 17 Multi-Resolution Event Store
 
-- **Frozen wire contracts (`src/hackathon/live_contracts.py`):** Immutable (`frozen=True, slots=True`) dataclasses with strict validation, defensive `to_dict()` / `from_dict()` serialization, and round-tripped `GOLDEN_FIXTURES`: `TxnEvent`, `SeriesBucket`, `SeriesResponse`, `PortfolioSnapshotEvent`, `AlertCaseEvent`, `BpmnStateEvent`, `ControlCommand`, and `IngestResult`.
+- **Frozen wire contracts (`src/hackathon/live_contracts.py`):** Immutable (`frozen=True, slots=True`) dataclasses with strict validation, defensive `to_dict()` / `from_dict()` serialization, and round-tripped `GOLDEN_FIXTURES`: `TxnEvent`, `SeriesBucket`, `SeriesResponse`, `PortfolioSnapshotEvent`, `AlertCaseEvent`, `BpmnStateEvent`, `ControlCommand`, `IngestResult`, `FraudSurgeEvent`, and `FraudWaveCommand` (see `[FRAUD-1]`).
 - **Allowlisted enums & bucket ladder:**
-  - `ALLOWED_SCENARIOS = ("baseline", "recession-stress", "affluent-fx-skew", "prod-dirty-noise", "abrupt-drift")`.
+  - `ALLOWED_SCENARIOS = ("baseline", "recession-stress", "affluent-fx-skew", "prod-dirty-noise", "abrupt-drift", "fraud-wave")`.
   - `ALLOWED_RESOLUTIONS = ("1s", "10s", "1m", "5m", "1h", "1d", "cycle")` with `BUCKET_MS_MAP` (`1s`: `1_000`, `10s`: `10_000`, `1m`: `60_000`, `5m`: `300_000`, `1h`: `3_600_000`, `1d`: `86_400_000`, `cycle`: `0`) and `MAX_SERIES_POINTS = 500`.
   - `select_resolution_for_span(span_ms)` operational mapping: `<= 120_000` (2m) → `1s`, `<= 1_800_000` (30m) → `10s`, `<= 43_200_000` (12h) → `5m`, `<= 1_209_600_000` (14d) → `1h`, `> 1_209_600_000` → `1d`.
-  - `ALLOWED_ALERT_TYPES = ("HIDDEN_RISK", "REVOLVER", "EMERGING_STRESS", "SILENT_ATTRITION", "DRIFT_SPIKE")`, `ALLOWED_SEVERITIES = ("LOW", "MEDIUM", "HIGH", "CRITICAL")`, `ALLOWED_BPMN_STATUSES = ("STARTED", "COMPLETED", "GATEWAY_TAKEN", "FAILED")`, `ALLOWED_CONTROL_ACTIONS = ("switch_scenario", "trigger_bpmn")`, `ALLOWED_CHANNELS = ("hackathon_events",)`.
+  - `ALLOWED_ALERT_TYPES = ("HIDDEN_RISK", "REVOLVER", "EMERGING_STRESS", "SILENT_ATTRITION", "DRIFT_SPIKE", "FRAUD_SIGNATURE", "FRAUD_SURGE")`, `ALLOWED_SEVERITIES = ("LOW", "MEDIUM", "HIGH", "CRITICAL")`, `ALLOWED_BPMN_STATUSES = ("STARTED", "COMPLETED", "GATEWAY_TAKEN", "FAILED")`, `ALLOWED_CONTROL_ACTIONS = ("switch_scenario", "trigger_bpmn", "trigger_fraud_wave")`, `ALLOWED_CHANNELS = ("hackathon_events",)`.
 - **Repository protocol & parity (`src/hackathon/store/`):** `EventStore` Protocol implemented identically by `PostgresStore` (`psycopg` v3 + `psycopg_pool.ConnectionPool`, parameterized queries + allowlisted identifiers only) and thread-safe `InMemoryEventStore` (used in DB-less CI).
 - **PostgreSQL 17 schema:**
   - `raw_events`: `seq_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY` (strictly monotonic cursor; may contain gaps after conflict skips or rollbacks), `event_id TEXT NOT NULL UNIQUE`, `ts_ms BIGINT`, event metadata, `payload JSONB`; indexed with `BRIN (ts_ms, seq_id)` and B-tree `(account_id, ts_ms)`.
@@ -207,3 +207,80 @@ Every model revision is scored blind (ground truth withheld from training/fittin
 - **Hardened non-root API (`docker/Dockerfile.api` + `api`):** Multi-stage `python:3.12-slim` image installing locked runtime deps (`uv sync --frozen --no-dev --no-install-project`), running `uvicorn hackathon.server.app:build_app_from_env --factory --host 0.0.0.0 --port 8000` as non-root `10001:10001` with `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, `/tmp` tmpfs (`32m,noexec,nosuid,nodev`), zero writable local volumes, resource limits (`512m`, `1.0` CPU, `64` PIDs), and stdlib Python `/api/health` healthcheck.
 - **SSE-safe Nginx & Traefik proxy (`docker/nginx-main.conf`, `docker/nginx.conf`, `web`):** Preserves existing `web` hardening (`nginxinc/nginx-unprivileged:1.27-alpine`, `read_only: true`, `cap_drop: [ALL]`) and adds Traefik `responseforwarding.flushinterval=100ms`. `nginx-main.conf` resolves real client IPs from Docker ranges (`172.16.0.0/12`, `10.0.0.0/8`) and defines rate/connection zones (`sse_per_ip`, `api_per_ip` `10r/s`, `ctrl_per_ip` `1r/s`). `nginx.conf` enforces strict server-level CSP (`connect-src 'self'`, `form-action 'none'`, zero `add_header` inside `location` blocks so headers inherit), blocks `/internal/` with `404`, proxies `/api/stream` with HTTP/1.1, empty `Connection`, `proxy_buffering off`, `proxy_request_buffering off`, `proxy_cache off`, `gzip off`, `limit_conn sse_per_ip 3`, `3600s` read timeout, limits `/api/control/` to `POST` (`1k` body, `ctrl_per_ip burst=3`), and limits `/api/` to `GET HEAD` (`api_per_ip burst=20`).
 - **E2E verification (`tests/test_e2e_live.py` + `ci/contract.sh`):** `ci-light` verifies all hardening/security configs plus full in-memory live smoke (backfill → rollups → live ingest → fast scorer → BPMN → SSE `Last-Event-ID` resume → 5-preset `/api/series` zoom → live handoff). `ci-heavy` spins up isolated ephemeral PG17 + Flowable 7.1.0 containers (cleaned up in `trap`) and runs the entire `pytest` suite with zero PG17/Flowable skips alongside the 5-scenario synth check.
+
+
+---
+
+
+### [FRAUD-1] Fraud Detection Contracts, PG17 Schema & SPC Surge Spec
+
+#### Frozen Fraud Contracts & PG17 Migration-Safe Schema
+
+- **Extended allowlists (`src/hackathon/live_contracts.py`):**
+  - `ALLOWED_SCENARIOS` includes `"fraud-wave"`.
+  - `ALLOWED_ALERT_TYPES` includes `"FRAUD_SIGNATURE"` and `"FRAUD_SURGE"`.
+  - `ALLOWED_CONTROL_ACTIONS` includes `"trigger_fraud_wave"`.
+  - `ALLOWED_FRAUD_SIGNATURES = ("CARD_TESTING_LADDER", "VELOCITY_BURST", "IMPOSSIBLE_TRAVEL", "DORMANT_ATO", "PEER_CHANNEL_BREAK", "BIN_MERCHANT_WAVE", "SPLIT_TICKET_STRUCTURING")`.
+  - `ALLOWED_SURGE_STATES = ("NORMAL", "ELEVATED", "SURGE")`.
+- **Backward-compatible contract extensions:**
+  - `TxnEvent` adds `is_fraud_suspect: bool = False`, `fraud_score: float = 0.0` (finite `[0.0, 1.0]`), and `fraud_signatures: tuple[str, ...] = ()` (allowlisted against `ALLOWED_FRAUD_SIGNATURES`, serialized as `list[str]`); legacy dicts without fraud keys deserialize cleanly with zero defaults.
+  - `SeriesBucket` adds additive `fraud_count: int = 0` and `fraud_chf: float = 0.0`; legacy dicts default to `0` and `0.0`.
+  - `SeriesResponse` adds optional SPC overlay fields `baseline_fraud_rate: float | None = None` (`[0.0, 1.0]`), `ucl_warn: float | None = None` (`>= 0.0`), and `ucl_crit: float | None = None` (`>= 0.0`, `ucl_warn <= ucl_crit` when both set).
+- **New frozen fraud dataclasses (`frozen=True, slots=True`, round-tripped in `GOLDEN_FIXTURES`):**
+  - `FraudSurgeEvent`: `surge_id`, `ts_ms`, `state` (`NORMAL|ELEVATED|SURGE`), `current_fraud_rate`, `baseline_fraud_rate`, `rate_ratio`, `ewma_rate`, `ucl_warn`, `ucl_crit`, `cusum_stat`, `cusum_threshold`, `window_txns`, `window_fraud_txns` (`<= window_txns`), `window_fraud_chf`, `signature_counts: dict[str, int]` (allowlisted keys, counts `>= 0`), `dominant_signature: str` (`""` or allowlisted).
+  - `FraudWaveCommand`: `signature_mix: str = "mixed"` (`"mixed"` or allowlisted signature), `duration_s: int = 90` (operational bounds `[10, 300]`), `intensity: float = 5.0` (operational bounds `[1.5, 10.0]`).
+- **Migration-safe PostgreSQL 17 rollup & fraud state schema (`src/hackathon/store/`):**
+  - `MutableRollup` and `preaggregate_rollups` accumulate `fraud_count` (`1` if `ev.is_fraud_suspect` else `0`) and `fraud_chf` (`ev.amount_chf` if `ev.is_fraud_suspect` else `0.0`) identically across all 7 resolutions (`1s`, `10s`, `1m`, `5m` re-bucketed from `1m`, `1h`, `1d`, `cycle`); duplicate `event_id` retries never double-count fraud.
+  - `PostgresStore.init_schema()` keeps fresh `CREATE TABLE IF NOT EXISTS` DDL up-to-date AND executes idempotent `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` on `raw_events` (`is_fraud_suspect BOOLEAN NOT NULL DEFAULT FALSE`, `fraud_score DOUBLE PRECISION NOT NULL DEFAULT 0.0`, `fraud_signatures JSONB NOT NULL DEFAULT '[]'::jsonb`) and all 5 rollup tables (`rollup_10s`, `rollup_1m`, `rollup_1h`, `rollup_1d`, `rollup_cycle`: `fraud_count BIGINT NOT NULL DEFAULT 0`, `fraud_chf DOUBLE PRECISION NOT NULL DEFAULT 0.0`), upgrading existing live PG17 volumes with zero downtime or data loss.
+  - Adds `fraud_surge_events (surge_id TEXT PRIMARY KEY, ts_ms BIGINT NOT NULL, state TEXT NOT NULL, payload JSONB NOT NULL)` indexed on `(ts_ms DESC, surge_id DESC)` plus partial index `idx_raw_fraud_ts` on `raw_events (ts_ms DESC, seq_id DESC) WHERE is_fraud_suspect`.
+  - Extends `EventStore` protocol, `PostgresStore`, and `InMemoryEventStore` with verbatim-parity `save_fraud_surge(event)`, `latest_fraud_surge()`, and `recent_fraud_events(limit=50)`.
+
+
+---
+
+
+#### Detector, Surge SPC & Alerting
+
+<!-- Reserved for Issue #14 (Wave 1): real-time fraud signature detector, EWMA/CUSUM SPC surge engine, and fraud alert transitions. -->
+<!-- Keep this placeholder separated by >=4 lines from surrounding sections to avoid parallel merge conflicts. -->
+<!-- Status: pending Issue #14 implementation. -->
+
+
+---
+
+
+### [FRAUD-GEN-1] Fraud Wave Generator & Attack Signature Injection
+
+<!-- Reserved for Issue #13 (Wave 1): fraud-wave scenario and live attack signature injection in stream generator. -->
+<!-- Keep this placeholder separated by >=4 lines from surrounding sections to avoid parallel merge conflicts. -->
+<!-- Status: pending Issue #13 implementation. -->
+
+
+---
+
+
+### [FRAUD-BPMN-1] Fraud Alert Triage & Surge Escalation Workflow
+
+<!-- Reserved for Issue #15 (Wave 1): Flowable BPMN fraud routing, FRAUD_SIGNATURE / FRAUD_SURGE action mapping, and surge escalation handlers. -->
+<!-- Keep this placeholder separated by >=4 lines from surrounding sections to avoid parallel merge conflicts. -->
+<!-- Status: pending Issue #15 implementation. -->
+
+
+---
+
+
+### [FRAUD-API-1] Live Fraud Endpoints, Surge SSE & Control Plane
+
+<!-- Reserved for Issue #16 (Wave 2): /api/control/fraud-wave, fraud surge SSE frames, and /api/series SPC control-chart overlays. -->
+<!-- Keep this placeholder separated by >=4 lines from surrounding sections to avoid parallel merge conflicts. -->
+<!-- Status: pending Issue #16 implementation. -->
+
+
+---
+
+
+### [FRAUD-UI-1] Live Fraud Surge Radar & Control-Chart Dashboard
+
+<!-- Reserved for Issue #17 (Wave 2): fraud rate & UCL overlays, signature radar, fraud feed, and presenter fraud-wave trigger UI. -->
+<!-- Keep this placeholder separated by >=4 lines from surrounding sections to avoid parallel merge conflicts. -->
+<!-- Status: pending Issue #17 implementation. -->

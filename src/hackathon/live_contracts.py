@@ -14,6 +14,7 @@ ALLOWED_SCENARIOS: tuple[str, ...] = (
     "affluent-fx-skew",
     "prod-dirty-noise",
     "abrupt-drift",
+    "fraud-wave",
 )
 
 ALLOWED_RESOLUTIONS: tuple[str, ...] = ("1s", "10s", "1m", "5m", "1h", "1d", "cycle")
@@ -36,15 +37,35 @@ ALLOWED_ALERT_TYPES: tuple[str, ...] = (
     "EMERGING_STRESS",
     "SILENT_ATTRITION",
     "DRIFT_SPIKE",
+    "FRAUD_SIGNATURE",
+    "FRAUD_SURGE",
 )
 
 ALLOWED_SEVERITIES: tuple[str, ...] = ("LOW", "MEDIUM", "HIGH", "CRITICAL")
 
 ALLOWED_BPMN_STATUSES: tuple[str, ...] = ("STARTED", "COMPLETED", "GATEWAY_TAKEN", "FAILED")
 
-ALLOWED_CONTROL_ACTIONS: tuple[str, ...] = ("switch_scenario", "trigger_bpmn")
+ALLOWED_CONTROL_ACTIONS: tuple[str, ...] = (
+    "switch_scenario",
+    "trigger_bpmn",
+    "trigger_fraud_wave",
+)
 
 ALLOWED_CHANNELS: tuple[str, ...] = ("hackathon_events",)
+
+ALLOWED_FRAUD_SIGNATURES: tuple[str, ...] = (
+    "CARD_TESTING_LADDER",
+    "VELOCITY_BURST",
+    "IMPOSSIBLE_TRAVEL",
+    "DORMANT_ATO",
+    "PEER_CHANNEL_BREAK",
+    "BIN_MERCHANT_WAVE",
+    "SPLIT_TICKET_STRUCTURING",
+)
+
+ALLOWED_SURGE_STATES: tuple[str, ...] = ("NORMAL", "ELEVATED", "SURGE")
+
+_ALLOWED_SIGNATURE_MIXES: tuple[str, ...] = ("mixed", *ALLOWED_FRAUD_SIGNATURES)
 
 # Operational bucket-selection thresholds (milliseconds) documented in SPEC.md [STORE-1].
 _SPAN_1S_MAX_MS = 120_000  # 2 minutes
@@ -65,11 +86,19 @@ def _require_str(val: Any, name: str) -> str:
     return val
 
 
-def _require_int(val: Any, name: str, *, min_val: int = 0) -> int:
+def _require_int(
+    val: Any,
+    name: str,
+    *,
+    min_val: int = 0,
+    max_val: int | None = None,
+) -> int:
     if isinstance(val, bool) or not isinstance(val, int):
         raise TypeError(f"{name} must be an integer")
     if val < min_val:
         raise ValueError(f"{name} must be >= {min_val}, got {val}")
+    if max_val is not None and val > max_val:
+        raise ValueError(f"{name} must be <= {max_val}, got {val}")
     return val
 
 
@@ -144,6 +173,9 @@ class TxnEvent:
     is_fx: bool
     is_stress: bool
     payload: dict[str, Any] = field(default_factory=dict)
+    is_fraud_suspect: bool = False
+    fraud_score: float = 0.0
+    fraud_signatures: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         _require_non_empty_str(self.event_id, "event_id")
@@ -160,6 +192,16 @@ class TxnEvent:
         _require_bool(self.is_fx, "is_fx")
         _require_bool(self.is_stress, "is_stress")
         _require_dict(self.payload, "payload")
+        _require_bool(self.is_fraud_suspect, "is_fraud_suspect")
+        object.__setattr__(
+            self,
+            "fraud_score",
+            _require_finite_float(self.fraud_score, "fraud_score", min_val=0.0, max_val=1.0),
+        )
+        if not isinstance(self.fraud_signatures, tuple):
+            raise TypeError("fraud_signatures must be a tuple of allowed fraud signatures")
+        for sig in self.fraud_signatures:
+            _require_in(sig, ALLOWED_FRAUD_SIGNATURES, "fraud_signatures")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -175,11 +217,17 @@ class TxnEvent:
             "is_fx": self.is_fx,
             "is_stress": self.is_stress,
             "payload": copy.deepcopy(self.payload),
+            "is_fraud_suspect": self.is_fraud_suspect,
+            "fraud_score": self.fraud_score,
+            "fraud_signatures": list(self.fraud_signatures),
         }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> TxnEvent:
         payload = _require_dict(_require_key(data, "payload"), "payload")
+        raw_sigs = data.get("fraud_signatures", ())
+        if not isinstance(raw_sigs, (list, tuple)):
+            raise TypeError("fraud_signatures must be a list or tuple of allowed fraud signatures")
         return cls(
             event_id=_require_key(data, "event_id"),
             ts_ms=_require_key(data, "ts_ms"),
@@ -193,6 +241,9 @@ class TxnEvent:
             is_fx=_require_key(data, "is_fx"),
             is_stress=_require_key(data, "is_stress"),
             payload=copy.deepcopy(payload),
+            is_fraud_suspect=data.get("is_fraud_suspect", False),
+            fraud_score=data.get("fraud_score", 0.0),
+            fraud_signatures=tuple(raw_sigs),
         )
 
 
@@ -207,6 +258,8 @@ class SeriesBucket:
     stress: int
     min: float
     max: float
+    fraud_count: int = 0
+    fraud_chf: float = 0.0
 
     def __post_init__(self) -> None:
         _require_int(self.t, "t", min_val=0)
@@ -222,6 +275,10 @@ class SeriesBucket:
         object.__setattr__(self, "max", _require_finite_float(self.max, "max"))
         if self.n > 0 and self.min > self.max:
             raise ValueError(f"min ({self.min}) cannot exceed max ({self.max})")
+        _require_int(self.fraud_count, "fraud_count", min_val=0)
+        object.__setattr__(
+            self, "fraud_chf", _require_finite_float(self.fraud_chf, "fraud_chf", min_val=0.0)
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -234,6 +291,8 @@ class SeriesBucket:
             "stress": self.stress,
             "min": self.min,
             "max": self.max,
+            "fraud_count": self.fraud_count,
+            "fraud_chf": self.fraud_chf,
         }
 
     @classmethod
@@ -248,6 +307,8 @@ class SeriesBucket:
             stress=_require_key(data, "stress"),
             min=_require_key(data, "min"),
             max=_require_key(data, "max"),
+            fraud_count=data.get("fraud_count", 0),
+            fraud_chf=data.get("fraud_chf", 0.0),
         )
 
 
@@ -259,6 +320,9 @@ class SeriesResponse:
     truncated: bool
     points: list[SeriesBucket]
     server_ts_ms: int | None = None
+    baseline_fraud_rate: float | None = None
+    ucl_warn: float | None = None
+    ucl_crit: float | None = None
 
     def __post_init__(self) -> None:
         _require_in(self.resolution, ALLOWED_RESOLUTIONS, "resolution")
@@ -277,6 +341,32 @@ class SeriesResponse:
             raise ValueError("points must be a list of SeriesBucket")
         if self.server_ts_ms is not None:
             _require_int(self.server_ts_ms, "server_ts_ms", min_val=0)
+        if self.baseline_fraud_rate is not None:
+            object.__setattr__(
+                self,
+                "baseline_fraud_rate",
+                _require_finite_float(
+                    self.baseline_fraud_rate, "baseline_fraud_rate", min_val=0.0, max_val=1.0
+                ),
+            )
+        if self.ucl_warn is not None:
+            object.__setattr__(
+                self,
+                "ucl_warn",
+                _require_finite_float(self.ucl_warn, "ucl_warn", min_val=0.0),
+            )
+        if self.ucl_crit is not None:
+            object.__setattr__(
+                self,
+                "ucl_crit",
+                _require_finite_float(self.ucl_crit, "ucl_crit", min_val=0.0),
+            )
+        if (
+            self.ucl_warn is not None
+            and self.ucl_crit is not None
+            and self.ucl_warn > self.ucl_crit
+        ):
+            raise ValueError(f"ucl_warn ({self.ucl_warn}) cannot exceed ucl_crit ({self.ucl_crit})")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -286,6 +376,9 @@ class SeriesResponse:
             "truncated": self.truncated,
             "points": [p.to_dict() for p in self.points],
             "server_ts_ms": self.server_ts_ms,
+            "baseline_fraud_rate": self.baseline_fraud_rate,
+            "ucl_warn": self.ucl_warn,
+            "ucl_crit": self.ucl_crit,
         }
 
     @classmethod
@@ -303,6 +396,9 @@ class SeriesResponse:
             truncated=_require_key(data, "truncated"),
             points=points,
             server_ts_ms=data.get("server_ts_ms"),
+            baseline_fraud_rate=data.get("baseline_fraud_rate"),
+            ucl_warn=data.get("ucl_warn"),
+            ucl_crit=data.get("ucl_crit"),
         )
 
 
@@ -567,6 +663,161 @@ class IngestResult:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class FraudSurgeEvent:
+    surge_id: str
+    ts_ms: int
+    state: str
+    current_fraud_rate: float
+    baseline_fraud_rate: float
+    rate_ratio: float
+    ewma_rate: float
+    ucl_warn: float
+    ucl_crit: float
+    cusum_stat: float
+    cusum_threshold: float
+    window_txns: int
+    window_fraud_txns: int
+    window_fraud_chf: float
+    signature_counts: dict[str, int]
+    dominant_signature: str
+
+    def __post_init__(self) -> None:
+        _require_non_empty_str(self.surge_id, "surge_id")
+        _require_int(self.ts_ms, "ts_ms", min_val=0)
+        _require_in(self.state, ALLOWED_SURGE_STATES, "state")
+        object.__setattr__(
+            self,
+            "current_fraud_rate",
+            _require_finite_float(
+                self.current_fraud_rate, "current_fraud_rate", min_val=0.0, max_val=1.0
+            ),
+        )
+        object.__setattr__(
+            self,
+            "baseline_fraud_rate",
+            _require_finite_float(
+                self.baseline_fraud_rate, "baseline_fraud_rate", min_val=0.0, max_val=1.0
+            ),
+        )
+        object.__setattr__(
+            self, "rate_ratio", _require_finite_float(self.rate_ratio, "rate_ratio", min_val=0.0)
+        )
+        object.__setattr__(
+            self,
+            "ewma_rate",
+            _require_finite_float(self.ewma_rate, "ewma_rate", min_val=0.0, max_val=1.0),
+        )
+        object.__setattr__(
+            self, "ucl_warn", _require_finite_float(self.ucl_warn, "ucl_warn", min_val=0.0)
+        )
+        object.__setattr__(
+            self, "ucl_crit", _require_finite_float(self.ucl_crit, "ucl_crit", min_val=0.0)
+        )
+        if self.ucl_warn > self.ucl_crit:
+            raise ValueError(f"ucl_warn ({self.ucl_warn}) cannot exceed ucl_crit ({self.ucl_crit})")
+        object.__setattr__(
+            self, "cusum_stat", _require_finite_float(self.cusum_stat, "cusum_stat", min_val=0.0)
+        )
+        object.__setattr__(
+            self,
+            "cusum_threshold",
+            _require_finite_float(self.cusum_threshold, "cusum_threshold", min_val=0.0),
+        )
+        _require_int(self.window_txns, "window_txns", min_val=0)
+        _require_int(self.window_fraud_txns, "window_fraud_txns", min_val=0)
+        if self.window_fraud_txns > self.window_txns:
+            raise ValueError(
+                f"window_fraud_txns ({self.window_fraud_txns}) cannot exceed "
+                f"window_txns ({self.window_txns})"
+            )
+        object.__setattr__(
+            self,
+            "window_fraud_chf",
+            _require_finite_float(self.window_fraud_chf, "window_fraud_chf", min_val=0.0),
+        )
+        sig_counts = _require_dict(self.signature_counts, "signature_counts")
+        for sig, cnt in sig_counts.items():
+            _require_in(sig, ALLOWED_FRAUD_SIGNATURES, "signature_counts key")
+            _require_int(cnt, f"signature_counts[{sig!r}]", min_val=0)
+        _require_str(self.dominant_signature, "dominant_signature")
+        if self.dominant_signature:
+            _require_in(self.dominant_signature, ALLOWED_FRAUD_SIGNATURES, "dominant_signature")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "surge_id": self.surge_id,
+            "ts_ms": self.ts_ms,
+            "state": self.state,
+            "current_fraud_rate": self.current_fraud_rate,
+            "baseline_fraud_rate": self.baseline_fraud_rate,
+            "rate_ratio": self.rate_ratio,
+            "ewma_rate": self.ewma_rate,
+            "ucl_warn": self.ucl_warn,
+            "ucl_crit": self.ucl_crit,
+            "cusum_stat": self.cusum_stat,
+            "cusum_threshold": self.cusum_threshold,
+            "window_txns": self.window_txns,
+            "window_fraud_txns": self.window_fraud_txns,
+            "window_fraud_chf": self.window_fraud_chf,
+            "signature_counts": dict(self.signature_counts),
+            "dominant_signature": self.dominant_signature,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> FraudSurgeEvent:
+        sig_counts = _require_dict(_require_key(data, "signature_counts"), "signature_counts")
+        return cls(
+            surge_id=_require_key(data, "surge_id"),
+            ts_ms=_require_key(data, "ts_ms"),
+            state=_require_key(data, "state"),
+            current_fraud_rate=_require_key(data, "current_fraud_rate"),
+            baseline_fraud_rate=_require_key(data, "baseline_fraud_rate"),
+            rate_ratio=_require_key(data, "rate_ratio"),
+            ewma_rate=_require_key(data, "ewma_rate"),
+            ucl_warn=_require_key(data, "ucl_warn"),
+            ucl_crit=_require_key(data, "ucl_crit"),
+            cusum_stat=_require_key(data, "cusum_stat"),
+            cusum_threshold=_require_key(data, "cusum_threshold"),
+            window_txns=_require_key(data, "window_txns"),
+            window_fraud_txns=_require_key(data, "window_fraud_txns"),
+            window_fraud_chf=_require_key(data, "window_fraud_chf"),
+            signature_counts=dict(sig_counts),
+            dominant_signature=_require_key(data, "dominant_signature"),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class FraudWaveCommand:
+    signature_mix: str = "mixed"
+    duration_s: int = 90
+    intensity: float = 5.0
+
+    def __post_init__(self) -> None:
+        _require_in(self.signature_mix, _ALLOWED_SIGNATURE_MIXES, "signature_mix")
+        _require_int(self.duration_s, "duration_s", min_val=10, max_val=300)
+        object.__setattr__(
+            self,
+            "intensity",
+            _require_finite_float(self.intensity, "intensity", min_val=1.5, max_val=10.0),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "signature_mix": self.signature_mix,
+            "duration_s": self.duration_s,
+            "intensity": self.intensity,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> FraudWaveCommand:
+        return cls(
+            signature_mix=data.get("signature_mix", "mixed"),
+            duration_s=data.get("duration_s", 90),
+            intensity=data.get("intensity", 5.0),
+        )
+
+
 _GOLDEN_TXN_EVENT: dict[str, Any] = {
     "event_id": "evt-2026-06-15-000001",
     "ts_ms": 1_781_524_800_000,
@@ -580,6 +831,9 @@ _GOLDEN_TXN_EVENT: dict[str, Any] = {
     "is_fx": False,
     "is_stress": False,
     "payload": {"merchant_name": "Migros Zurich", "txn_currency": "CHF"},
+    "is_fraud_suspect": False,
+    "fraud_score": 0.0,
+    "fraud_signatures": [],
 }
 
 _GOLDEN_SERIES_BUCKET: dict[str, Any] = {
@@ -592,6 +846,8 @@ _GOLDEN_SERIES_BUCKET: dict[str, Any] = {
     "stress": 1,
     "min": 15.0,
     "max": 124.5,
+    "fraud_count": 0,
+    "fraud_chf": 0.0,
 }
 
 GOLDEN_FIXTURES: dict[str, dict[str, Any]] = {
@@ -604,6 +860,9 @@ GOLDEN_FIXTURES: dict[str, dict[str, Any]] = {
         "truncated": False,
         "points": [_GOLDEN_SERIES_BUCKET],
         "server_ts_ms": 1_781_524_810_000,
+        "baseline_fraud_rate": None,
+        "ucl_warn": None,
+        "ucl_crit": None,
     },
     "PortfolioSnapshotEvent": {
         "snapshot_id": "snap-2026-06-15-0001",
@@ -650,5 +909,28 @@ GOLDEN_FIXTURES: dict[str, dict[str, Any]] = {
         "deduped": 0,
         "watermark_seq_id": 1,
         "inserted": [{"seq_id": 1, "event": _GOLDEN_TXN_EVENT}],
+    },
+    "FraudSurgeEvent": {
+        "surge_id": "surge-2026-06-15-0001",
+        "ts_ms": 1_781_524_815_000,
+        "state": "SURGE",
+        "current_fraud_rate": 0.085,
+        "baseline_fraud_rate": 0.01,
+        "rate_ratio": 8.5,
+        "ewma_rate": 0.068,
+        "ucl_warn": 0.025,
+        "ucl_crit": 0.045,
+        "cusum_stat": 5.2,
+        "cusum_threshold": 4.0,
+        "window_txns": 200,
+        "window_fraud_txns": 17,
+        "window_fraud_chf": 4_250.5,
+        "signature_counts": {"CARD_TESTING_LADDER": 10, "VELOCITY_BURST": 7},
+        "dominant_signature": "CARD_TESTING_LADDER",
+    },
+    "FraudWaveCommand": {
+        "signature_mix": "mixed",
+        "duration_s": 90,
+        "intensity": 5.0,
     },
 }
