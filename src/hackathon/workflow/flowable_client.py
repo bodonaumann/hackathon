@@ -165,6 +165,7 @@ class FlowableClient:
             "trigger": trigger,
             "scenario": scenario,
             "driftSpike": False,
+            "fraudSurge": False,
             "newAlertCount": 0,
         }
         if variables:
