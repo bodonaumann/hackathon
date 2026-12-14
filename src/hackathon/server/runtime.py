@@ -435,9 +435,11 @@ class LiveRuntime:
             ).points
             valid_1d = [b for b in buckets_1d if b.n > 0]
             chosen = valid_1d if len(valid_1d) > len(valid_1h) else valid_1h
-        # Keep endemic prior (0.2%) if historical rollups predate fraud telemetry (all-zero fraud_count).
-        if chosen and sum(b.fraud_count for b in chosen) > 0:
-            return self.fraud_surge_monitor.seed_baseline(chosen)
+        # Keep endemic prior (0.2%) if historical rollups predate fraud telemetry (median rate == 0).
+        if chosen:
+            rates = [b.fraud_count / b.n for b in chosen if b.n > 0]
+            if rates and sorted(rates)[len(rates) // 2] > 0.0:
+                return self.fraud_surge_monitor.seed_baseline(chosen)
         spc = self.fraud_surge_monitor.spc_params()
         return float(spc["baseline_fraud_rate"]), float(spc["sigma_0"])
 
@@ -754,6 +756,14 @@ class LiveRuntime:
         self._loop = asyncio.get_running_loop()
         await anyio.to_thread.run_sync(self.store.init_schema)
         await anyio.to_thread.run_sync(self.seed_fraud_baseline)
+        if self.config.demo_generator_enabled:
+            # Clear stale pre-restart SURGE/ELEVATED row from DB so fresh live demo boots cleanly in NORMAL.
+            prev_surge = await anyio.to_thread.run_sync(self.store.latest_fraud_surge)
+            if prev_surge is None or prev_surge.state != "NORMAL":
+                await anyio.to_thread.run_sync(
+                    self.store.save_fraud_surge,
+                    self.fraud_surge_monitor.current_status(ts_ms=int(time.time() * 1000)),
+                )
         await self.sse_hub.start()
 
         if self.flowable is not None:

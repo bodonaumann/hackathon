@@ -201,7 +201,7 @@ def render_live_css() -> str:
   display: inline-flex; flex-wrap: nowrap; align-items: center; gap: 6px;
   padding-right: 10px; border-right: 1px solid var(--border);
 }
-.presenter-group:last-of-type { border-right: none; padding-right: 0; }
+.presenter-group-last { border-right: none; padding-right: 0; }
 .presenter-group label { white-space: nowrap; color: var(--muted); font-weight: 600; }
 .presenter-bar input, .presenter-bar select {
   background: var(--surface2); color: var(--text); border: 1px solid var(--border);
@@ -360,7 +360,7 @@ def render_live_panel_html() -> str:
         <button class="btn-outline" id="liveSwitchScenarioBtn" type="button">Switch</button>
         <button class="btn-outline" id="liveTriggerBpmnBtn" type="button">Trigger BPMN</button>
       </span>
-      <span class="presenter-group">
+      <span class="presenter-group presenter-group-last">
         <label for="liveFraudMixSelect">Fraud Mix:</label>
         <select id="liveFraudMixSelect">{fraud_mix_opts}</select>
         <button class="btn-outline btn-fraud-wave" id="liveTriggerFraudWaveBtn" type="button">Trigger Fraud Wave</button>
@@ -1420,7 +1420,7 @@ def render_live_js() -> str:
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, W, H);
 
-    const padL = 56, padR = 44, padT = 18;
+    const padL = 62, padR = 52, padT = 24;
     const ribbonH = 34, ribbonGap = 12, padB = 26;
     const chartH = H - padT - ribbonH - ribbonGap - padB;
     const plotW = Math.max(40, W - padL - padR);
@@ -1449,7 +1449,7 @@ def render_live_js() -> str:
       const lblY = v >= 1000 ? (v / 1000).toFixed(1) + "k" : Math.round(v).toString();
       ctx.fillText(lblY, padL - 7, y);
     }
-    ctx.fillText("CHF", padL - 7, padT - 9);
+    ctx.fillText("CHF", padL - 7, padT - 12);
 
     // Bars (rolling spend with stress/FX emphasis + crimson fraud surge bands & sub-bars)
     const activeUclWarn = (typeof seriesUclWarn === "number" && seriesUclWarn > 0)
@@ -1514,11 +1514,14 @@ def render_live_js() -> str:
         smoothedRates.push({ t: p.t, n: p.n, r: emaR });
       }
       const peakSmoothRate = smoothedRates.reduce((mx, s) => Math.max(mx, s.r), 0);
-      const maxRate = Math.max(
-        0.02,
-        peakSmoothRate * 1.2,
-        (activeUclCrit || 0) * 1.6,
-        (activeUclWarn || 0) * 2.0
+      const maxRate = Math.min(
+        1.0,
+        Math.max(
+          0.02,
+          peakSmoothRate * 1.2,
+          (activeUclCrit || 0) * 1.6,
+          (activeUclWarn || 0) * 2.0
+        )
       );
       const rateToY = r => padT + chartH - Math.min(1, Math.max(0, r / maxRate)) * (chartH - 8);
 
@@ -1528,12 +1531,12 @@ def render_live_js() -> str:
       ctx.font = "600 9.5px -apple-system, BlinkMacSystemFont, sans-serif";
       ctx.textAlign = "left";
       ctx.textBaseline = "middle";
-      ctx.fillText("Fraud %", W - padR + 5, padT - 9);
+      ctx.fillText("Fraud %", W - padR + 6, padT - 12);
       for (const frac of [0, 0.5, 1]) {
         const ry = padT + chartH - frac * (chartH - 8);
         const pctVal = maxRate * frac * 100;
         const pctStr = pctVal >= 10 ? pctVal.toFixed(0) + "%" : pctVal.toFixed(1) + "%";
-        ctx.fillText(pctStr, W - padR + 5, ry);
+        ctx.fillText(pctStr, W - padR + 6, ry);
       }
       ctx.restore();
 
