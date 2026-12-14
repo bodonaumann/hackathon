@@ -14,6 +14,7 @@ FEATURE_BLOCKS: dict[str, tuple[str, ...]] = {
         "full_pay_rate",
         "median_pay_ratio",
         "revolving_cycle_rate",
+        "pay_to_min_pay_ratio",
         "missed_or_late_rate",
         "interest_cycle_rate",
         "late_fee_cycle_rate",
@@ -24,10 +25,14 @@ FEATURE_BLOCKS: dict[str, tuple[str, ...]] = {
         "cash_advance_share",
         "gambling_share",
         "cash_or_gambling_cycle_rate",
+        "dpd_max_depth",
         "delinq_status_flag",
+        "blocked_card_rate",
     ),
     "spend_mix": (
         "spend_rank_pct",
+        "spend_rel_log",
+        "spend_to_limit_ratio",
         "ticket_rank_pct",
         "txn_freq_rank_pct",
         "active_cycle_rate",
@@ -36,9 +41,13 @@ FEATURE_BLOCKS: dict[str, tuple[str, ...]] = {
         "mcc_ecom_subs_share",
         "mcc_business_share",
         "mcc_entropy",
+        "recurring_merchant_share",
+        "business_hours_share",
     ),
     "channel_fx": (
         "fx_txn_share",
+        "fx_travel_longhaul_share",
+        "fx_neighbor_everyday_share",
         "dcc_txn_share",
         "twint_txn_share",
         "virtual_card_flag",
@@ -55,10 +64,38 @@ FEATURE_BLOCKS: dict[str, tuple[str, ...]] = {
     ),
 }
 
-GROCERIES_DINING_GROUPS = {"10", "20", "60"}
-TRAVEL_LUXURY_GROUPS = {"50", "51", "31"}
-ECOM_SUBS_GROUPS = {"40", "80"}
-BUSINESS_MCCS = {"4511", "7011", "7512", "5732", "4121", "4814", "5541", "5812"}
+# Strictly disjoint core MCC group buckets
+GROCERIES_DINING_GROUPS: frozenset[str] = frozenset({"10", "20", "60"})
+TRAVEL_LUXURY_GROUPS: frozenset[str] = frozenset({"50", "51", "31"})
+ECOM_SUBS_GROUPS: frozenset[str] = frozenset({"40", "80"})
+# Business-oriented MCCs (strictly excludes groceries/dining groups 10 & 20)
+BUSINESS_MCCS: frozenset[str] = frozenset({"4511", "7011", "7512", "5732", "4121", "4814"})
+NEIGHBOR_COUNTRIES: frozenset[str] = frozenset({"DEU", "FRA", "ITA", "AUT"})
+
+# Delinquency token -> DPD severity depth (0..9); left-most token in payment_history = newest
+_DPD_DEPTH: dict[str, int] = {
+    "1": 1,
+    "2": 2,
+    "3": 3,
+    "4": 4,
+    "5": 5,
+    "6": 6,
+    "7": 7,
+    "8": 8,
+    "9": 9,
+    "N": 2,
+    "D": 4,
+    "C": 5,
+}
+
+_PROFILE_CTX_COLS: tuple[str, ...] = (
+    "fixed_payment_code",
+    "segment_code",
+    "product",
+    "credit_limit_amt",
+    "mean_cycle_spend_chf",
+    "mean_cycle_txns",
+)
 
 
 @dataclass(frozen=True)
@@ -72,28 +109,63 @@ def _theil_sen_slope(values: np.ndarray) -> float:
     n = len(values)
     if n < 2:
         return 0.0
-    slopes: list[float] = []
-    for i in range(n):
-        for j in range(i + 1, n):
-            slopes.append(float(values[j] - values[i]) / (j - i))
-    return float(np.median(slopes)) if slopes else 0.0
+    i, j = np.triu_indices(n, k=1)
+    slopes = (values[j] - values[i]) / (j - i)
+    return float(np.median(slopes))
 
 
-def _normalized_entropy(weights: np.ndarray) -> float:
-    pos = weights[weights > 0]
-    if len(pos) <= 1:
-        return 0.0
-    p = pos / pos.sum()
-    ent = float(-(p * np.log(p)).sum())
-    return ent / float(np.log(len(pos)))
+def _parse_payment_history(ph_raw: str) -> tuple[float, float, int]:
+    """Return (recency_weighted_late_rate, dpd_max_depth, recent_6_max_depth)."""
+    s = str(ph_raw or "").strip().upper()
+    active = [ch for ch in s if ch not in {"Z", " ", ""}]
+    if not active:
+        return 0.0, 0.0, 0
+    weights = np.power(0.90, np.arange(len(active), dtype=float))
+    depths = np.array([_DPD_DEPTH.get(ch, 0) for ch in active], dtype=int)
+    late_rate = float(np.dot(weights, (depths > 0).astype(float)) / weights.sum())
+    max_depth = float(depths.max())
+    recent_6_max = int(depths[:6].max())
+    return late_rate, max_depth, recent_6_max
+
+
+def _vectorized_mcc_entropy(net_grp: pd.Series, acct_index: pd.Index) -> pd.Series:
+    """Compute normalized Shannon entropy across known MCC groups per account."""
+    if net_grp.empty:
+        return pd.Series(0.0, index=acct_index, dtype=float)
+    mg = net_grp.index.get_level_values(1)
+    pos = net_grp[(mg != "UNKNOWN") & (net_grp > 0.0)]
+    if pos.empty:
+        return pd.Series(0.0, index=acct_index, dtype=float)
+    tot = pos.groupby(level=0).transform("sum")
+    cnt = pos.groupby(level=0).transform("count")
+    p = pos / tot
+    ent_sum = (-(p * np.log(p))).groupby(level=0).sum()
+    k_per_acct = cnt.groupby(level=0).first()
+    denom = np.log(k_per_acct.clip(lower=2).astype(float))
+    norm_ent = (ent_sum / denom).where(k_per_acct > 1, 0.0)
+    return norm_ent.reindex(acct_index, fill_value=0.0).astype(float)
 
 
 def extract_features(bundle: DatasetBundle) -> FeatureFrame:
     """Extract strictly behavioral, scale-invariant per-account features (zero static leakage)."""
-    accounts = bundle.accounts.copy()
+    ordered_cols = [c for cols in FEATURE_BLOCKS.values() for c in cols]
+    accounts = bundle.accounts
+    if accounts.empty:
+        empty_idx = pd.Index([], name="account_id")
+        return FeatureFrame(
+            features=pd.DataFrame(columns=ordered_cols, index=empty_idx, dtype=float),
+            blocks=FEATURE_BLOCKS,
+            profile_context=pd.DataFrame(columns=list(_PROFILE_CTX_COLS), index=empty_idx),
+        )
+
+    acct_ids = list(accounts["account_id"])
+    acct_idx = pd.Index(acct_ids, name="account_id")
+    acct_lookup = accounts.set_index("account_id").reindex(acct_idx)
+
     stmts = bundle.statements.copy()
     txns = bundle.transactions.copy()
-    cards = bundle.cards.copy()
+    cards = bundle.cards
+
     mcc_map = dict(
         zip(
             bundle.merchant_categories["mcc"],
@@ -101,263 +173,526 @@ def extract_features(bundle: DatasetBundle) -> FeatureFrame:
             strict=False,
         )
     )
-
-    acct_ids = list(accounts["account_id"])
-    stmts = stmts.sort_values(["account_id", "period_end_date_dt", "statement_id"])
-
-    # Pre-group statements and transactions by account_id for clean, fast per-account computation
-    stmts_by_acct = {aid: grp for aid, grp in stmts.groupby("account_id", sort=False)}
     txns["mcc_group"] = txns["mcc_clean"].map(mcc_map).fillna("UNKNOWN")
-    txns_by_acct = {aid: grp for aid, grp in txns.groupby("account_id", sort=False)}
 
-    # Virtual card behavioral flag (pure channel capability, excludes product/segment)
-    active_cards = cards[cards["card_status"] == "READY"]
-    virtual_by_acct = (
-        active_cards.groupby("account_id")["is_virtual"]
-        .apply(lambda s: float((s == "1").any()))
-        .to_dict()
-        if not active_cards.empty
-        else {}
-    )
+    # --- 1. Flat vectorized transaction & card pre-aggregations ---
+    sem = txns["txn_semantic"].astype(str)
+    role = txns["txn_role"].astype(str)
 
-    # First pass: collect raw scale-dependent medians for within-dataset rank transforms
-    raw_cycle_spend: dict[str, float] = {}
-    raw_ticket_med: dict[str, float] = {}
-    raw_txn_freq: dict[str, float] = {}
-    records: list[dict[str, float]] = []
-
-    acct_lookup = accounts.set_index("account_id")
-
-    for aid in acct_ids:
-        arow = acct_lookup.loc[aid]
-        s_df = stmts_by_acct.get(aid)
-        t_df = txns_by_acct.get(aid)
-        n_cycles = len(s_df) if s_df is not None else 0
-
-        # --- Payment discipline & utilization from statements ---
-        if s_df is not None and n_cycles > 0:
-            ob = s_df["opening_balance_chf"].to_numpy(dtype=float)
-            cr = s_df["total_credits_chf"].to_numpy(dtype=float)
-            cb = s_df["closing_balance_chf"].to_numpy(dtype=float)
-            lim = np.maximum(s_df["credit_limit_chf"].to_numpy(dtype=float), 1e-6)
-            stmt_ids = list(s_df["statement_id"])
-
-            billed_mask = ob > (0.001 * lim)
-            pay_ratios = np.where(billed_mask, np.clip(cr / np.maximum(ob, 1e-6), 0.0, 1.2), 1.0)
-            billed_ratios = pay_ratios[billed_mask]
-
-            full_pay_rate = float((billed_ratios >= 0.99).mean()) if len(billed_ratios) else 1.0
-            median_pay_ratio = float(np.median(billed_ratios)) if len(billed_ratios) else 1.0
-            revolving_cycle_rate = (
-                float((billed_ratios < 0.95).mean()) if len(billed_ratios) else 0.0
+    # True payment amount per statement (net of payment_reversal); fallback only if payments absent globally
+    has_payment_txns = bool((sem == "payment").any())
+    if not stmts.empty:
+        stmts = stmts.sort_values(
+            ["account_id", "period_end_date_dt", "statement_id"], kind="mergesort"
+        )
+        if has_payment_txns:
+            pay_by_stmt = (
+                txns.loc[sem == "payment"].groupby("statement_id")["posting_amount"].sum()
+            )
+            pay_rev_by_stmt = (
+                txns.loc[sem == "payment_reversal"].groupby("statement_id")["posting_amount"].sum()
+            )
+            stmts["net_pay_chf"] = np.maximum(
+                0.0,
+                stmts["statement_id"].map(pay_by_stmt).fillna(0.0).to_numpy(dtype=float)
+                - stmts["statement_id"].map(pay_rev_by_stmt).fillna(0.0).to_numpy(dtype=float),
+            )
+        else:
+            dc_u = txns["debit_credit_code"].astype(str).str.strip().str.upper()
+            non_pay_cred = (dc_u == "CRED") & (sem != "payment")
+            npc_by_stmt = (
+                txns.loc[non_pay_cred].groupby("statement_id")["posting_amount"].sum()
+            )
+            stmts["net_pay_chf"] = np.maximum(
+                0.0,
+                stmts["total_credits_chf"].to_numpy(dtype=float)
+                - stmts["statement_id"].map(npc_by_stmt).fillna(0.0).to_numpy(dtype=float),
             )
 
-            utils = np.clip(cb / lim, 0.0, 2.0)
-            median_util = float(np.median(utils))
-            max_util = float(np.quantile(utils, 0.95))
-
-            half = max(1, n_cycles // 2)
-            # Payment ratio delta (H2 - H1) across billed cycles in each half
-            h1_b = billed_mask[:half]
-            h2_b = billed_mask[half:]
-            h1_pr = float(pay_ratios[:half][h1_b].mean()) if h1_b.any() else 1.0
-            h2_pr = float(pay_ratios[half:][h2_b].mean()) if h2_b.any() else 1.0
-            pay_ratio_delta = h2_pr - h1_pr
-            util_slope = float(utils[half:].mean() - utils[:half].mean())
-        else:
-            stmt_ids = []
-            full_pay_rate = 1.0
-            median_pay_ratio = 1.0
-            revolving_cycle_rate = 0.0
-            median_util = 0.0
-            max_util = 0.0
-            pay_ratio_delta = 0.0
-            util_slope = 0.0
-
-        # Payment history string (active chars excluding trailing Z pad)
-        ph_raw = str(arow.get("payment_history", "") or "")
-        ph_active = [ch for ch in ph_raw if ch != "Z"]
-        n_late_chars = sum(1 for ch in ph_active if ch in {"1", "N"})
-        missed_or_late_rate = (n_late_chars / len(ph_active)) if ph_active else 0.0
-        delinq_flag = (
-            1.0
-            if (str(arow.get("auto_status_code", "")) == "DQPD" or missed_or_late_rate >= 0.40)
-            else 0.0
+    org = txns[role == "organic_spend"]
+    srev = txns[role == "spend_reversal"].copy()
+    fence = float(bundle.diagnostics.whale_fence_chf)
+    if fence > 0.0 and not srev.empty:
+        srev["posting_amount_clean"] = np.minimum(
+            srev["posting_amount_clean"].to_numpy(dtype=float), fence
         )
 
-        # --- Transactions ---
-        if t_df is not None and not t_df.empty:
-            org = t_df[t_df["txn_role"] == "organic_spend"]
-            n_org = len(org)
-            n_cycles_eff = max(1, n_cycles)
+    # Cycle-level spend reversal netting (floored at 0 per cycle)
+    if not stmts.empty:
+        org_stmt = org.dropna(subset=["statement_id"])
+        srev_stmt = srev.dropna(subset=["statement_id"])
+        gross_cyc_amt = org_stmt.groupby("statement_id")["posting_amount_clean"].sum()
+        gross_cyc_cnt = org_stmt.groupby("statement_id")["posting_amount_clean"].count()
+        rev_cyc_amt = srev_stmt.groupby("statement_id")["posting_amount_clean"].sum()
+        rev_cyc_cnt = srev_stmt.groupby("statement_id")["posting_amount_clean"].count()
 
-            # Interest & late fees per cycle
-            int_cycles = (
-                t_df.loc[t_df["txn_type_code"] == "1010", "statement_id"].dropna().nunique()
+        stmts["net_spend_chf"] = np.maximum(
+            0.0,
+            stmts["statement_id"].map(gross_cyc_amt).fillna(0.0).to_numpy(dtype=float)
+            - stmts["statement_id"].map(rev_cyc_amt).fillna(0.0).to_numpy(dtype=float),
+        )
+        stmts["net_txn_cnt"] = np.maximum(
+            0.0,
+            stmts["statement_id"].map(gross_cyc_cnt).fillna(0.0).to_numpy(dtype=float)
+            - stmts["statement_id"].map(rev_cyc_cnt).fillna(0.0).to_numpy(dtype=float),
+        )
+        # Per-cycle stress intensity so escalating from revolving -> late_fee/cash in H2 is captured
+        int_stmts = set(txns.loc[sem == "debit_interest", "statement_id"].dropna())
+        fee_stmts = set(txns.loc[sem == "late_fee", "statement_id"].dropna())
+        cg_stmts = set(
+            txns.loc[
+                sem.isin({"cash_advance", "gambling"}) | txns["mcc_clean"].isin({"6011", "7995"}),
+                "statement_id",
+            ].dropna()
+        )
+        prev_stmts = set(txns.loc[sem == "payment_reversal", "statement_id"].dropna())
+        stmts["is_stress_cycle"] = np.minimum(
+            1.5,
+            0.40 * stmts["statement_id"].isin(int_stmts).astype(float)
+            + 0.65 * stmts["statement_id"].isin(fee_stmts).astype(float)
+            + 0.55 * stmts["statement_id"].isin(cg_stmts).astype(float)
+            + 0.65 * stmts["statement_id"].isin(prev_stmts).astype(float),
+        )
+
+    # Unaligned organic spend netted against unaligned spend reversals (floored at 0)
+    un_org = org[org["statement_id"].isna()]
+    un_rev = srev[srev["statement_id"].isna()]
+    unaligned_net_amt = (
+        un_org.groupby("account_id")["posting_amount_clean"]
+        .sum()
+        .sub(un_rev.groupby("account_id")["posting_amount_clean"].sum(), fill_value=0.0)
+        .clip(lower=0.0)
+        .reindex(acct_idx, fill_value=0.0)
+    )
+    unaligned_net_cnt = (
+        un_org.groupby("account_id")["posting_amount_clean"]
+        .count()
+        .sub(un_rev.groupby("account_id")["posting_amount_clean"].count(), fill_value=0.0)
+        .clip(lower=0.0)
+        .reindex(acct_idx, fill_value=0.0)
+    )
+
+    # MCC-group spend reversal netting (floored at 0 per (account_id, mcc_group))
+    gross_grp = org.groupby(["account_id", "mcc_group"])["posting_amount_clean"].sum()
+    rev_grp = srev.groupby(["account_id", "mcc_group"])["posting_amount_clean"].sum()
+    net_grp = gross_grp.sub(rev_grp, fill_value=0.0).clip(lower=0.0)
+    tot_net_grp_amt = net_grp.groupby(level=0).sum().reindex(acct_idx, fill_value=0.0)
+    denom_grp = tot_net_grp_amt.clip(lower=1e-6)
+
+    def _grp_share(groups: frozenset[str]) -> pd.Series:
+        if net_grp.empty:
+            return pd.Series(0.0, index=acct_idx, dtype=float)
+        sub = net_grp[net_grp.index.get_level_values(1).isin(groups)]
+        return (sub.groupby(level=0).sum().reindex(acct_idx, fill_value=0.0) / denom_grp).clip(
+            0.0, 1.0
+        )
+
+    groc_din_s = _grp_share(GROCERIES_DINING_GROUPS)
+    trav_lux_s = _grp_share(TRAVEL_LUXURY_GROUPS)
+    ecom_sub_s = _grp_share(ECOM_SUBS_GROUPS)
+    mcc_ent_s = _vectorized_mcc_entropy(net_grp, acct_idx)
+
+    # Cash, gambling, and business shares (reversal-netted & bounded in [0, 1])
+    org_sem = org["txn_semantic"].astype(str)
+    cash_mask_org = (org_sem == "cash_advance") | (org["mcc_clean"] == "6011")
+    gamb_mask_org = (org_sem == "gambling") | (org["mcc_clean"] == "7995")
+    biz_mask_org = org["mcc_clean"].isin(BUSINESS_MCCS)
+
+    cash_net = (
+        org.loc[cash_mask_org]
+        .groupby("account_id")["posting_amount_clean"]
+        .sum()
+        .sub(
+            srev.loc[srev["mcc_clean"] == "6011"]
+            .groupby("account_id")["posting_amount_clean"]
+            .sum(),
+            fill_value=0.0,
+        )
+        .clip(lower=0.0)
+        .reindex(acct_idx, fill_value=0.0)
+    )
+    gamb_net = (
+        org.loc[gamb_mask_org]
+        .groupby("account_id")["posting_amount_clean"]
+        .sum()
+        .sub(
+            srev.loc[srev["mcc_clean"] == "7995"]
+            .groupby("account_id")["posting_amount_clean"]
+            .sum(),
+            fill_value=0.0,
+        )
+        .clip(lower=0.0)
+        .reindex(acct_idx, fill_value=0.0)
+    )
+    biz_net = (
+        org.loc[biz_mask_org]
+        .groupby("account_id")["posting_amount_clean"]
+        .sum()
+        .sub(
+            srev.loc[srev["mcc_clean"].isin(BUSINESS_MCCS)]
+            .groupby("account_id")["posting_amount_clean"]
+            .sum(),
+            fill_value=0.0,
+        )
+        .clip(lower=0.0)
+        .reindex(acct_idx, fill_value=0.0)
+    )
+    cash_share_s = (cash_net / denom_grp).clip(0.0, 1.0)
+    gamb_share_s = (gamb_net / denom_grp).clip(0.0, 1.0)
+    biz_share_s = (biz_net / denom_grp).clip(0.0, 1.0)
+
+    # Cycle counts for interest, late fees, cash/gambling, and reversal counts
+    int_cyc_s = (
+        txns.loc[sem == "debit_interest"]
+        .dropna(subset=["statement_id"])
+        .groupby("account_id")["statement_id"]
+        .nunique()
+        .reindex(acct_idx, fill_value=0)
+    )
+    fee_cyc_s = (
+        txns.loc[sem == "late_fee"]
+        .dropna(subset=["statement_id"])
+        .groupby("account_id")["statement_id"]
+        .nunique()
+        .reindex(acct_idx, fill_value=0)
+    )
+    cg_cyc_s = (
+        org.loc[cash_mask_org | gamb_mask_org]
+        .dropna(subset=["statement_id"])
+        .groupby("account_id")["statement_id"]
+        .nunique()
+        .reindex(acct_idx, fill_value=0)
+    )
+    pay_rev_cnt_s = (
+        txns.loc[sem == "payment_reversal"].groupby("account_id").size().reindex(acct_idx, fill_value=0)
+    )
+    spend_rev_cnt_s = srev.groupby("account_id").size().reindex(acct_idx, fill_value=0)
+
+    # Channel, FX split, timestamps, recurring merchants, ticket median (flat vectorized on org)
+    org_cnt_s = org.groupby("account_id").size().reindex(acct_idx, fill_value=0)
+    org_denom_cnt = org_cnt_s.clip(lower=1).astype(float)
+
+    if not org.empty:
+        txn_curr_u = org["txn_currency"].astype(str).str.strip().str.upper()
+        post_curr_u = org["posting_currency"].astype(str).str.strip().str.upper()
+        is_fx = (txn_curr_u != "") & (post_curr_u != "") & (txn_curr_u != post_curr_u)
+        m_ctry = org["merchant_country"].astype(str).str.strip().str.upper()
+        is_trav_lux = org["mcc_group"].isin(TRAVEL_LUXURY_GROUPS)
+        is_neigh = m_ctry.isin(NEIGHBOR_COUNTRIES)
+        is_fx_longhaul = is_fx & ((~m_ctry.isin(NEIGHBOR_COUNTRIES | {"CHE", ""})) | is_trav_lux)
+        is_fx_neighbor = is_fx & is_neigh & (~is_trav_lux)
+        is_dcc = org["dcc_flag"].astype(str).str.strip() == "1"
+        is_twint = org_sem == "twint"
+        is_whale = org["is_whale_spike"].astype(bool)
+
+        fx_share_s = (
+            is_fx.groupby(org["account_id"]).sum().reindex(acct_idx, fill_value=0.0) / org_denom_cnt
+        ).where(org_cnt_s > 0, 0.0)
+        fx_long_s = (
+            is_fx_longhaul.groupby(org["account_id"]).sum().reindex(acct_idx, fill_value=0.0)
+            / org_denom_cnt
+        ).where(org_cnt_s > 0, 0.0)
+        fx_neigh_s = (
+            is_fx_neighbor.groupby(org["account_id"]).sum().reindex(acct_idx, fill_value=0.0)
+            / org_denom_cnt
+        ).where(org_cnt_s > 0, 0.0)
+        dcc_share_s = (
+            is_dcc.groupby(org["account_id"]).sum().reindex(acct_idx, fill_value=0.0) / org_denom_cnt
+        ).where(org_cnt_s > 0, 0.0)
+        twint_share_s = (
+            is_twint.groupby(org["account_id"]).sum().reindex(acct_idx, fill_value=0.0)
+            / org_denom_cnt
+        ).where(org_cnt_s > 0, 0.0)
+        whale_flag_s = (
+            is_whale.groupby(org["account_id"]).any().reindex(acct_idx, fill_value=False).astype(float)
+        )
+
+        # Business-hours share (Mon-Fri 08:00-18:00 when txn_time valid & non-midnight)
+        t_str = org["txn_time"].astype(str).str.strip()
+        valid_t = (t_str != "") & (t_str != "00.00.00") & org["txn_date_dt"].notna()
+        hrs = pd.to_numeric(t_str.where(valid_t, "").str.slice(0, 2), errors="coerce")
+        is_biz_hr = valid_t & (org["txn_date_dt"].dt.day_of_week < 5) & (hrs >= 8) & (hrs < 18)
+        bh_num = is_biz_hr.groupby(org["account_id"]).sum().reindex(acct_idx, fill_value=0.0)
+        bh_den = valid_t.groupby(org["account_id"]).sum().reindex(acct_idx, fill_value=0.0)
+        biz_hours_s = (bh_num / bh_den.replace(0.0, np.nan)).fillna(0.0)
+
+        # Recurring merchant share (organic spend at merchants seen in >=2 distinct billing cycles)
+        m_name = org["merchant_name"].astype(str).str.strip()
+        m_id = org["merchant_id"].astype(str).str.strip()
+        m_key = m_name.where(m_name != "", m_id)
+        has_mk = (m_key != "") & org["statement_id"].notna()
+        if has_mk.any():
+            org_mk = org.loc[has_mk, ["account_id", "statement_id", "posting_amount_clean"]].assign(
+                _mk=m_key[has_mk]
             )
-            fee_cycles = (
-                t_df.loc[t_df["txn_type_code"] == "1060", "statement_id"].dropna().nunique()
+            mk_cyc_cnt = org_mk.groupby(["account_id", "_mk"])["statement_id"].transform("nunique")
+            rec_amt = (
+                org_mk.loc[mk_cyc_cnt >= 2]
+                .groupby("account_id")["posting_amount_clean"]
+                .sum()
+                .reindex(acct_idx, fill_value=0.0)
             )
-            pay_rev_cnt = int((t_df["txn_role"] == "payment_reversal").sum())
-            spend_rev_cnt = int((t_df["txn_role"] == "spend_reversal").sum())
-
-            interest_cycle_rate = min(1.0, int_cycles / n_cycles_eff)
-            late_fee_cycle_rate = min(1.0, fee_cycles / n_cycles_eff)
-            if pay_rev_cnt > 0:
-                missed_or_late_rate = min(1.0, missed_or_late_rate + pay_rev_cnt / n_cycles_eff)
-
-            if n_org > 0:
-                org_amt = org["posting_amount_clean"].to_numpy(dtype=float)
-                tot_org_amt = float(org_amt.sum())
-                denom_amt = max(tot_org_amt, 1e-6)
-
-                cash_mask = (org["txn_type_code"] == "1140") | (org["mcc_clean"] == "6011")
-                gamb_mask = (org["txn_type_code"] == "1040") | (org["mcc_clean"] == "7995")
-                cash_share = float(org.loc[cash_mask, "posting_amount_clean"].sum()) / denom_amt
-                gamb_share = float(org.loc[gamb_mask, "posting_amount_clean"].sum()) / denom_amt
-                cg_cycles = org.loc[cash_mask | gamb_mask, "statement_id"].dropna().nunique()
-                cg_cycle_rate = min(1.0, cg_cycles / n_cycles_eff)
-
-                # MCC mix shares
-                grp_sums = org.groupby("mcc_group")["posting_amount_clean"].sum()
-                groc_din_share = (
-                    float(grp_sums.reindex(GROCERIES_DINING_GROUPS, fill_value=0.0).sum())
-                    / denom_amt
-                )
-                trav_lux_share = (
-                    float(grp_sums.reindex(TRAVEL_LUXURY_GROUPS, fill_value=0.0).sum()) / denom_amt
-                )
-                ecom_sub_share = (
-                    float(grp_sums.reindex(ECOM_SUBS_GROUPS, fill_value=0.0).sum()) / denom_amt
-                )
-                biz_mask = org["mcc_clean"].isin(BUSINESS_MCCS)
-                biz_share = float(org.loc[biz_mask, "posting_amount_clean"].sum()) / denom_amt
-                known_grp = grp_sums.drop(labels=["UNKNOWN"], errors="ignore").to_numpy(dtype=float)
-                mcc_entropy = _normalized_entropy(known_grp)
-
-                fx_share = float((org["txn_currency"] != "756").mean())
-                dcc_share = float((org["dcc_flag"] == "1").mean())
-                twint_share = float((org["txn_type_code"] == "1160").mean())
-                reversal_rate = min(1.0, spend_rev_cnt / n_org)
-                whale_flag = float(org["is_whale_spike"].any())
-
-                # Cycle-aligned organic spend & txn count series for trajectory
-                if stmt_ids:
-                    cyc_spend_s = (
-                        org.groupby("statement_id")["posting_amount_clean"]
-                        .sum()
-                        .reindex(stmt_ids, fill_value=0.0)
-                    )
-                    cyc_cnt_s = (
-                        org.groupby("statement_id")["posting_amount_clean"]
-                        .count()
-                        .reindex(stmt_ids, fill_value=0)
-                    )
-                    cyc_spend = cyc_spend_s.to_numpy(dtype=float)
-                    cyc_cnt = cyc_cnt_s.to_numpy(dtype=float)
-                    active_cycle_rate = float((cyc_cnt > 0).mean())
-
-                    half = max(1, len(stmt_ids) // 2)
-                    h1_sp = float(cyc_spend[:half].mean())
-                    h2_sp = float(cyc_spend[half:].mean())
-                    eps_sp = max(1e-6, 0.05 * (h1_sp + h2_sp))
-                    spend_velocity = float(np.log((h2_sp + eps_sp) / (h1_sp + eps_sp)))
-
-                    h1_cnt = float(cyc_cnt[:half].mean())
-                    h2_cnt = float(cyc_cnt[half:].mean())
-                    freq_velocity = (h2_cnt - h1_cnt) / max(1.0, h1_cnt)
-
-                    mean_sp = float(cyc_spend.mean())
-                    spend_slope_norm = (
-                        _theil_sen_slope(cyc_spend / mean_sp) if mean_sp > 1e-6 else 0.0
-                    )
-
-                    # Late stress onset (H2 vs H1 increase in interest/late/cash/revolving)
-                    h1_ids = set(stmt_ids[:half])
-                    h2_ids = set(stmt_ids[half:])
-                    stress_ids = set(
-                        t_df.loc[
-                            t_df["txn_type_code"].isin({"1010", "1060", "1140", "1040"}),
-                            "statement_id",
-                        ].dropna()
-                    )
-                    h1_stress = len(h1_ids & stress_ids) / max(1, len(h1_ids))
-                    h2_stress = len(h2_ids & stress_ids) / max(1, len(h2_ids))
-                    late_stress_onset = h2_stress - h1_stress
-                else:
-                    active_cycle_rate = 0.0
-                    spend_velocity = 0.0
-                    freq_velocity = 0.0
-                    spend_slope_norm = 0.0
-                    late_stress_onset = 0.0
-
-                raw_cycle_spend[aid] = tot_org_amt / n_cycles_eff
-                raw_ticket_med[aid] = float(np.median(org_amt))
-                raw_txn_freq[aid] = n_org / n_cycles_eff
-            else:
-                cash_share = gamb_share = cg_cycle_rate = 0.0
-                groc_din_share = trav_lux_share = ecom_sub_share = biz_share = mcc_entropy = 0.0
-                fx_share = dcc_share = twint_share = reversal_rate = whale_flag = 0.0
-                active_cycle_rate = spend_velocity = freq_velocity = spend_slope_norm = 0.0
-                late_stress_onset = 0.0
-                raw_cycle_spend[aid] = 0.0
-                raw_ticket_med[aid] = 0.0
-                raw_txn_freq[aid] = 0.0
+            gross_org_tot = (
+                org.groupby("account_id")["posting_amount_clean"]
+                .sum()
+                .reindex(acct_idx, fill_value=0.0)
+                .clip(lower=1e-6)
+            )
+            recurring_s = (rec_amt / gross_org_tot).clip(0.0, 1.0)
         else:
-            interest_cycle_rate = late_fee_cycle_rate = 0.0
-            cash_share = gamb_share = cg_cycle_rate = 0.0
-            groc_din_share = trav_lux_share = ecom_sub_share = biz_share = mcc_entropy = 0.0
-            fx_share = dcc_share = twint_share = reversal_rate = whale_flag = 0.0
-            active_cycle_rate = spend_velocity = freq_velocity = spend_slope_norm = 0.0
-            late_stress_onset = 0.0
-            raw_cycle_spend[aid] = 0.0
-            raw_ticket_med[aid] = 0.0
-            raw_txn_freq[aid] = 0.0
+            recurring_s = pd.Series(0.0, index=acct_idx, dtype=float)
 
-        records.append({
-            "full_pay_rate": full_pay_rate,
-            "median_pay_ratio": median_pay_ratio,
-            "revolving_cycle_rate": revolving_cycle_rate,
-            "missed_or_late_rate": missed_or_late_rate,
-            "interest_cycle_rate": interest_cycle_rate,
-            "late_fee_cycle_rate": late_fee_cycle_rate,
-            "median_utilization": median_util,
-            "max_utilization": max_util,
-            "cash_advance_share": cash_share,
-            "gambling_share": gamb_share,
-            "cash_or_gambling_cycle_rate": cg_cycle_rate,
-            "delinq_status_flag": delinq_flag,
-            "spend_rank_pct": 0.0,  # filled via within-dataset percentile rank below
-            "ticket_rank_pct": 0.0,
-            "txn_freq_rank_pct": 0.0,
-            "active_cycle_rate": active_cycle_rate,
-            "mcc_groceries_dining_share": groc_din_share,
-            "mcc_travel_luxury_share": trav_lux_share,
-            "mcc_ecom_subs_share": ecom_sub_share,
-            "mcc_business_share": biz_share,
-            "mcc_entropy": mcc_entropy,
-            "fx_txn_share": fx_share,
-            "dcc_txn_share": dcc_share,
-            "twint_txn_share": twint_share,
-            "virtual_card_flag": virtual_by_acct.get(aid, 0.0),
-            "reversal_rate": reversal_rate,
-            "whale_spike_flag": whale_flag,
-            "spend_velocity_ratio": spend_velocity,
-            "freq_velocity_ratio": freq_velocity,
-            "spend_slope_norm": spend_slope_norm,
-            "pay_ratio_delta": pay_ratio_delta,
-            "util_slope": util_slope,
-            "late_stress_onset": late_stress_onset,
-        })
+        raw_ticket_s = (
+            org.groupby("account_id")["posting_amount_clean"]
+            .median()
+            .reindex(acct_idx, fill_value=0.0)
+        )
+    else:
+        fx_share_s = pd.Series(0.0, index=acct_idx, dtype=float)
+        fx_long_s = pd.Series(0.0, index=acct_idx, dtype=float)
+        fx_neigh_s = pd.Series(0.0, index=acct_idx, dtype=float)
+        dcc_share_s = pd.Series(0.0, index=acct_idx, dtype=float)
+        twint_share_s = pd.Series(0.0, index=acct_idx, dtype=float)
+        whale_flag_s = pd.Series(0.0, index=acct_idx, dtype=float)
+        biz_hours_s = pd.Series(0.0, index=acct_idx, dtype=float)
+        recurring_s = pd.Series(0.0, index=acct_idx, dtype=float)
+        raw_ticket_s = pd.Series(0.0, index=acct_idx, dtype=float)
 
-    ordered_cols = [c for cols in FEATURE_BLOCKS.values() for c in cols]
-    feat_df = pd.DataFrame(records, index=pd.Index(acct_ids, name="account_id"))
+    reversal_rate_s = (
+        (spend_rev_cnt_s / org_denom_cnt).clip(0.0, 1.0).where(org_cnt_s > 0, 0.0)
+    )
 
-    # Within-dataset empirical percentile ranks (100% invariant to CHF inflation / scale shifts)
-    feat_df["spend_rank_pct"] = pd.Series(raw_cycle_spend).reindex(acct_ids).rank(pct=True)
-    feat_df["ticket_rank_pct"] = pd.Series(raw_ticket_med).reindex(acct_ids).rank(pct=True)
-    feat_df["txn_freq_rank_pct"] = pd.Series(raw_txn_freq).reindex(acct_ids).rank(pct=True)
-    feat_df = feat_df[ordered_cols].fillna(0.0)
+    # Card behavioral flags (pure channel/status, zero static product/segment leakage)
+    if not cards.empty:
+        card_status_u = cards["card_status"].astype(str).str.strip().str.upper()
+        active_cards = cards[card_status_u == "READY"]
+        virtual_s = (
+            (active_cards["is_virtual"].astype(str).str.strip() == "1")
+            .groupby(active_cards["account_id"])
+            .any()
+            .astype(float)
+            .reindex(acct_idx, fill_value=0.0)
+            if not active_cards.empty
+            else pd.Series(0.0, index=acct_idx, dtype=float)
+        )
+        blocked_s = (
+            (card_status_u == "BLOCKED")
+            .astype(float)
+            .groupby(cards["account_id"])
+            .mean()
+            .reindex(acct_idx, fill_value=0.0)
+        )
+    else:
+        virtual_s = pd.Series(0.0, index=acct_idx, dtype=float)
+        blocked_s = pd.Series(0.0, index=acct_idx, dtype=float)
+
+    # --- 2. Compact numpy slice pass over sorted statements per account ---
+    n_accts = len(acct_ids)
+    stmt_slices: dict[str, tuple[int, int]] = {}
+    if not stmts.empty:
+        s_aids = stmts["account_id"].to_numpy()
+        s_ob = stmts["opening_balance_chf"].to_numpy(dtype=float)
+        s_cb = stmts["closing_balance_chf"].to_numpy(dtype=float)
+        s_lim = np.maximum(stmts["credit_limit_chf"].to_numpy(dtype=float), 1e-6)
+        s_minp = stmts["closing_min_payment_chf"].to_numpy(dtype=float)
+        s_pay = stmts["net_pay_chf"].to_numpy(dtype=float)
+        s_sp = stmts["net_spend_chf"].to_numpy(dtype=float)
+        s_cnt = stmts["net_txn_cnt"].to_numpy(dtype=float)
+        s_str = stmts["is_stress_cycle"].to_numpy(dtype=float)
+
+        change_pts = np.flatnonzero(s_aids[1:] != s_aids[:-1]) + 1
+        starts = np.concatenate(([0], change_pts))
+        ends = np.concatenate((change_pts, [len(s_aids)]))
+        for st_i, en_i in zip(starts, ends, strict=True):
+            stmt_slices[str(s_aids[st_i])] = (int(st_i), int(en_i))
+    else:
+        s_ob = s_cb = s_lim = s_minp = s_pay = s_sp = s_cnt = s_str = np.empty(0, dtype=float)
+
+    full_pay_arr = np.ones(n_accts, dtype=float)
+    med_pay_arr = np.ones(n_accts, dtype=float)
+    revolve_arr = np.zeros(n_accts, dtype=float)
+    pay_minp_arr = np.ones(n_accts, dtype=float)
+    med_util_arr = np.zeros(n_accts, dtype=float)
+    max_util_arr = np.zeros(n_accts, dtype=float)
+    act_cyc_arr = np.zeros(n_accts, dtype=float)
+    sp_vel_arr = np.zeros(n_accts, dtype=float)
+    fr_vel_arr = np.zeros(n_accts, dtype=float)
+    sp_slp_arr = np.zeros(n_accts, dtype=float)
+    pay_del_arr = np.zeros(n_accts, dtype=float)
+    util_slp_arr = np.zeros(n_accts, dtype=float)
+    stress_on_arr = np.zeros(n_accts, dtype=float)
+    n_cycles_arr = np.ones(n_accts, dtype=float)
+    cyc_spend_arr = np.zeros(n_accts, dtype=float)
+    cyc_freq_arr = np.zeros(n_accts, dtype=float)
+
+    un_amt_arr = unaligned_net_amt.to_numpy(dtype=float)
+    un_cnt_arr = unaligned_net_cnt.to_numpy(dtype=float)
+
+    for idx_i, aid in enumerate(acct_ids):
+        sl = stmt_slices.get(aid)
+        if sl is None:
+            cyc_spend_arr[idx_i] = un_amt_arr[idx_i]
+            cyc_freq_arr[idx_i] = un_cnt_arr[idx_i]
+            continue
+
+        lo, hi = sl
+        n_cycles = hi - lo
+        n_cycles_arr[idx_i] = float(max(1, n_cycles))
+
+        ob = s_ob[lo:hi]
+        cb = s_cb[lo:hi]
+        lim = s_lim[lo:hi]
+        minp = s_minp[lo:hi]
+        net_pay = s_pay[lo:hi]
+        cyc_sp = s_sp[lo:hi]
+        cyc_cnt = s_cnt[lo:hi]
+        cyc_str = s_str[lo:hi]
+
+        billed_mask = ob > (0.001 * lim)
+        pay_ratios = np.where(billed_mask, np.clip(net_pay / np.maximum(ob, 1e-6), 0.0, 1.2), 1.0)
+        billed_ratios = pay_ratios[billed_mask]
+
+        if len(billed_ratios) > 0:
+            full_pay_arr[idx_i] = float((billed_ratios >= 0.99).mean())
+            med_pay_arr[idx_i] = float(np.median(billed_ratios))
+            revolve_arr[idx_i] = float((billed_ratios < 0.95).mean())
+
+        # Pay-to-minimum-payment coverage ratio (clipped to [0, 1] -> zero FULL/MINP contract leak)
+        if n_cycles >= 2:
+            prev_minp = minp[:-1]
+            curr_pay = net_pay[1:]
+            pm_mask = billed_mask[1:] & (prev_minp > (0.001 * lim[1:]))
+            if pm_mask.any():
+                pay_minp_arr[idx_i] = float(
+                    np.median(np.clip(curr_pay[pm_mask] / prev_minp[pm_mask], 0.0, 1.0))
+                )
+
+        utils = np.clip(cb / lim, 0.0, 2.0)
+        med_util_arr[idx_i] = float(np.median(utils))
+        max_util_arr[idx_i] = float(np.quantile(utils, 0.95))
+
+        tot_net_spend = float(cyc_sp.sum()) + un_amt_arr[idx_i]
+        tot_net_cnt = float(cyc_cnt.sum()) + un_cnt_arr[idx_i]
+        cyc_spend_arr[idx_i] = tot_net_spend / n_cycles
+        cyc_freq_arr[idx_i] = tot_net_cnt / n_cycles
+        act_cyc_arr[idx_i] = float((cyc_cnt > 0).mean())
+
+        # Guard n_cycles < 2: all trajectory deltas stay 0.0 (no empty-slice NaN)
+        if n_cycles >= 2:
+            half = n_cycles // 2
+            shrink = min(1.0, max(0.0, float(n_cycles - 2)) / 8.0)
+
+            h1_b = billed_mask[:half]
+            h2_b = billed_mask[half:]
+            if h1_b.any() and h2_b.any():
+                pay_del_arr[idx_i] = float(pay_ratios[half:][h2_b].mean() - pay_ratios[:half][h1_b].mean())
+            else:
+                pay_del_arr[idx_i] = 0.0
+
+            util_slp_arr[idx_i] = float(utils[half:].mean() - utils[:half].mean())
+            stress_on_arr[idx_i] = float(cyc_str[half:].mean() - cyc_str[:half].mean())
+
+            h1_sp = float(cyc_sp[:half].mean())
+            h2_sp = float(cyc_sp[half:].mean())
+            if (h1_sp + h2_sp) > 1e-9:
+                eps_sp = max(1e-6, 0.05 * (h1_sp + h2_sp))
+                sp_vel_arr[idx_i] = float(np.log((h2_sp + eps_sp) / (h1_sp + eps_sp))) * shrink
+
+            h1_cnt = float(cyc_cnt[:half].mean())
+            h2_cnt = float(cyc_cnt[half:].mean())
+            if (h1_cnt + h2_cnt) > 1e-9:
+                eps_cnt = max(0.5, 0.05 * (h1_cnt + h2_cnt))
+                fr_vel_arr[idx_i] = float(np.log((h2_cnt + eps_cnt) / (h1_cnt + eps_cnt))) * shrink
+
+            mean_sp = float(cyc_sp.mean())
+            if mean_sp > 1e-6:
+                sp_slp_arr[idx_i] = _theil_sen_slope(cyc_sp / mean_sp) * float(n_cycles - 1) * shrink
+
+    # --- 3. Payment history DPD severity & recency ---
+    late_rate_arr = np.zeros(n_accts, dtype=float)
+    dpd_depth_arr = np.zeros(n_accts, dtype=float)
+    delinq_flag_arr = np.zeros(n_accts, dtype=float)
+    pay_rev_arr = pay_rev_cnt_s.to_numpy(dtype=float)
+    auto_status_vals = acct_lookup["auto_status_code"].astype(str).str.strip().str.upper().to_numpy()
+    ph_vals = acct_lookup["payment_history"].to_numpy()
+
+    for idx_i in range(n_accts):
+        lr, max_d, rec6_d = _parse_payment_history(ph_vals[idx_i])
+        if pay_rev_arr[idx_i] > 0:
+            lr = min(1.0, lr + pay_rev_arr[idx_i] / n_cycles_arr[idx_i])
+        late_rate_arr[idx_i] = lr
+        dpd_depth_arr[idx_i] = max_d
+        delinq_flag_arr[idx_i] = (
+            1.0 if (auto_status_vals[idx_i] == "DQPD" or lr >= 0.35 or rec6_d >= 2) else 0.0
+        )
+
+    # --- 4. Scale-invariant relative spend & rank features ---
+    raw_cycle_spend_s = pd.Series(cyc_spend_arr, index=acct_idx, dtype=float)
+    raw_txn_freq_s = pd.Series(cyc_freq_arr, index=acct_idx, dtype=float)
+    raw_ticket_clean_s = raw_ticket_s.where(raw_cycle_spend_s > 1e-9, 0.0)
+
+    pos_spend = cyc_spend_arr[cyc_spend_arr > 1e-6]
+    med_active_spend = float(np.median(pos_spend)) if len(pos_spend) > 0 else 1.0
+    eps_rel = 0.05 * med_active_spend
+    spend_rel_log_arr = np.log((cyc_spend_arr + eps_rel) / med_active_spend)
+
+    credit_limits = np.maximum(
+        acct_lookup["credit_limit_amt"].fillna(0.0).to_numpy(dtype=float), 1e-6
+    )
+    spend_to_limit_arr = np.clip(cyc_spend_arr / credit_limits, 0.0, 2.0)
+
+    interest_rate_arr = np.minimum(1.0, int_cyc_s.to_numpy(dtype=float) / n_cycles_arr)
+    late_fee_rate_arr = np.minimum(1.0, fee_cyc_s.to_numpy(dtype=float) / n_cycles_arr)
+    cg_rate_arr = np.minimum(1.0, cg_cyc_s.to_numpy(dtype=float) / n_cycles_arr)
+
+    feat_df = pd.DataFrame(
+        {
+            "full_pay_rate": full_pay_arr,
+            "median_pay_ratio": med_pay_arr,
+            "revolving_cycle_rate": revolve_arr,
+            "pay_to_min_pay_ratio": pay_minp_arr,
+            "missed_or_late_rate": late_rate_arr,
+            "interest_cycle_rate": interest_rate_arr,
+            "late_fee_cycle_rate": late_fee_rate_arr,
+            "median_utilization": med_util_arr,
+            "max_utilization": max_util_arr,
+            "cash_advance_share": cash_share_s.to_numpy(dtype=float),
+            "gambling_share": gamb_share_s.to_numpy(dtype=float),
+            "cash_or_gambling_cycle_rate": cg_rate_arr,
+            "dpd_max_depth": dpd_depth_arr,
+            "delinq_status_flag": delinq_flag_arr,
+            "blocked_card_rate": blocked_s.to_numpy(dtype=float),
+            "spend_rank_pct": raw_cycle_spend_s.rank(pct=True).to_numpy(dtype=float),
+            "spend_rel_log": spend_rel_log_arr,
+            "spend_to_limit_ratio": spend_to_limit_arr,
+            "ticket_rank_pct": raw_ticket_clean_s.rank(pct=True).to_numpy(dtype=float),
+            "txn_freq_rank_pct": raw_txn_freq_s.rank(pct=True).to_numpy(dtype=float),
+            "active_cycle_rate": act_cyc_arr,
+            "mcc_groceries_dining_share": groc_din_s.to_numpy(dtype=float),
+            "mcc_travel_luxury_share": trav_lux_s.to_numpy(dtype=float),
+            "mcc_ecom_subs_share": ecom_sub_s.to_numpy(dtype=float),
+            "mcc_business_share": biz_share_s.to_numpy(dtype=float),
+            "mcc_entropy": mcc_ent_s.to_numpy(dtype=float),
+            "recurring_merchant_share": recurring_s.to_numpy(dtype=float),
+            "business_hours_share": biz_hours_s.to_numpy(dtype=float),
+            "fx_txn_share": fx_share_s.to_numpy(dtype=float),
+            "fx_travel_longhaul_share": fx_long_s.to_numpy(dtype=float),
+            "fx_neighbor_everyday_share": fx_neigh_s.to_numpy(dtype=float),
+            "dcc_txn_share": dcc_share_s.to_numpy(dtype=float),
+            "twint_txn_share": twint_share_s.to_numpy(dtype=float),
+            "virtual_card_flag": virtual_s.to_numpy(dtype=float),
+            "reversal_rate": reversal_rate_s.to_numpy(dtype=float),
+            "whale_spike_flag": whale_flag_s.to_numpy(dtype=float),
+            "spend_velocity_ratio": sp_vel_arr,
+            "freq_velocity_ratio": fr_vel_arr,
+            "spend_slope_norm": sp_slp_arr,
+            "pay_ratio_delta": pay_del_arr,
+            "util_slope": util_slp_arr,
+            "late_stress_onset": stress_on_arr,
+        },
+        index=acct_idx,
+    )
+    feat_df = feat_df[ordered_cols].replace([np.inf, -np.inf], np.nan).fillna(0.0)
 
     # Static context kept strictly separate for post-hoc validation & profiling ONLY
     main_product = (
@@ -369,12 +704,12 @@ def extract_features(bundle: DatasetBundle) -> FeatureFrame:
         {
             "fixed_payment_code": acct_lookup["fixed_payment_code"],
             "segment_code": acct_lookup["segment_code"],
-            "product": main_product.reindex(acct_ids).fillna(""),
+            "product": main_product.reindex(acct_idx).fillna(""),
             "credit_limit_amt": acct_lookup["credit_limit_amt"],
-            "mean_cycle_spend_chf": pd.Series(raw_cycle_spend).reindex(acct_ids),
-            "mean_cycle_txns": pd.Series(raw_txn_freq).reindex(acct_ids),
+            "mean_cycle_spend_chf": raw_cycle_spend_s,
+            "mean_cycle_txns": raw_txn_freq_s,
         },
-        index=pd.Index(acct_ids, name="account_id"),
+        index=acct_idx,
     )
 
     return FeatureFrame(features=feat_df, blocks=FEATURE_BLOCKS, profile_context=profile_ctx)

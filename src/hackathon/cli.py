@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import sys
+import tempfile
+import zipfile
 from pathlib import Path
 
 import pandas as pd
 
-from hackathon.contract import load_dataset
+from hackathon.contract import DataContractError, load_dataset
 from hackathon.model import CustomerClassifier
 from hackathon.report import render_dashboard_html
 
@@ -21,17 +25,32 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--in", dest="input_path", required=True, help="Input CSV folder or .zip")
     parser.add_argument("--out", dest="output_dir", required=True, help="Output folder")
     parser.add_argument("--seed", type=int, default=2026, help="Deterministic model seed")
+    parser.add_argument(
+        "--no-dashboard",
+        action="store_true",
+        help="Skip generating interactive dashboard.html (recommended for large batch runs)",
+    )
     return parser
+
+
+def _escape_md_cell(val: object) -> str:
+    return (
+        str(val)
+        .replace("\r\n", " ")
+        .replace("\r", " ")
+        .replace("\n", " ")
+        .replace("|", r"\|")
+    )
 
 
 def _render_markdown_table(df: pd.DataFrame) -> str:
     cols = list(df.columns)
     lines = [
-        "| " + " | ".join(cols) + " |",
+        "| " + " | ".join(_escape_md_cell(c) for c in cols) + " |",
         "| " + " | ".join(["---"] * len(cols)) + " |",
     ]
     for _, row in df.iterrows():
-        lines.append("| " + " | ".join(str(row[c]) for c in cols) + " |")
+        lines.append("| " + " | ".join(_escape_md_cell(row[c]) for c in cols) + " |")
     return "\n".join(lines)
 
 
@@ -100,35 +119,56 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     in_path = Path(args.input_path)
     out_dir = Path(args.output_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
 
-    bundle = load_dataset(in_path)
-    result = CustomerClassifier(seed=args.seed).fit_predict(bundle)
+    try:
+        bundle = load_dataset(in_path)
+        result = CustomerClassifier(seed=args.seed).fit_predict(bundle)
+    except (DataContractError, zipfile.BadZipFile, FileNotFoundError) as exc:
+        print(f"hackathon-classify: error: {exc}", file=sys.stderr)
+        return 2
 
-    result.predictions.reset_index().to_csv(out_dir / "classifications.csv", index=False)
-    result.segment_profiles.to_csv(out_dir / "segment_profiles.csv", index=False)
-
+    diag_dict = bundle.diagnostics.to_dict()
+    weights_dict = result.adaptive_weights.to_dict()
     diag_payload = {
         "input": str(in_path),
-        "diagnostics": bundle.diagnostics.to_dict(),
+        "diagnostics": diag_dict,
         "cluster_quality": result.cluster_quality.to_dict(),
-        "adaptive_weights": result.adaptive_weights.to_dict(),
+        "adaptive_weights": weights_dict,
     }
-    (out_dir / "diagnostics.json").write_text(
-        json.dumps(diag_payload, indent=2), encoding="utf-8"
-    )
-
     summary_md = _render_summary_md(
         in_path,
-        bundle.diagnostics.to_dict(),
-        result.adaptive_weights.to_dict(),
+        diag_dict,
+        weights_dict,
         result.predictions,
         result.segment_profiles,
     )
-    (out_dir / "summary.md").write_text(summary_md, encoding="utf-8")
+    dash_html = (
+        None
+        if args.no_dashboard
+        else render_dashboard_html(datasets={in_path.name: (bundle, result)})
+    )
 
-    dash_html = render_dashboard_html(datasets={in_path.name: (bundle, result)})
-    (out_dir / "dashboard.html").write_text(dash_html, encoding="utf-8")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".tmp-classify-", dir=out_dir) as tmp:
+        stage = Path(tmp)
+        staged_files: list[str] = [
+            "classifications.csv",
+            "segment_profiles.csv",
+            "diagnostics.json",
+            "summary.md",
+        ]
+        result.predictions.reset_index().to_csv(stage / "classifications.csv", index=False)
+        result.segment_profiles.to_csv(stage / "segment_profiles.csv", index=False)
+        (stage / "diagnostics.json").write_text(
+            json.dumps(diag_payload, indent=2), encoding="utf-8"
+        )
+        (stage / "summary.md").write_text(summary_md, encoding="utf-8")
+        if dash_html is not None:
+            (stage / "dashboard.html").write_text(dash_html, encoding="utf-8")
+            staged_files.append("dashboard.html")
+
+        for fname in staged_files:
+            os.replace(stage / fname, out_dir / fname)
     return 0
 
 

@@ -39,6 +39,7 @@ class WorldMetrics:
     payment_ari: float
     spend_ari: float
     spend_nmi: float
+    spend_macro_f1: float
     trajectory_macro_f1: float
     attrition_recall: float
     attrition_precision: float
@@ -114,14 +115,26 @@ def _scale_dataset(src_dir: Path, dst_dir: Path, factor: float) -> None:
 
 
 def _permute_static_fields(src_dir: Path, dst_dir: Path) -> None:
+    """Mutate ALL static contract/demographic/product columns to test zero static leakage."""
     dst_dir.mkdir(parents=True, exist_ok=True)
     for csv_p in src_dir.glob("*.csv"):
         df = pd.read_csv(csv_p, dtype=str, keep_default_na=False)
         if csv_p.name == "accounts.csv":
-            df["fixed_payment_code"] = "MINP"
-            df["segment_code"] = "COMMERCIAL"
+            df["fixed_payment_code"] = np.where(df["fixed_payment_code"] == "MINP", "FULL", "MINP")
+            df["segment_code"] = np.where(
+                df["segment_code"] == "COMMERCIAL", "PRIVATE", "COMMERCIAL"
+            )
+            df["travel_insurance_flag"] = np.where(df["travel_insurance_flag"] == "1", "0", "1")
+            df["guarantee_type_code"] = np.where(df["guarantee_type_code"] == "BLCK", "NOGR", "BLCK")
         elif csv_p.name == "cards.csv":
-            df["product"] = "DIAMOND"
+            df["product"] = np.where(df["product"] == "DIAMOND", "CLASSIC", "DIAMOND")
+            df["branch_code"] = np.where(df["branch_code"] == "CHTI", "CHZH", "CHTI")
+        elif csv_p.name == "customers.csv":
+            df["branch_code"] = np.where(df["branch_code"] == "CHTI", "CHZH", "CHTI")
+            df["language_code"] = np.where(df["language_code"] == "ITAL", "GERM", "ITAL")
+            df["gender_code"] = np.where(df["gender_code"] == "FEML", "MALE", "FEML")
+        elif csv_p.name == "account_statements.csv":
+            df["fixed_payment_code"] = np.where(df["fixed_payment_code"] == "MINP", "FULL", "MINP")
         df.to_csv(dst_dir / csv_p.name, index=False)
 
 
@@ -224,6 +237,12 @@ def run_multiworld_benchmark(
                             normalized_mutual_info_score(
                                 gt["spend_persona"], preds["spend_persona"]
                             )
+                        ),
+                        4,
+                    ),
+                    spend_macro_f1=round(
+                        float(
+                            f1_score(gt["spend_persona"], preds["spend_persona"], average="macro")
                         ),
                         4,
                     ),

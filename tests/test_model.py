@@ -139,3 +139,91 @@ def test_classifier_handles_zero_fx_real_world_dataset_cleanly(tmp_path: Path) -
     assert "fx_txn_share" in res.adaptive_weights.dropped_features
     assert len(res.predictions) == 80
     assert res.predictions[["payment_conf", "spend_conf", "trajectory_conf"]].notna().all().all()
+
+
+def test_zero_fx_zero_travel_world_does_not_hallucinate_affluent_travel_fx(
+    tmp_path: Path,
+) -> None:
+    ds_dir = tmp_path / "no_fx_no_travel"
+    generate_dataset(customers_n=120, months=6, end_ym="2026-11", seed=17, out_dir=ds_dir)
+    txn_p = ds_dir / "cleared_transactions.csv"
+    df = pd.read_csv(txn_p, dtype=str, keep_default_na=False)
+    df["txn_currency"] = "756"
+    df["dcc_flag"] = "0"
+    df["merchant_country"] = df["merchant_country"].where(df["merchant_country"] == "", "CHE")
+    travel_lux_mccs = {"4511", "7011", "4722", "7512", "5944", "5094"}
+    df.loc[df["mcc"].isin(travel_lux_mccs), "mcc"] = "5411"
+    df.to_csv(txn_p, index=False)
+
+    res = CustomerClassifier(seed=2026).fit_predict(load_dataset(ds_dir))
+    affluent_share = float((res.predictions["spend_persona"] == "AFFLUENT_TRAVEL_FX").mean())
+    assert affluent_share < 0.05, f"Hallucinated AFFLUENT_TRAVEL_FX share: {affluent_share:.1%}"
+
+
+def test_six_month_stable_dataset_does_not_overflag_drift(tmp_path: Path) -> None:
+    ds_dir = tmp_path / "six_m_raw"
+    stable_dir = tmp_path / "six_m_stable"
+    truth_p = tmp_path / "truth.csv"
+    generate_dataset(
+        customers_n=160,
+        months=6,
+        end_ym="2026-11",
+        seed=23,
+        out_dir=ds_dir,
+        scenario="baseline",
+        truth_out=truth_p,
+    )
+    gt = pd.read_csv(truth_p)
+    stable_ids = set(gt.loc[gt["trajectory_class"] == "STABLE", "account_id"])
+    assert len(stable_ids) >= 60
+
+    stable_dir.mkdir()
+    for csv_p in ds_dir.glob("*.csv"):
+        df = pd.read_csv(csv_p, dtype=str, keep_default_na=False)
+        if "account_id" in df.columns:
+            df = df[df["account_id"].isin(stable_ids)]
+        df.to_csv(stable_dir / csv_p.name, index=False)
+
+    res = CustomerClassifier(seed=2026).fit_predict(load_dataset(stable_dir))
+    drift_rate = float((res.predictions["trajectory_class"] != "STABLE").mean())
+    assert drift_rate <= 0.30, f"6m stable dataset over-flagged drift: {drift_rate:.1%}"
+
+
+def test_adaptive_weights_keep_rare_flags_penalize_collinearity_and_bound_z() -> None:
+    from hackathon.model.classifier import _robust_standardize
+
+    rng = np.random.default_rng(123)
+    n = 500
+    base = rng.normal(size=n)
+    rare_flag = np.zeros(n)
+    rare_flag[:4] = 1.0  # 0.8% (< 1% q99-q01 would drop this!)
+    distinct = rng.normal(size=n) + 2.0 * (rng.random(n) > 0.7)
+    df = pd.DataFrame({
+        "dup_1": base + rng.normal(scale=0.02, size=n),
+        "dup_2": base + rng.normal(scale=0.02, size=n),
+        "dup_3": base + rng.normal(scale=0.02, size=n),
+        "distinct_sig": distinct,
+        "rare_flag": rare_flag,
+    })
+    blocks = {"b": ("dup_1", "dup_2", "dup_3", "distinct_sig", "rare_flag")}
+    aw = compute_adaptive_weights(df, blocks)
+
+    assert "rare_flag" not in aw.dropped_features
+    assert aw.feature_weights["rare_flag"] > 0.0
+    # 3 near-duplicates must not crush distinct signal or blow up combined weight
+    assert aw.feature_weights["dup_1"] < 0.70
+
+    z = _robust_standardize(df)
+    assert float(z.to_numpy().max()) <= 3.5 + 1e-12
+    assert float(z.to_numpy().min()) >= -3.5 - 1e-12
+
+
+def test_classifier_attaches_profile_context(tmp_path: Path) -> None:
+    ds_dir = tmp_path / "ctx"
+    generate_dataset(customers_n=40, months=12, end_ym="2026-11", seed=31, out_dir=ds_dir)
+    res = CustomerClassifier(seed=31).fit_predict(load_dataset(ds_dir))
+    assert res.profile_context is not None
+    assert list(res.profile_context.index) == list(res.predictions.index)
+    assert {"fixed_payment_code", "segment_code", "product", "mean_cycle_spend_chf"} <= set(
+        res.profile_context.columns
+    )

@@ -7,7 +7,6 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from scipy.optimize import linear_sum_assignment
 from scipy.special import softmax
 from sklearn.decomposition import PCA
 from sklearn.metrics import davies_bouldin_score, silhouette_score
@@ -39,49 +38,67 @@ TRAJECTORY_CLASSES: tuple[str, ...] = (
     "EMERGING_STRESS",
 )
 
+_PROFILE_COLS: tuple[str, ...] = (
+    "axis",
+    "segment",
+    "count",
+    "share_pct",
+    "median_cycle_spend_chf",
+    "median_limit_chf",
+    "minp_contract_pct",
+    "commercial_pct",
+)
+
 # Directional behavioral signatures over spend_mix + channel_fx (no static/contract fields)
 _PERSONA_DIRECTIONS: dict[str, dict[str, float]] = {
     "EVERYDAY_DOMESTIC": {
         "mcc_groceries_dining_share": 1.6,
         "twint_txn_share": 1.0,
-        "txn_freq_rank_pct": 0.6,
+        "fx_neighbor_everyday_share": 1.0,
+        "txn_freq_rank_pct": 0.5,
         "active_cycle_rate": 0.5,
-        "fx_txn_share": -0.7,
+        "fx_travel_longhaul_share": -0.9,
         "mcc_travel_luxury_share": -0.9,
         "mcc_ecom_subs_share": -0.9,
-        "mcc_business_share": -0.6,
+        "mcc_business_share": -0.8,
     },
     "AFFLUENT_TRAVEL_FX": {
-        "spend_rank_pct": 1.2,
-        "ticket_rank_pct": 1.2,
-        "mcc_travel_luxury_share": 1.6,
-        "fx_txn_share": 1.3,
+        "spend_rel_log": 0.7,
+        "ticket_rank_pct": 0.8,
+        "mcc_travel_luxury_share": 2.0,
+        "fx_travel_longhaul_share": 1.8,
         "dcc_txn_share": 0.7,
-        "mcc_groceries_dining_share": -0.8,
+        "fx_neighbor_everyday_share": -0.9,
+        "mcc_business_share": -1.1,
+        "mcc_groceries_dining_share": -1.0,
         "mcc_ecom_subs_share": -0.6,
     },
     "DIGITAL_ECOM": {
-        "mcc_ecom_subs_share": 1.8,
+        "mcc_ecom_subs_share": 1.9,
         "virtual_card_flag": 1.0,
         "txn_freq_rank_pct": 0.5,
+        "recurring_merchant_share": 0.3,
         "mcc_travel_luxury_share": -0.8,
         "mcc_groceries_dining_share": -0.8,
         "mcc_business_share": -0.6,
     },
     "COMMERCIAL_BUSINESS": {
-        "mcc_business_share": 1.7,
-        "spend_rank_pct": 1.0,
-        "ticket_rank_pct": 1.1,
+        "mcc_business_share": 2.6,
+        "business_hours_share": 0.4,
+        "spend_rel_log": 0.7,
+        "ticket_rank_pct": 0.8,
         "twint_txn_share": -0.8,
         "mcc_groceries_dining_share": -0.7,
         "mcc_ecom_subs_share": -0.7,
-        "mcc_travel_luxury_share": -0.2,
+        "mcc_travel_luxury_share": -0.15,
+        "fx_travel_longhaul_share": -0.3,
     },
     "LOW_ACTIVITY_DORMANT": {
-        "spend_rank_pct": -1.5,
-        "txn_freq_rank_pct": -1.6,
-        "active_cycle_rate": -1.2,
-        "mcc_entropy": -1.0,
+        "active_cycle_rate": -1.6,
+        "spend_rel_log": -1.5,
+        "spend_to_limit_ratio": -1.0,
+        "txn_freq_rank_pct": -1.1,
+        "mcc_entropy": -0.9,
     },
 }
 
@@ -120,31 +137,47 @@ class ClassificationResult:
     segment_profiles: pd.DataFrame
     cluster_quality: ClusterQuality
     feature_matrix: pd.DataFrame
+    profile_context: pd.DataFrame | None = None
+
+
+def _sigmoid(x: np.ndarray) -> np.ndarray:
+    return 1.0 / (1.0 + np.exp(-np.clip(x, -30.0, 30.0)))
+
+
+def _presence(aw: AdaptiveWeights, col: str) -> float:
+    """Soft presence multiplier derived from adaptive weight (0.0 when feature is dropped)."""
+    w = aw.feature_weights.get(col, 0.0)
+    if w <= 0.0:
+        return 0.0
+    return float(np.clip(0.75 + 0.65 * w, 0.5, 1.25))
 
 
 def _robust_standardize(df: pd.DataFrame) -> pd.DataFrame:
-    """Per-dataset robust standardization clipped to [-3.5, 3.5] (immune to extreme outliers)."""
+    """Per-dataset robust standardization genuinely bounded in [-3.5, 3.5]."""
     out = pd.DataFrame(index=df.index, dtype=float)
     for col in df.columns:
         vals = df[col].to_numpy(dtype=float)
-        med = float(np.nanmedian(vals)) if np.isfinite(vals).any() else 0.0
-        q25, q75 = np.nanpercentile(vals, [25, 75]) if np.isfinite(vals).any() else (0.0, 0.0)
+        finite = np.isfinite(vals)
+        if not finite.any():
+            out[col] = 0.0
+            continue
+        fvals = vals[finite]
+        med = float(np.median(fvals))
+        q25, q75 = np.percentile(fvals, [25, 75])
         iqr = float(q75 - q25)
-        scale = iqr / 1.349 if iqr > 1e-8 else float(np.nanstd(vals))
+        scale = iqr / 1.349 if iqr > 1e-8 else float(np.std(fvals))
         if scale < 1e-8 or not np.isfinite(scale):
             out[col] = 0.0
         else:
-            z = (np.nan_to_num(vals, nan=med) - med) / scale
-            z = np.clip(z, -3.5, 3.5)
-            z_std = float(np.std(z))
-            out[col] = (z - float(np.mean(z))) / z_std if z_std > 1e-8 else 0.0
+            z = (np.where(finite, vals, med) - med) / scale
+            out[col] = np.clip(z, -3.5, 3.5)
     return out
 
 
 def compute_adaptive_weights(
     features: pd.DataFrame, blocks: dict[str, tuple[str, ...]]
 ) -> AdaptiveWeights:
-    """Derive dataset-adaptive, noise-attenuating, block-balanced feature weights unsupervised."""
+    """Derive dataset-adaptive, collinearity-penalized, block-balanced feature weights."""
     all_cols = [c for cols in blocks.values() for c in cols if c in features.columns]
     raw_weights: dict[str, float] = {}
     dropped: list[str] = []
@@ -153,7 +186,7 @@ def compute_adaptive_weights(
 
     for col in all_cols:
         s = features[col]
-        null_rate = float(s.isna().mean())
+        null_rate = float(s.isna().mean()) if len(s) > 0 else 1.0
         vals = s.dropna().to_numpy(dtype=float)
         if len(vals) < 2:
             raw_weights[col] = 0.0
@@ -161,22 +194,21 @@ def compute_adaptive_weights(
             drop_reasons[col] = "insufficient_rows"
             continue
         std = float(np.std(vals))
-        q01, q99 = np.quantile(vals, [0.01, 0.99])
         if std < 1e-8:
             raw_weights[col] = 0.0
             dropped.append(col)
-            v0 = float(vals[0])
-            drop_reasons[col] = f"const={v0:g}"
+            drop_reasons[col] = f"const={float(vals[0]):g}"
             continue
-        if (q99 - q01) < 1e-8:
+        med = float(np.median(vals))
+        n_non_med = int((np.abs(vals - med) > 1e-9).sum())
+        if n_non_med < 3:
             raw_weights[col] = 0.0
             dropped.append(col)
-            drop_reasons[col] = "zero_p01_p99_spread"
+            drop_reasons[col] = f"sparse_non_median={n_non_med}"
             continue
         active_cols.append(col)
         raw_weights[col] = 1.0 - null_rate
 
-    # Spearman rank correlation matrix across active columns (robust to outliers & monotone shifts)
     if len(active_cols) >= 2:
         corr = features[active_cols].corr(method="spearman").abs().fillna(0.0)
     else:
@@ -193,7 +225,6 @@ def compute_adaptive_weights(
 
         b_raw: list[float] = []
         for c in b_active:
-            # Measure coherence with peer features inside block (or globally if singleton block)
             peers = [p for p in b_active if p != c]
             if not peers:
                 peers = [p for p in active_cols if p != c]
@@ -203,13 +234,34 @@ def compute_adaptive_weights(
             else:
                 coherence = 0.5
 
-            # Guard against single-row outlier columns dominating weight
+            # Non-Gaussian / multimodal structure bonus (keeps rare skewed risk flags alive,
+            # while remaining ~0 for pure independent Gaussian white noise)
             vals = features[c].dropna().to_numpy(dtype=float)
-            med = float(np.median(vals))
-            non_med_frac = float((np.abs(vals - med) > 1e-9).mean())
-            outlier_guard = min(1.0, float(np.sqrt(non_med_frac / 0.01)))
+            std = float(np.std(vals))
+            if std > 1e-8:
+                centered = (vals - float(np.mean(vals))) / std
+                skew_abs = abs(float(np.mean(centered**3)))
+                ex_kurt = max(0.0, float(np.mean(centered**4)) - 3.0)
+                non_gauss = min(0.45, 0.07 * (skew_abs + 0.25 * ex_kurt))
+            else:
+                non_gauss = 0.0
 
-            score = raw_weights[c] * (0.04 + coherence**1.5) * outlier_guard
+            # Collinearity penalty: gently shrinks near-duplicate peers (|r| > 0.85)
+            # so 3 redundant columns cannot drown distinct signals, while 2 correlated
+            # signal features still strongly outperform pure noise
+            redundancy = sum(
+                (max(0.0, float(corr.loc[c, p]) - 0.85) / 0.15) ** 2
+                for p in b_active
+                if p != c
+            )
+            collin_penalty = 1.0 / float(np.sqrt(1.0 + redundancy))
+
+            med = float(np.median(vals))
+            n_non_med = int((np.abs(vals - med) > 1e-9).sum())
+            outlier_guard = min(1.0, float(np.sqrt(n_non_med / 5.0)))
+
+            signal_score = 0.04 + coherence**1.5 + 0.35 * non_gauss
+            score = raw_weights[c] * signal_score * collin_penalty * outlier_guard
             b_raw.append(score)
 
         norm = float(np.linalg.norm(b_raw))
@@ -229,33 +281,67 @@ def compute_adaptive_weights(
     )
 
 
-def _classify_payment_axis(feat: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
-    """Axis A: soft accounting-anchored + data-adapted classification over PAYMENT_CLASSES."""
+def _classify_payment_axis(
+    feat: pd.DataFrame, aw: AdaptiveWeights
+) -> tuple[np.ndarray, np.ndarray]:
+    """Axis A: adaptive-weighted, accounting-anchored soft classification over PAYMENT_CLASSES."""
     n = len(feat)
+    if n == 0:
+        return np.array([], dtype=object), np.array([], dtype=float)
+
     full_pay = feat["full_pay_rate"].to_numpy(dtype=float)
     revolve = feat["revolving_cycle_rate"].to_numpy(dtype=float)
     late = feat["missed_or_late_rate"].to_numpy(dtype=float)
     interest = feat["interest_cycle_rate"].to_numpy(dtype=float)
     late_fee = feat["late_fee_cycle_rate"].to_numpy(dtype=float)
     delinq_flag = feat["delinq_status_flag"].to_numpy(dtype=float)
+    dpd_depth = feat["dpd_max_depth"].to_numpy(dtype=float)
+    pay_minp = feat["pay_to_min_pay_ratio"].to_numpy(dtype=float)
+    blocked = feat["blocked_card_rate"].to_numpy(dtype=float)
     cg_share = (feat["cash_advance_share"] + feat["gambling_share"]).to_numpy(dtype=float)
     cg_cyc = feat["cash_or_gambling_cycle_rate"].to_numpy(dtype=float)
 
-    # Data-adapted cash/gambling reference scale among active cash/gambling users
-    pos_cg = cg_share[cg_share > 0.02]
-    cg_ref = max(0.08, float(np.quantile(pos_cg, 0.35))) if len(pos_cg) >= 5 else 0.12
+    # Adaptive presence scaling (dropped/constant columns contribute 0.0 cleanly)
+    w_fp = _presence(aw, "full_pay_rate") or 1.0
+    w_rev = _presence(aw, "revolving_cycle_rate") or 1.0
+    w_late = _presence(aw, "missed_or_late_rate")
+    w_int = _presence(aw, "interest_cycle_rate")
+    w_fee = _presence(aw, "late_fee_cycle_rate")
+    w_del = _presence(aw, "delinq_status_flag")
+    w_dpd = _presence(aw, "dpd_max_depth")
+    w_minp = _presence(aw, "pay_to_min_pay_ratio")
+    w_blk = _presence(aw, "blocked_card_rate")
+    w_cg = max(
+        _presence(aw, "cash_advance_share"),
+        _presence(aw, "gambling_share"),
+        _presence(aw, "cash_or_gambling_cycle_rate"),
+    )
+
+    pos_cg = cg_share[cg_share > 0.03]
+    cg_ref = max(0.12, float(np.quantile(pos_cg, 0.50))) if len(pos_cg) >= 5 else 0.14
+    cg_ratio = np.clip(cg_share / cg_ref, 0.0, 2.0) * (1.0 if w_cg > 0 else 0.0)
+    cg_cyc_eff = cg_cyc * (1.0 if w_cg > 0 else 0.0)
+
+    # Severe DPD signal (dpd >= 3 or sustained late rate) distinguishes distressed from mild 1-off N
+    severe_dpd = np.clip((dpd_depth - 1.5) / 3.0, 0.0, 1.5) * (1.0 if w_dpd > 0 else 0.0)
+    minp_shortfall = np.maximum(0.0, 0.85 - pay_minp) * (1.0 if w_minp > 0 else 0.0)
+    delinq_eff = delinq_flag * (1.0 if w_del > 0 else 0.0)
+    late_eff = late * (w_late if w_late > 0 else 0.0)
+    fee_eff = late_fee * (w_fee if w_fee > 0 else 0.0)
+    int_eff = interest * (w_int if w_int > 0 else 0.0)
+    blk_eff = blocked * (0.4 * w_blk if w_blk > 0 else 0.0)
 
     scores = np.zeros((n, len(PAYMENT_CLASSES)), dtype=float)
 
     # 0: TRANSACTOR
     scores[:, 0] = (
-        4.2 * full_pay
-        - 6.0 * revolve
-        - 8.0 * late
-        - 5.0 * late_fee
-        - 4.0 * interest
-        - 4.5 * np.clip(cg_share / cg_ref, 0.0, 2.0)
-        - 3.0 * cg_cyc
+        4.2 * w_fp * full_pay
+        - 6.0 * w_rev * revolve
+        - 8.0 * late_eff
+        - 5.0 * fee_eff
+        - 4.0 * int_eff
+        - 4.5 * cg_ratio
+        - 3.0 * cg_cyc_eff
     )
 
     # 1: CONVENIENCE_REVOLVER (occasional partial payer: revolve ~0.10..0.48, low late & cash/gamb)
@@ -265,48 +351,84 @@ def _classify_payment_axis(feat: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
         + 1.2 * (revolve > 0.04).astype(float)
         - 2.2 * (revolve < 0.02).astype(float)
         - 3.5 * np.maximum(0.0, revolve - 0.50) * 3.0
-        - 7.0 * late
-        - 5.0 * late_fee
-        - 4.0 * delinq_flag
-        - 4.0 * np.clip(cg_share / cg_ref, 0.0, 2.0)
-        - 3.0 * cg_cyc
+        - 7.0 * late_eff
+        - 5.0 * fee_eff
+        - 3.0 * delinq_eff
+        - 4.0 * cg_ratio
+        - 3.0 * cg_cyc_eff
     )
 
-    # 2: CHRONIC_REVOLVER (sustained partial/min paying + interest, low delinquency & cash/gamb)
+    # 2: CHRONIC_REVOLVER (sustained partial/min paying + interest, low severe delinquency & cash/gamb)
     scores[:, 2] = (
-        5.0 * revolve
-        + 2.5 * interest
-        - 3.5 * full_pay
-        - 5.0 * np.maximum(0.0, late - 0.15)
-        - 3.5 * np.maximum(0.0, late_fee - 0.15)
-        - 4.5 * delinq_flag
-        - 3.5 * np.clip(cg_share / cg_ref, 0.0, 2.0)
-        - 2.5 * cg_cyc
+        5.2 * w_rev * revolve
+        + 2.5 * int_eff
+        - 3.5 * w_fp * full_pay
+        - 5.5 * np.maximum(0.0, late - 0.18) * (1.0 if w_late > 0 else 0.0)
+        - 3.5 * np.maximum(0.0, late_fee - 0.18) * (1.0 if w_fee > 0 else 0.0)
+        - 3.0 * delinq_eff * (late >= 0.22).astype(float)
+        - 3.5 * cg_ratio
+        - 2.5 * cg_cyc_eff
     )
 
     # 3: CASH_GAMBLING_STRESS (elevated cash advance / gambling usage without severe delinquency)
-    cg_intensity = np.clip(cg_share / cg_ref, 0.0, 2.0) + 2.2 * cg_cyc
-    scores[:, 3] = (
-        3.8 * cg_intensity
-        - 3.5 * (cg_share < 0.04).astype(float)
-        - 2.5 * (cg_cyc < 0.08).astype(float)
-        - 5.5 * np.maximum(0.0, late - 0.25)
-        - 4.5 * delinq_flag
-    )
+    if w_cg > 0.0:
+        cg_intensity = cg_ratio + 2.0 * cg_cyc_eff
+        scores[:, 3] = (
+            3.6 * cg_intensity
+            - 4.2 * (cg_share < 0.07).astype(float)
+            - 3.2 * (cg_cyc < 0.25).astype(float)
+            - 5.5 * np.maximum(0.0, late - 0.25) * (1.0 if w_late > 0 else 0.0)
+            - 3.5 * delinq_eff * (late >= 0.28).astype(float)
+        )
+    else:
+        scores[:, 3] = -12.0
 
-    # 4: DELINQUENT_DISTRESSED (severe missed/late payment rate, reminder fee cascade, DQPD)
-    scores[:, 4] = (
-        8.5 * late
-        + 4.5 * late_fee
-        + 3.5 * delinq_flag
-        - 4.0 * ((late < 0.20) & (late_fee < 0.20) & (delinq_flag < 0.5)).astype(float)
-    )
+    # 4: DELINQUENT_DISTRESSED (severe missed/late payment rate, DPD depth, reminder fees, DQPD)
+    has_delinq_signal = (w_late > 0.0) or (w_fee > 0.0) or (w_del > 0.0) or (w_dpd > 0.0)
+    if has_delinq_signal:
+        mild_only = (
+            (late < 0.22) & (late_fee < 0.22) & (dpd_depth < 3.0) & (delinq_flag < 0.5)
+        ).astype(float)
+        scores[:, 4] = (
+            8.5 * late_eff
+            + 4.5 * fee_eff
+            + 2.4 * delinq_eff * (0.4 + 0.6 * (late >= 0.20).astype(float))
+            + 1.8 * severe_dpd
+            + 1.5 * minp_shortfall
+            + blk_eff
+            - 4.5 * mild_only
+        )
+    else:
+        scores[:, 4] = -12.0
 
     probs = softmax(scores, axis=1)
     idx = np.argmax(probs, axis=1)
     labels = np.array([PAYMENT_CLASSES[i] for i in idx])
     confs = probs[np.arange(n), idx]
     return labels, confs
+
+
+def _select_gmm_by_bic(x_mat: np.ndarray, *, seed: int) -> tuple[GaussianMixture, float]:
+    """Fit diagonal GMMs across candidate k and select the minimum-BIC model."""
+    n = len(x_mat)
+    k_max = min(7, max(3, n // 12), n)
+    best_gmm: GaussianMixture | None = None
+    best_bic = float("inf")
+    for k in range(2, max(2, k_max) + 1):
+        gmm = GaussianMixture(
+            n_components=k,
+            covariance_type="diag",
+            reg_covar=0.05,
+            n_init=3,
+            random_state=seed,
+        )
+        gmm.fit(x_mat)
+        bic = float(gmm.bic(x_mat))
+        if bic < best_bic:
+            best_bic = bic
+            best_gmm = gmm
+    assert best_gmm is not None
+    return best_gmm, best_bic
 
 
 def _classify_spend_persona_axis(
@@ -316,12 +438,27 @@ def _classify_spend_persona_axis(
     *,
     seed: int,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float, float, float]:
-    """Axis B: adaptive-weighted GMM + Hungarian-aligned behavioral spend personas."""
-    cols = list(FEATURE_BLOCKS["spend_mix"]) + list(FEATURE_BLOCKS["channel_fx"])
-    active = [c for c in cols if aw.feature_weights.get(c, 0.0) > 0.0]
+    """Axis B: BIC-selected adaptive-weighted GMM with evidence-gated persona mapping."""
     n = len(feat)
+    if n == 0:
+        return (
+            np.array([], dtype=object),
+            np.array([], dtype=float),
+            np.array([], dtype=bool),
+            0.0,
+            0.0,
+            0.0,
+        )
 
-    if not active or n < len(SPEND_PERSONAS):
+    # Exclude whale_spike_flag from GMM geometry (SPEC [DATA-3]: spikes must not corrupt personas)
+    cols = [
+        c
+        for c in (list(FEATURE_BLOCKS["spend_mix"]) + list(FEATURE_BLOCKS["channel_fx"]))
+        if c != "whale_spike_flag"
+    ]
+    active = [c for c in cols if aw.feature_weights.get(c, 0.0) > 0.0]
+
+    if not active or n < 6:
         return (
             np.array(["EVERYDAY_DOMESTIC"] * n),
             np.full(n, 0.5),
@@ -334,7 +471,33 @@ def _classify_spend_persona_axis(
     w_vec = np.array([aw.feature_weights[c] for c in active], dtype=float)
     x_mat = z_feat[active].to_numpy(dtype=float) * w_vec
 
-    # Build normalized canonical direction vectors in the active weighted space
+    # Dataset-level evidence gates prevent hallucinating unsupported personas
+    fx_long_s = feat["fx_travel_longhaul_share"].to_numpy(dtype=float)
+    trav_s = feat["mcc_travel_luxury_share"].to_numpy(dtype=float)
+    groc_s = feat["mcc_groceries_dining_share"].to_numpy(dtype=float)
+    biz_s = feat["mcc_business_share"].to_numpy(dtype=float)
+    fx_supported = (
+        aw.feature_weights.get("fx_txn_share", 0.0) > 0.0
+        and float(np.quantile(fx_long_s, 0.90)) >= 0.05
+    )
+    travel_supported = (
+        aw.feature_weights.get("mcc_travel_luxury_share", 0.0) > 0.0
+        and float(np.quantile(trav_s, 0.95)) >= 0.25
+    )
+    affluent_dataset_ok = fx_supported or travel_supported
+    commercial_dataset_ok = (
+        aw.feature_weights.get("mcc_business_share", 0.0) > 0.0
+        and float(np.quantile(biz_s, 0.90)) >= 0.28
+    )
+
+    # Structural activity signals for LOW_ACTIVITY_DORMANT (guards active healthy spenders)
+    act_cyc = feat["active_cycle_rate"].to_numpy(dtype=float)
+    sp_rel = feat["spend_rel_log"].to_numpy(dtype=float)
+    sp_lim = feat["spend_to_limit_ratio"].to_numpy(dtype=float)
+    struct_dormant_acct = (act_cyc < 0.75) | ((sp_rel < -1.15) & (sp_lim < 0.08)) | (sp_rel < -1.65)
+    dormant_dataset_ok = bool(struct_dormant_acct.sum() >= 3)
+
+    # Canonical persona direction vectors in active weighted space
     sig_mat = np.zeros((len(SPEND_PERSONAS), len(active)), dtype=float)
     for p_i, p_name in enumerate(SPEND_PERSONAS):
         dirs = _PERSONA_DIRECTIONS[p_name]
@@ -344,40 +507,85 @@ def _classify_spend_persona_axis(
         if row_norm > 1e-12:
             sig_mat[p_i] /= row_norm
 
-    # Directional cosine similarity scores (soft prototype evidence)
+    # Soft gated prototype evidence (25% weight)
     x_norms = np.maximum(np.linalg.norm(x_mat, axis=1, keepdims=True), 1e-8)
-    x_unit = x_mat / x_norms
-    proto_cos = x_unit @ sig_mat.T  # shape (n, 5)
-    proto_probs = softmax(proto_cos * 4.5, axis=1)
+    proto_cos = (x_mat / x_norms) @ sig_mat.T  # (n, 5)
+    proto_logits = proto_cos * 4.5
+    if not affluent_dataset_ok:
+        proto_logits[:, 1] = -1e6
+    if not commercial_dataset_ok:
+        proto_logits[:, 3] = -1e6
+    # Suppress LOW_ACTIVITY_DORMANT prototype on clearly active healthy spenders
+    proto_logits[:, 4] = np.where(struct_dormant_acct, proto_logits[:, 4], proto_logits[:, 4] - 2.5)
+    if not dormant_dataset_ok:
+        proto_logits[:, 4] = -1e6
+    proto_probs = softmax(proto_logits, axis=1)
 
-    # Unsupervised GMM fitted on target dataset to adapt to shifted cluster geometry
-    k = min(len(SPEND_PERSONAS), max(2, n // 10))
-    gmm = GaussianMixture(
-        n_components=k,
-        covariance_type="diag",
-        reg_covar=0.05,
-        n_init=5,
-        random_state=seed,
-    )
-    gmm.fit(x_mat)
+    # Unsupervised BIC-selected GMM (75% weight)
+    gmm, gmm_bic = _select_gmm_by_bic(x_mat, seed=seed)
     gmm_raw_probs = gmm.predict_proba(x_mat)  # (n, k)
-    gmm_bic = float(gmm.bic(x_mat))
     log_dens = gmm.score_samples(x_mat)
-    outlier_cut = float(np.quantile(log_dens, 0.015))
-    is_outlier = log_dens < outlier_cut
 
-    # Align discovered GMM centroids to canonical personas via Hungarian algorithm
+    # Data-adapted MAD outlier detection (replaces fixed 1.5% quantile)
+    med_ld = float(np.median(log_dens))
+    mad_ld = float(np.median(np.abs(log_dens - med_ld)))
+    robust_sd = 1.4826 * mad_ld
+    if robust_sd > 1e-8:
+        is_outlier = log_dens < (med_ld - 3.5 * robust_sd)
+    else:
+        sd_ld = float(np.std(log_dens))
+        is_outlier = (
+            log_dens < (med_ld - 3.5 * sd_ld) if sd_ld > 1e-8 else np.zeros(n, dtype=bool)
+        )
+
+    # Independent evidence-gated cluster -> canonical persona mapping
     means = gmm.means_
     m_norms = np.maximum(np.linalg.norm(means, axis=1, keepdims=True), 1e-8)
     sim_matrix = (means / m_norms) @ sig_mat.T  # (k, 5)
-    row_ind, col_ind = linear_sum_assignment(-sim_matrix)
 
     gmm_aligned = np.zeros((n, len(SPEND_PERSONAS)), dtype=float)
-    for r_i, c_i in zip(row_ind, col_ind, strict=True):
-        gmm_aligned[:, c_i] += gmm_raw_probs[:, r_i]
+    for r_i in range(gmm.n_components):
+        resp = gmm_raw_probs[:, r_i]
+        resp_sum = float(resp.sum())
+        if resp_sum <= 1e-12:
+            continue
+        w_resp = resp / resp_sum
+        c_fx_long = float(np.dot(w_resp, fx_long_s))
+        c_trav = float(np.dot(w_resp, trav_s))
+        c_groc = float(np.dot(w_resp, groc_s))
+        c_biz = float(np.dot(w_resp, biz_s))
+        c_act = float(np.dot(w_resp, act_cyc))
+        c_srel = float(np.dot(w_resp, sp_rel))
+        c_slim = float(np.dot(w_resp, sp_lim))
 
-    # Blend unsupervised GMM geometry with directional signature prior
-    blended = 0.45 * gmm_aligned + 0.55 * proto_probs
+        cluster_affluent_ok = affluent_dataset_ok and (
+            c_trav >= 0.22 or (c_fx_long >= 0.12 and c_trav >= 0.05 and c_groc < 0.65)
+        )
+        cluster_commercial_ok = (
+            commercial_dataset_ok and (c_biz >= 0.30) and (c_biz >= 0.85 * c_trav)
+        )
+        cluster_dormant_ok = dormant_dataset_ok and (
+            c_act < 0.78 or (c_srel < -1.05 and c_slim < 0.08) or c_srel < -1.50
+        )
+
+        # Rank candidate personas by cosine similarity, picking best supported with sim >= 0.15
+        chosen = 0  # Neutral fallback: EVERYDAY_DOMESTIC
+        for p_i in np.argsort(-sim_matrix[r_i]):
+            if sim_matrix[r_i, p_i] < 0.15:
+                break
+            if p_i == 1 and not cluster_affluent_ok:
+                continue
+            if p_i == 3 and not cluster_commercial_ok:
+                continue
+            if p_i == 4 and not cluster_dormant_ok:
+                continue
+            chosen = int(p_i)
+            break
+
+        gmm_aligned[:, chosen] += resp
+
+    # Blend unsupervised GMM posterior (0.75) + soft gated prototype (0.25)
+    blended = 0.75 * gmm_aligned + 0.25 * proto_probs
     blended = blended / np.maximum(blended.sum(axis=1, keepdims=True), 1e-12)
 
     idx = np.argmax(blended, axis=1)
@@ -386,16 +594,23 @@ def _classify_spend_persona_axis(
 
     n_unique = len(set(idx.tolist()))
     if 2 <= n_unique < n:
-        sil = float(silhouette_score(x_mat, idx))
+        sil = float(
+            silhouette_score(x_mat, idx, sample_size=min(n, 5000), random_state=seed)
+        )
         db = float(davies_bouldin_score(x_mat, idx))
     else:
         sil, db = 0.0, 0.0
     return labels, confs, is_outlier, round(sil, 4), round(db, 4), round(gmm_bic, 2)
 
 
-def _classify_trajectory_axis(feat: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
-    """Axis C: cycle-aligned temporal drift classification over TRAJECTORY_CLASSES."""
+def _classify_trajectory_axis(
+    feat: pd.DataFrame, aw: AdaptiveWeights
+) -> tuple[np.ndarray, np.ndarray]:
+    """Axis C: adaptive-weighted, horizon-invariant drift classification over TRAJECTORY_CLASSES."""
     n = len(feat)
+    if n == 0:
+        return np.array([], dtype=object), np.array([], dtype=float)
+
     sp_vel = feat["spend_velocity_ratio"].to_numpy(dtype=float)
     fr_vel = feat["freq_velocity_ratio"].to_numpy(dtype=float)
     sp_slope = feat["spend_slope_norm"].to_numpy(dtype=float)
@@ -403,31 +618,40 @@ def _classify_trajectory_axis(feat: pd.DataFrame) -> tuple[np.ndarray, np.ndarra
     util_slp = feat["util_slope"].to_numpy(dtype=float)
     stress_on = feat["late_stress_onset"].to_numpy(dtype=float)
 
-    # Composite directional drift signals (dimensionless, invariant to CHF scale)
+    w_sp = _presence(aw, "spend_velocity_ratio")
+    w_fr = _presence(aw, "freq_velocity_ratio")
+    w_sl = _presence(aw, "spend_slope_norm")
+    w_pd = _presence(aw, "pay_ratio_delta")
+    w_ut = _presence(aw, "util_slope")
+    w_so = _presence(aw, "late_stress_onset")
+
+    # Composite directional drift signals (sp_slope is already total window change * shrink)
     growth_sig = (
-        0.55 * sp_vel + 0.35 * np.clip(fr_vel, -1.5, 1.5) + 2.2 * np.clip(sp_slope, -0.5, 0.5)
+        0.55 * w_sp * sp_vel
+        + 0.35 * w_fr * np.clip(fr_vel, -1.5, 1.5)
+        + 0.22 * w_sl * np.clip(sp_slope, -2.5, 2.5)
     )
     attrit_sig = -growth_sig
 
-    # Rising utilization alone on a healthy full payer is growth, NOT financial stress.
-    # Require genuine payment deterioration (>=15% H2 drop) or H2 onset (>=30% net stress cycles).
-    pay_decay = np.maximum(0.0, -pay_delta)
-    onset = np.maximum(0.0, stress_on)
-    util_rise = np.maximum(0.0, util_slp)
-    has_stress_shift = ((pay_decay >= 0.15) | (onset >= 0.30)).astype(float)
-    stress_sig = (
-        4.2 * pay_decay + 3.6 * onset + 1.4 * util_rise * has_stress_shift
-    ) * has_stress_shift
+    # Smooth sigmoid gate replaces hard cliff on payment deterioration / stress onset
+    pay_decay = np.maximum(0.0, -pay_delta) * (1.0 if w_pd > 0 else 0.0)
+    onset = np.maximum(0.0, stress_on) * (1.0 if w_so > 0 else 0.0)
+    util_rise = np.maximum(0.0, util_slp) * (1.0 if w_ut > 0 else 0.0)
+
+    pay_gate = _sigmoid((pay_decay - 0.15) / 0.04)
+    onset_gate = _sigmoid((onset - 0.25) / 0.06)
+    stress_gate = np.maximum(pay_gate, onset_gate)
+    stress_sig = (4.2 * pay_decay + 3.6 * onset + 1.4 * util_rise * stress_gate) * stress_gate
 
     scores = np.zeros((n, len(TRAJECTORY_CLASSES)), dtype=float)
     # 0: STABLE
-    scores[:, 0] = 2.45 - 2.6 * np.abs(growth_sig) - 2.6 * stress_sig
+    scores[:, 0] = 2.50 - 2.6 * np.abs(growth_sig) - 2.6 * stress_sig
     # 1: GROWING
-    scores[:, 1] = 4.0 * growth_sig + 0.30 - 2.4 * stress_sig
+    scores[:, 1] = 4.0 * growth_sig + 0.25 - 2.4 * stress_sig
     # 2: SILENT_ATTRITION
-    scores[:, 2] = 4.0 * attrit_sig + 0.30 - 2.4 * stress_sig
+    scores[:, 2] = 4.0 * attrit_sig + 0.25 - 2.4 * stress_sig
     # 3: EMERGING_STRESS
-    scores[:, 3] = 3.8 * stress_sig - 0.55
+    scores[:, 3] = 3.8 * stress_sig - 0.60
 
     probs = softmax(scores, axis=1)
     idx = np.argmax(probs, axis=1)
@@ -466,7 +690,6 @@ def _format_top_drivers(z_feat: pd.DataFrame, aw: AdaptiveWeights) -> list[str]:
     for tag, cols in axis_groups:
         act = [c for c in cols if c in z_feat.columns and aw.feature_weights.get(c, 0.0) > 0.0]
         if act:
-            # Rank within each axis by |z| (not global weight) so high-weight FX cannot mask risk
             active_by_axis.append((tag, act, z_feat[act].to_numpy(dtype=float)))
 
     if not active_by_axis:
@@ -484,6 +707,8 @@ def _format_top_drivers(z_feat: pd.DataFrame, aw: AdaptiveWeights) -> list[str]:
 
 
 def _build_segment_profiles(preds: pd.DataFrame, ff: FeatureFrame) -> pd.DataFrame:
+    if preds.empty:
+        return pd.DataFrame(columns=list(_PROFILE_COLS))
     joined = preds.join(ff.profile_context)
     rows: list[dict[str, Any]] = []
     for axis in ("payment_class", "spend_persona", "trajectory_class"):
@@ -502,7 +727,7 @@ def _build_segment_profiles(preds: pd.DataFrame, ff: FeatureFrame) -> pd.DataFra
                     100.0 * float((grp["segment_code"] == "COMMERCIAL").mean()), 1
                 ),
             })
-    return pd.DataFrame(rows)
+    return pd.DataFrame(rows, columns=list(_PROFILE_COLS))
 
 
 class CustomerClassifier:
@@ -517,11 +742,11 @@ class CustomerClassifier:
         aw = compute_adaptive_weights(feat, ff.blocks)
         z_feat = _robust_standardize(feat)
 
-        pay_labels, pay_confs = _classify_payment_axis(feat)
+        pay_labels, pay_confs = _classify_payment_axis(feat, aw)
         spend_labels, spend_confs, is_outlier, sil, db, bic = _classify_spend_persona_axis(
             feat, z_feat, aw, seed=self.seed
         )
-        traj_labels, traj_confs = _classify_trajectory_axis(feat)
+        traj_labels, traj_confs = _classify_trajectory_axis(feat, aw)
         pc1, pc2, evr = _compute_pca_projection(z_feat, aw)
         drivers = _format_top_drivers(z_feat, aw)
 
@@ -553,4 +778,5 @@ class CustomerClassifier:
             segment_profiles=profiles,
             cluster_quality=quality,
             feature_matrix=feat,
+            profile_context=ff.profile_context,
         )

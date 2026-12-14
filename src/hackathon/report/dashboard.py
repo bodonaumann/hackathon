@@ -78,12 +78,90 @@ def _compute_pca_poles(
     return poles
 
 
+def _select_sample_index(
+    preds: pd.DataFrame, spend_s: pd.Series, max_accounts: int
+) -> pd.Index:
+    """Select up to max_accounts keeping priority watchlist+outliers first, then stratified sample."""
+    if max_accounts <= 0 or len(preds) <= max_accounts:
+        return preds.index
+
+    priority_mask = (
+        preds["trajectory_class"].isin({"EMERGING_STRESS", "SILENT_ATTRITION"})
+        | (preds["payment_class"] == "DELINQUENT_DISTRESSED")
+        | preds["is_outlier"].astype(bool)
+    )
+    priority_idx = preds.index[priority_mask]
+    if len(priority_idx) >= max_accounts:
+        severity = np.where(
+            preds.loc[priority_idx, "payment_class"] == "DELINQUENT_DISTRESSED",
+            3,
+            np.where(
+                preds.loc[priority_idx, "trajectory_class"] == "EMERGING_STRESS",
+                2,
+                np.where(preds.loc[priority_idx, "trajectory_class"] == "SILENT_ATTRITION", 1, 0),
+            ),
+        )
+        order_df = pd.DataFrame(
+            {"sev": severity, "spend": spend_s.reindex(priority_idx).to_numpy(dtype=float)},
+            index=priority_idx,
+        ).sort_values(["sev", "spend"], ascending=[False, False], kind="mergesort")
+        selected = set(order_df.index[:max_accounts])
+        return preds.index[preds.index.isin(selected)]
+
+    need = max_accounts - len(priority_idx)
+    rem_idx = preds.index[~priority_mask]
+    strata = (
+        preds.loc[rem_idx, "payment_class"].astype(str)
+        + "|"
+        + preds.loc[rem_idx, "spend_persona"].astype(str)
+    )
+    grouped = {str(k): grp.index for k, grp in strata.groupby(strata, sort=True)}
+    n_rem = len(rem_idx)
+    quotas: dict[str, int] = {}
+    fracs: list[tuple[float, str]] = []
+    for k, idx in grouped.items():
+        exact = need * len(idx) / n_rem
+        q = min(len(idx), int(exact))
+        quotas[k] = q
+        fracs.append((exact - q, k))
+
+    leftover = need - sum(quotas.values())
+    fracs.sort(key=lambda t: (-t[0], t[1]))
+    for _, k in fracs:
+        if leftover <= 0:
+            break
+        if quotas[k] < len(grouped[k]):
+            quotas[k] += 1
+            leftover -= 1
+
+    rng = np.random.default_rng(2026)
+    sampled_rem: list[Any] = []
+    for k in sorted(grouped):
+        q = quotas[k]
+        if q <= 0:
+            continue
+        arr = grouped[k].to_numpy()
+        if q >= len(arr):
+            sampled_rem.extend(arr.tolist())
+        else:
+            chosen = rng.choice(len(arr), size=q, replace=False)
+            sampled_rem.extend(arr[np.sort(chosen)].tolist())
+
+    selected = set(priority_idx.tolist()) | set(sampled_rem)
+    return preds.index[preds.index.isin(selected)]
+
+
 def _serialize_dataset(
-    name: str, bundle: DatasetBundle, result: ClassificationResult
+    name: str,
+    bundle: DatasetBundle,
+    result: ClassificationResult,
+    max_accounts: int = 2500,
 ) -> dict[str, Any]:
-    ff = extract_features(bundle)
     preds = result.predictions
-    ctx = ff.profile_context.reindex(preds.index)
+    ctx_raw = getattr(result, "profile_context", None)
+    if ctx_raw is None:
+        ctx_raw = extract_features(bundle).profile_context
+    ctx = ctx_raw.reindex(preds.index)
     feat = result.feature_matrix.reindex(preds.index)
 
     pca_poles = _compute_pca_poles(feat, preds, result.adaptive_weights.feature_weights)
@@ -102,8 +180,56 @@ def _serialize_dataset(
         for seg, grp in joined_fp.groupby(axis):
             fingerprints[str(seg)] = {c: round(float(grp[c].median()), 3) for c in fp_cols}
 
+    # Exact full-portfolio aggregates computed over ALL accounts so sampling never distorts KPIs
+    spend_s = ctx["mean_cycle_spend_chf"].astype(float)
+    limit_s = ctx["credit_limit_amt"].astype(float)
+    fp_raw = ctx["fixed_payment_code"].astype(str)
+    fp_norm = fp_raw.where(fp_raw.isin({"FULL", "MINP"}), "FULL")
+    stress_pay = {"CHRONIC_REVOLVER", "CASH_GAMBLING_STRESS", "DELINQUENT_DISTRESSED"}
+    watch_mask = (
+        preds["trajectory_class"].isin({"EMERGING_STRESS", "SILENT_ATTRITION"})
+        | (preds["payment_class"] == "DELINQUENT_DISTRESSED")
+    )
+    outlier_mask = preds["is_outlier"].astype(bool)
+    hidden_mask = (fp_norm == "FULL") & preds["payment_class"].isin(stress_pay)
+    silent_good_mask = (fp_norm == "MINP") & (preds["payment_class"] == "TRANSACTOR")
+
+    portfolio = {
+        "total_spend": round(float(spend_s.sum()), 1),
+        "risk_spend": round(float(spend_s[watch_mask].sum()), 1),
+        "watch_count": int(watch_mask.sum()),
+        "outlier_count": int(outlier_mask.sum()),
+        "hidden_risk_count": int(hidden_mask.sum()),
+        "hidden_risk_limit": round(float(limit_s[hidden_mask].sum()), 0),
+        "silent_good_count": int(silent_good_mask.sum()),
+        "silent_good_spend": round(float(spend_s[silent_good_mask].sum()), 1),
+    }
+
+    alluv_df = pd.DataFrame({
+        "fp": fp_norm,
+        "pay": preds["payment_class"].astype(str),
+        "spend": spend_s,
+    })
+    alluv_grp = alluv_df.groupby(["fp", "pay"], sort=False)["spend"].agg(["count", "sum"])
+    alluvial = {
+        "counts": {f"{fp}|{pay}": int(r["count"]) for (fp, pay), r in alluv_grp.iterrows()},
+        "spend": {f"{fp}|{pay}": round(float(r["sum"]), 1) for (fp, pay), r in alluv_grp.iterrows()},
+    }
+
+    hm_df = pd.DataFrame({
+        "pay": preds["payment_class"].astype(str),
+        "sp": preds["spend_persona"].astype(str),
+        "spend": spend_s,
+    })
+    hm_grp = hm_df.groupby(["pay", "sp"], sort=False)["spend"].agg(["count", "sum"])
+    heatmap = {
+        "counts": {f"{pay}|{sp}": int(r["count"]) for (pay, sp), r in hm_grp.iterrows()},
+        "spend": {f"{pay}|{sp}": round(float(r["sum"]), 1) for (pay, sp), r in hm_grp.iterrows()},
+    }
+
+    sample_idx = _select_sample_index(preds, spend_s, max_accounts)
     accounts_list: list[dict[str, Any]] = []
-    for aid, row in preds.iterrows():
+    for aid, row in preds.loc[sample_idx].iterrows():
         c_row = ctx.loc[aid]
         f_row = feat.loc[aid]
         accounts_list.append({
@@ -133,6 +259,11 @@ def _serialize_dataset(
 
     return {
         "name": name,
+        "total_accounts": len(preds),
+        "sampled": len(accounts_list) < len(preds),
+        "portfolio": portfolio,
+        "alluvial": alluvial,
+        "heatmap": heatmap,
         "diagnostics": bundle.diagnostics.to_dict(),
         "cluster_quality": result.cluster_quality.to_dict(),
         "adaptive_weights": result.adaptive_weights.to_dict(),
@@ -148,6 +279,7 @@ def render_dashboard_html(
     datasets: dict[str, tuple[DatasetBundle, ClassificationResult]],
     benchmark: BenchmarkReport | None = None,
     title: str = "Swiss Card Behavioral & Payment Intelligence",
+    max_accounts: int = 2500,
 ) -> str:
     """Render a zero-dependency, interactive single-file HTML dashboard & printable report."""
     if not datasets:
@@ -157,7 +289,8 @@ def render_dashboard_html(
         "title": title,
         "datasetOrder": list(datasets.keys()),
         "datasets": {
-            name: _serialize_dataset(name, b, r) for name, (b, r) in datasets.items()
+            name: _serialize_dataset(name, b, r, max_accounts=max_accounts)
+            for name, (b, r) in datasets.items()
         },
         "benchmark": benchmark.to_dict() if benchmark is not None else None,
         "featureBlocks": {k: list(v) for k, v in FEATURE_BLOCKS.items()},
@@ -169,7 +302,11 @@ def render_dashboard_html(
             "trajectory_class": list(TRAJECTORY_CLASSES),
         },
     }
-    json_blob = json.dumps(payload, separators=(",", ":")).replace("</", "<\\/")
+    json_blob = (
+        json.dumps(payload, separators=(",", ":"))
+        .replace("</", "<\\/")
+        .replace("<!--", "<\\!--")
+    )
     safe_title = html_lib.escape(title)
 
     return _HTML_TEMPLATE.replace("__TITLE__", safe_title).replace("__PAYLOAD_JSON__", json_blob)
@@ -181,6 +318,7 @@ def build_multi_dataset_dashboard(
     out_html: Path,
     include_benchmark: bool = True,
     seed: int = 2026,
+    max_accounts: int = 2500,
 ) -> dict[str, Any]:
     """Load multiple datasets, classify blind, optionally run 5-world benchmark, write HTML."""
     clf = CustomerClassifier(seed=seed)
@@ -194,7 +332,9 @@ def build_multi_dataset_dashboard(
         if include_benchmark
         else None
     )
-    html = render_dashboard_html(datasets=classified, benchmark=bench)
+    html = render_dashboard_html(
+        datasets=classified, benchmark=bench, max_accounts=max_accounts
+    )
     out_html.parent.mkdir(parents=True, exist_ok=True)
     out_html.write_text(html, encoding="utf-8")
     return {
@@ -487,6 +627,14 @@ tr:hover td { background: rgba(56,189,248,.06); }
 .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; }
 .dropped-box { margin-top: 10px; font-size: 12px; color: var(--muted); }
 .dropped-box code { background: var(--stat-bg); padding: 2px 6px; border-radius: 5px; color: var(--warn); border: 1px solid var(--border); }
+.sampled-banner {
+  margin-bottom: 10px; padding: 8px 12px; border-radius: 8px; font-size: 12px;
+  background: rgba(251,191,36,.12); border: 1px solid var(--warn); color: var(--text);
+}
+.pager-bar {
+  margin-top: 10px; display: flex; justify-content: center; align-items: center; gap: 12px;
+}
+.pager-bar button:disabled { opacity: 0.4; cursor: not-allowed; }
 
 @media (max-width: 768px) {
   header { position: static; padding: 12px 14px; }
@@ -505,7 +653,7 @@ tr:hover td { background: rgba(56,189,248,.06); }
 
 @media print {
   header { position: static; }
-  .ds-bar, .header-right, .toggle-group, .filter-bar, .active-chips, #showAllBtn { display: none !important; }
+  .ds-bar, .header-right, .toggle-group, .filter-bar, .active-chips, .pager-bar { display: none !important; }
   .print-meta { display: block !important; }
   .card { break-inside: avoid; box-shadow: none; }
   #explorerCard { break-inside: auto; }
@@ -674,6 +822,7 @@ tr:hover td { background: rgba(56,189,248,.06); }
         <button class="btn-outline" id="exportCsvBtn">Export Filtered CSV</button>
       </div>
     </div>
+    <div class="sampled-banner" id="sampledBanner" style="display:none"></div>
     <div class="filter-bar">
       <input id="searchInput" type="search" placeholder="Search account_id or driver..." />
       <select id="fPay"><option value="">All Payment Classes</option></select>
@@ -709,8 +858,10 @@ tr:hover td { background: rgba(56,189,248,.06); }
         <tbody id="explorerBody"></tbody>
       </table>
     </div>
-    <div style="margin-top:8px;text-align:center">
-      <button class="btn-outline" id="showAllBtn" style="display:none"></button>
+    <div class="pager-bar" id="pagerBar" style="display:none">
+      <button class="btn-outline" id="prevPageBtn">&larr; Prev</button>
+      <span id="pageInfo" class="mono" style="color:var(--muted)"></span>
+      <button class="btn-outline" id="nextPageBtn">Next &rarr;</button>
     </div>
   </section>
 </main>
@@ -766,7 +917,8 @@ let hmMode = "count";
 let profileAxis = "payment_class";
 let sortCol = "risk";
 let sortDir = -1;
-let showAllRows = false;
+const PAGE_SIZE = 100;
+let explorerPage = 0;
 let plottedPoints = [];
 let lastFiltered = [];
 
@@ -789,7 +941,7 @@ function badge(code, conf) {
 
 function shareMap(ds, axis) {
   const m = {};
-  const n = Math.max(1, ds.accounts.length);
+  const n = Math.max(1, ds.total_accounts || ds.accounts.length);
   (DATA.axes[axis] || []).forEach(k => { m[k] = 0; });
   ds.profiles.filter(p => p.axis === axis).forEach(p => { m[p.segment] = p.count / n; });
   return m;
@@ -810,7 +962,7 @@ function switchDataset(name) {
   pcaHighlight = null;
   selectedAccountId = null;
   document.getElementById("searchInput").value = "";
-  showAllRows = false;
+  explorerPage = 0;
   renderAll();
 }
 
@@ -823,7 +975,7 @@ function applyFilter(patch, {scroll = true} = {}) {
   if ("watch" in patch) document.getElementById("fWatch").checked = !!patch.watch;
   if ("hidden" in patch) document.getElementById("fHidden").checked = !!patch.hidden;
   if ("q" in patch) document.getElementById("searchInput").value = patch.q || "";
-  showAllRows = false;
+  explorerPage = 0;
   renderExplorer();
   if (scroll) document.getElementById("explorerCard").scrollIntoView({behavior: "smooth", block: "start"});
 }
@@ -889,27 +1041,32 @@ function initControls() {
   const fillSel = (id, vals) => {
     const s = document.getElementById(id);
     vals.forEach(v => { const o = document.createElement("option"); o.value = v; o.textContent = lbl(v); s.appendChild(o); });
-    s.onchange = () => { showAllRows = false; renderExplorer(); };
+    s.onchange = () => { explorerPage = 0; renderExplorer(); };
   };
   fillSel("fPay", DATA.axes.payment_class);
   fillSel("fSp", DATA.axes.spend_persona);
   fillSel("fTr", DATA.axes.trajectory_class);
-  document.getElementById("fFp").onchange = () => { showAllRows = false; renderExplorer(); };
-  document.getElementById("searchInput").oninput = () => { showAllRows = false; renderExplorer(); };
-  document.getElementById("fOut").onchange = () => { showAllRows = false; renderExplorer(); };
-  document.getElementById("fWatch").onchange = () => { showAllRows = false; renderExplorer(); };
-  document.getElementById("fHidden").onchange = () => { showAllRows = false; renderExplorer(); };
+  document.getElementById("fFp").onchange = () => { explorerPage = 0; renderExplorer(); };
+  document.getElementById("searchInput").oninput = () => { explorerPage = 0; renderExplorer(); };
+  document.getElementById("fOut").onchange = () => { explorerPage = 0; renderExplorer(); };
+  document.getElementById("fWatch").onchange = () => { explorerPage = 0; renderExplorer(); };
+  document.getElementById("fHidden").onchange = () => { explorerPage = 0; renderExplorer(); };
 
   document.querySelectorAll("th.sortable").forEach(th => {
     th.onclick = () => {
       const col = th.dataset.sort;
       if (sortCol === col) sortDir *= -1; else { sortCol = col; sortDir = -1; }
+      explorerPage = 0;
       renderExplorer();
     };
   });
 
   document.getElementById("exportCsvBtn").onclick = exportFilteredCsv;
-  document.getElementById("showAllBtn").onclick = () => { showAllRows = true; renderExplorer(); };
+  document.getElementById("prevPageBtn").onclick = () => { if (explorerPage > 0) { explorerPage--; renderExplorer(); } };
+  document.getElementById("nextPageBtn").onclick = () => {
+    const totalPages = Math.max(1, Math.ceil(lastFiltered.length / PAGE_SIZE));
+    if (explorerPage < totalPages - 1) { explorerPage++; renderExplorer(); }
+  };
 
   const bindToggle = (id, cb) => {
     document.querySelectorAll(`#${id} .tbtn`).forEach(btn => {
@@ -934,23 +1091,44 @@ function initControls() {
 
 function renderKPIs(ds) {
   const ref = (refDs && refDs !== currentDs) ? DATA.datasets[refDs] : null;
-  const n = Math.max(1, ds.accounts.length);
-  const totalSpend = ds.accounts.reduce((s, a) => s + a.spend, 0);
+  const statsOf = dObj => {
+    const totalN = dObj.total_accounts || dObj.accounts.length;
+    if (dObj.portfolio) {
+      return {
+        totalN,
+        totalSpend: dObj.portfolio.total_spend,
+        riskSpend: dObj.portfolio.risk_spend,
+        watchCount: dObj.portfolio.watch_count,
+        outliers: dObj.portfolio.outlier_count,
+      };
+    }
+    const watchA = dObj.accounts.filter(isWatch);
+    return {
+      totalN,
+      totalSpend: dObj.accounts.reduce((s, a) => s + a.spend, 0),
+      riskSpend: watchA.reduce((s, a) => s + a.spend, 0),
+      watchCount: watchA.length,
+      outliers: dObj.accounts.filter(a => a.out).length,
+    };
+  };
+  const st = statsOf(ds);
+  const n = Math.max(1, st.totalN);
+  const totalSpend = st.totalSpend;
   const meanSpend = totalSpend / n;
-  const watchAccts = ds.accounts.filter(isWatch);
-  const riskSpend = watchAccts.reduce((s, a) => s + a.spend, 0);
+  const riskSpend = st.riskSpend;
   const riskSpendPct = (riskSpend / Math.max(1, totalSpend)) * 100;
-  const watchPct = (watchAccts.length / n) * 100;
-  const outliers = ds.accounts.filter(a => a.out).length;
+  const watchCount = st.watchCount;
+  const watchPct = (watchCount / n) * 100;
+  const outliers = st.outliers;
 
   let spendDelta = "", riskDelta = "", watchDelta = "";
   if (ref) {
-    const rn = Math.max(1, ref.accounts.length);
-    const rTot = ref.accounts.reduce((s, a) => s + a.spend, 0);
+    const rst = statsOf(ref);
+    const rn = Math.max(1, rst.totalN);
+    const rTot = rst.totalSpend;
     const rMean = rTot / rn;
-    const rWatch = ref.accounts.filter(isWatch);
-    const rRiskPct = (rWatch.reduce((s, a) => s + a.spend, 0) / Math.max(1, rTot)) * 100;
-    const rWPct = (rWatch.length / rn) * 100;
+    const rRiskPct = (rst.riskSpend / Math.max(1, rTot)) * 100;
+    const rWPct = (rst.watchCount / rn) * 100;
     // Compare per-account mean spend and % spend at risk (invariant to unequal dataset N!)
     const dMeanPct = ((meanSpend - rMean) / Math.max(1, rMean)) * 100;
     spendDelta = `<span class="delta-pill" title="Per-account mean spend vs ${esc(refDs)}" style="background:var(--surface2);color:var(--accent)">${dMeanPct>=0?"+":""}${dMeanPct.toFixed(0)}%/acct</span>`;
@@ -964,7 +1142,7 @@ function renderKPIs(ds) {
     <div class="kpi risk-ok">
       <div class="label">Mean Spend / Acct / Mo</div>
       <div class="val">${fmtChf(meanSpend)} ${spendDelta}</div>
-      <div class="sub">Total ${fmtChf(totalSpend)}/mo · ${ds.accounts.length} accts · ${ds.diagnostics.row_counts["cleared_transactions.csv"].toLocaleString()} txns</div>
+      <div class="sub">Total ${fmtChf(totalSpend)}/mo · ${st.totalN.toLocaleString()} accts · ${ds.diagnostics.row_counts["cleared_transactions.csv"].toLocaleString()} txns</div>
     </div>
     <div class="kpi risk-danger clickable" id="kpiRiskSpend" role="button" tabindex="0">
       <div class="label">Spend At Risk (Drift + Delinq)</div>
@@ -973,12 +1151,12 @@ function renderKPIs(ds) {
     </div>
     <div class="kpi risk-warn clickable" id="kpiWatch" role="button" tabindex="0">
       <div class="label">Priority Watchlist Accounts</div>
-      <div class="val">${watchAccts.length} (${watchPct.toFixed(1)}%) ${watchDelta}</div>
+      <div class="val">${watchCount.toLocaleString()} (${watchPct.toFixed(1)}%) ${watchDelta}</div>
       <div class="sub">Emerging Stress, Attrition, or Delinquent · Click to inspect</div>
     </div>
     <div class="kpi clickable" id="kpiOutliers" role="button" tabindex="0">
       <div class="label">GMM Density Outliers</div>
-      <div class="val">${outliers}</div>
+      <div class="val">${outliers.toLocaleString()}</div>
       <div class="sub">${ds.diagnostics.whale_spike_count} whale spikes clipped · Click to inspect</div>
     </div>`;
 
@@ -1277,20 +1455,30 @@ function renderPCA() {
     }
     return { best, rect };
   };
+  let rafPending = false;
+  let lastMoveEvent = null;
   canvas.addEventListener("mousemove", e => {
-    const { best, rect } = findNearest(e);
-    if (!best) { tip.style.display = "none"; return; }
-    const a = best.a;
-    tip.innerHTML = `
-      <div class="mono" style="color:var(--accent);font-weight:700;margin-bottom:4px">${esc(a.id)} ${a.out ? "· OUTLIER" : ""}</div>
-      <div style="display:flex;flex-wrap:wrap;gap:4px;margin-bottom:6px">${badge(a.pay, a.pay_c)} ${badge(a.sp, a.sp_c)} ${badge(a.tr, a.tr_c)}</div>
-      <div style="color:var(--muted);margin-bottom:4px">Spend: <strong>${fmtChf(a.spend)}/mo</strong> · Limit: <strong>${fmtChf(a.limit)}</strong> · ${esc(a.fp)}/${esc(a.seg)}</div>
-      <div class="mono" style="color:var(--muted)">Drivers: ${esc(a.drv)}</div>`;
-    tip.style.display = "block";
-    tip.style.left = Math.min(rect.width - 325, Math.max(8, e.clientX - rect.left + 14)) + "px";
-    tip.style.top = Math.max(8, e.clientY - rect.top - 20) + "px";
+    lastMoveEvent = e;
+    if (rafPending) return;
+    rafPending = true;
+    requestAnimationFrame(() => {
+      rafPending = false;
+      if (!lastMoveEvent) return;
+      const ev = lastMoveEvent;
+      const { best, rect } = findNearest(ev);
+      if (!best) { tip.style.display = "none"; return; }
+      const a = best.a;
+      tip.innerHTML = `
+        <div class="mono" style="color:var(--accent);font-weight:700;margin-bottom:4px">${esc(a.id)} ${a.out ? "· OUTLIER" : ""}</div>
+        <div style="display:flex;flex-wrap:wrap;gap:4px;margin-bottom:6px">${badge(a.pay, a.pay_c)} ${badge(a.sp, a.sp_c)} ${badge(a.tr, a.tr_c)}</div>
+        <div style="color:var(--muted);margin-bottom:4px">Spend: <strong>${fmtChf(a.spend)}/mo</strong> · Limit: <strong>${fmtChf(a.limit)}</strong> · ${esc(a.fp)}/${esc(a.seg)}</div>
+        <div class="mono" style="color:var(--muted)">Drivers: ${esc(a.drv)}</div>`;
+      tip.style.display = "block";
+      tip.style.left = Math.min(rect.width - 325, Math.max(8, ev.clientX - rect.left + 14)) + "px";
+      tip.style.top = Math.max(8, ev.clientY - rect.top - 20) + "px";
+    });
   });
-  canvas.addEventListener("mouseleave", () => { tip.style.display = "none"; });
+  canvas.addEventListener("mouseleave", () => { lastMoveEvent = null; tip.style.display = "none"; });
   canvas.addEventListener("click", e => {
     const { best } = findNearest(e);
     if (!best) return;
@@ -1303,22 +1491,36 @@ function renderPCA() {
 function renderAlluvial(ds) {
   const contracts = ["FULL", "MINP"];
   const pays = DATA.axes.payment_class;
-  const weight = a => alluvialMode === "spend" ? Math.max(1, a.spend) : 1;
 
   const flows = {}, flowCounts = {};
   let totalW = 0;
   let hiddenRiskN = 0, hiddenRiskLim = 0, silentGoodN = 0, silentGoodSpend = 0;
 
-  ds.accounts.forEach(a => {
-    const c = contracts.includes(a.fp) ? a.fp : "FULL";
-    const key = c + "|" + a.pay;
-    const w = weight(a);
-    flows[key] = (flows[key] || 0) + w;
-    flowCounts[key] = (flowCounts[key] || 0) + 1;
-    totalW += w;
-    if (isHiddenRisk(a)) { hiddenRiskN++; hiddenRiskLim += a.limit; }
-    if (c === "MINP" && a.pay === "TRANSACTOR") { silentGoodN++; silentGoodSpend += a.spend; }
-  });
+  if (ds.alluvial && ds.portfolio) {
+    Object.entries(ds.alluvial.counts).forEach(([key, cnt]) => {
+      const sp = (ds.alluvial.spend && ds.alluvial.spend[key]) || 0;
+      const w = alluvialMode === "spend" ? Math.max(1, sp) : cnt;
+      flows[key] = w;
+      flowCounts[key] = cnt;
+      totalW += w;
+    });
+    hiddenRiskN = ds.portfolio.hidden_risk_count;
+    hiddenRiskLim = ds.portfolio.hidden_risk_limit;
+    silentGoodN = ds.portfolio.silent_good_count;
+    silentGoodSpend = ds.portfolio.silent_good_spend;
+  } else {
+    const weight = a => alluvialMode === "spend" ? Math.max(1, a.spend) : 1;
+    ds.accounts.forEach(a => {
+      const c = contracts.includes(a.fp) ? a.fp : "FULL";
+      const key = c + "|" + a.pay;
+      const w = weight(a);
+      flows[key] = (flows[key] || 0) + w;
+      flowCounts[key] = (flowCounts[key] || 0) + 1;
+      totalW += w;
+      if (isHiddenRisk(a)) { hiddenRiskN++; hiddenRiskLim += a.limit; }
+      if (c === "MINP" && a.pay === "TRANSACTOR") { silentGoodN++; silentGoodSpend += a.spend; }
+    });
+  }
 
   document.getElementById("alluvialKpis").innerHTML = `
     <div class="akpi" id="akHidden" style="border-left:3px solid var(--danger)" role="button" tabindex="0">
@@ -1376,8 +1578,8 @@ function renderAlluvial(ds) {
       else if (c === "MINP" && p === "TRANSACTOR") { fill = colOf("TRANSACTOR"); op = 0.72; }
       const d = `M${x1},${y1} C${mx},${y1} ${mx},${y2} ${x2},${y2} L${x2},${y2+rh} C${mx},${y2+rh} ${mx},${y1+lh} ${x1},${y1+lh} Z`;
       const valTxt = alluvialMode === "spend" ? fmtChf(v) + "/mo" : `${flowCounts[c+"|"+p]} accts`;
-      svg += `<path class="alluvial-ribbon" data-fp="${c}" data-pay="${p}" d="${d}" fill="${fill}" opacity="${op}">
-        <title>${c} contract → ${lbl(p)}: ${valTxt} (click to filter)</title></path>`;
+      svg += `<path class="alluvial-ribbon" data-fp="${esc(c)}" data-pay="${esc(p)}" d="${d}" fill="${fill}" opacity="${op}">
+        <title>${esc(c)} contract → ${esc(lbl(p))}: ${esc(valTxt)} (click to filter)</title></path>`;
     });
   });
 
@@ -1385,7 +1587,7 @@ function renderAlluvial(ds) {
   contracts.forEach(c => {
     const n = L.pos[c]; if (!n) return;
     svg += `<rect x="${leftX}" y="${n.y}" width="${barW}" height="${n.h}" rx="3" fill="${c==='FULL'?'#38bdf8':'#f59e0b'}"/>`;
-    svg += `<text x="${leftX-8}" y="${n.y+n.h/2}" text-anchor="end" dominant-baseline="middle" fill="${textCol}" font-size="11.5" font-weight="700">${c} (${leftCnt[c]})</text>`;
+    svg += `<text x="${leftX-8}" y="${n.y+n.h/2}" text-anchor="end" dominant-baseline="middle" fill="${textCol}" font-size="11.5" font-weight="700">${esc(c)} (${leftCnt[c]})</text>`;
   });
 
   // De-crowd right-side labels (min 22px spacing + thin leader ticks if nudged)
@@ -1416,11 +1618,22 @@ function renderHeatmap(ds) {
   const cnt = {}, spend = {}, rowTot = {}, colTot = {};
   rows.forEach(r => { rowTot[r] = 0; cols.forEach(c => { cnt[r+"|"+c]=0; spend[r+"|"+c]=0; }); });
   cols.forEach(c => colTot[c] = 0);
-  ds.accounts.forEach(a => {
-    cnt[a.pay+"|"+a.sp]++; spend[a.pay+"|"+a.sp]+=a.spend;
-    rowTot[a.pay]++; colTot[a.sp]++;
-  });
-  const N = Math.max(1, ds.accounts.length);
+  if (ds.heatmap) {
+    Object.entries(ds.heatmap.counts).forEach(([key, o]) => {
+      const [r, c] = key.split("|");
+      if (!(key in cnt)) return;
+      cnt[key] = o;
+      spend[key] = (ds.heatmap.spend && ds.heatmap.spend[key]) || 0;
+      rowTot[r] += o;
+      colTot[c] += o;
+    });
+  } else {
+    ds.accounts.forEach(a => {
+      cnt[a.pay+"|"+a.sp]++; spend[a.pay+"|"+a.sp]+=a.spend;
+      rowTot[a.pay]++; colTot[a.sp]++;
+    });
+  }
+  const N = Math.max(1, ds.total_accounts || ds.accounts.length);
   const maxCnt = Math.max(1, ...Object.values(cnt));
   const maxSp = Math.max(1, ...Object.values(spend));
 
@@ -1484,7 +1697,7 @@ function renderAudit(ds) {
   const dropped = ds.adaptive_weights.dropped_features;
   const reasons = ds.adaptive_weights.drop_reasons || {};
   document.getElementById("droppedBox").innerHTML = dropped.length
-    ? `Auto-dropped degenerate/constant features (${dropped.length}): ${dropped.map(x => `<code>${x} (${reasons[x] || "zero-var"})</code>`).join(" ")}`
+    ? `Auto-dropped degenerate/constant features (${dropped.length}): ${dropped.map(x => `<code>${esc(x)} (${esc(reasons[x] || "zero-var")})</code>`).join(" ")}`
     : `All 33 behavioral features active (zero constant columns on this dataset).`;
 }
 
@@ -1630,7 +1843,7 @@ function renderBenchmark() {
     svg += `<text x="${leftPad-10}" y="${y}" text-anchor="end" dominant-baseline="middle" fill="var(--text)" font-size="11.5" font-weight="600">${esc(w.scenario)}</text>`;
     svg += `<line x1="${xMin}" y1="${y}" x2="${xMax}" y2="${y}" stroke="var(--muted)" stroke-width="2" opacity="0.45"/>`;
     metrics.forEach(([key, name, col, dy]) => {
-      svg += `<circle cx="${sx(w[key])}" cy="${y + dy}" r="4.5" fill="${col}" stroke="var(--surface)" stroke-width="1.2"><title>${w.scenario} · ${name}: ${w[key].toFixed(3)}</title></circle>`;
+      svg += `<circle cx="${sx(w[key])}" cy="${y + dy}" r="4.5" fill="${col}" stroke="var(--surface)" stroke-width="1.2"><title>${esc(w.scenario)} · ${esc(name)}: ${w[key].toFixed(3)}</title></circle>`;
     });
   });
   svg += "</svg>";
@@ -1692,11 +1905,24 @@ function renderExplorer() {
     return (riskScore(b) - riskScore(a)) || (b.spend - a.spend);
   });
 
+  const banner = document.getElementById("sampledBanner");
+  if (ds.sampled) {
+    const totN = (ds.total_accounts || ds.accounts.length).toLocaleString();
+    banner.style.display = "block";
+    banner.textContent = `Embedded Explorer sample: showing ${ds.accounts.length.toLocaleString()} of ${totN} accounts (all priority watchlist & outliers preserved, plus stratified sample). All KPIs, charts & profiles reflect 100% of ${totN} accounts; full table is in classifications.csv.`;
+  } else {
+    banner.style.display = "none";
+  }
+
   const filtSpend = filtered.reduce((s, a) => s + a.spend, 0);
   const filtLimit = filtered.reduce((s, a) => s + a.limit, 0);
-  const shown = showAllRows ? filtered : filtered.slice(0, 150);
+  const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+  if (explorerPage >= totalPages) explorerPage = totalPages - 1;
+  const startIdx = explorerPage * PAGE_SIZE;
+  const shown = filtered.slice(startIdx, startIdx + PAGE_SIZE);
+  const rangeTxt = filtered.length ? `${startIdx + 1}–${startIdx + shown.length}` : "0";
   document.getElementById("explorerCount").textContent =
-    `Showing ${shown.length} of ${filtered.length} matching accounts · Spend: ${fmtChf(filtSpend)}/mo · Limit: ${fmtChf(filtLimit)}`;
+    `Showing ${rangeTxt} of ${filtered.length} matching accounts · Spend: ${fmtChf(filtSpend)}/mo · Limit: ${fmtChf(filtLimit)}`;
 
   const chips = [];
   if (fp) chips.push(["Payment: " + lbl(fp), {pay:""}]);
@@ -1729,20 +1955,23 @@ function renderExplorer() {
     <td class="mono" style="color:var(--muted);white-space:normal;min-width:220px;line-height:1.35">${esc(a.drv)}</td>
   </tr>`).join("");
 
-  const showBtn = document.getElementById("showAllBtn");
-  if (!showAllRows && filtered.length > 150) {
-    showBtn.style.display = "inline-block";
-    showBtn.textContent = `Show all ${filtered.length} matching rows`;
+  const pagerBar = document.getElementById("pagerBar");
+  if (filtered.length > PAGE_SIZE) {
+    pagerBar.style.display = "flex";
+    document.getElementById("prevPageBtn").disabled = explorerPage <= 0;
+    document.getElementById("nextPageBtn").disabled = explorerPage >= totalPages - 1;
+    document.getElementById("pageInfo").textContent = `Page ${explorerPage + 1} of ${totalPages}`;
   } else {
-    showBtn.style.display = "none";
+    pagerBar.style.display = "none";
   }
 }
 
 function exportFilteredCsv() {
   const cols = ["account_id","payment_class","payment_conf","spend_persona","spend_conf","trajectory_class","trajectory_conf","is_outlier","mean_cycle_spend_chf","credit_limit_chf","median_utilization","median_pay_ratio","full_pay_rate","missed_or_late_rate","pay_ratio_delta","spend_velocity_ratio","fixed_payment_code","segment_code","product","top_drivers"];
   const escCsv = v => {
-    const s = String(v ?? "");
-    return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    let s = String(v ?? "");
+    if (typeof v === "string" && /^[=+\-@\t\r]/.test(s)) s = "'" + s;
+    return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
   };
   const lines = [cols.join(",")];
   lastFiltered.forEach(a => {

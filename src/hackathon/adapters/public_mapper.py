@@ -58,20 +58,55 @@ def fetch_uci_csv(dest: Path, *, url: str = UCI_DEFAULT_URL) -> Path:
     return dest
 
 
-def _load_sparkov_templates(sparkov_csv: Path | None, max_rows: int = 5000) -> list[tuple[str, str]]:
+def _load_sparkov_cardholders(
+    sparkov_csv: Path | None, max_rows: int = 50000
+) -> list[list[tuple[str, str, float]]]:
+    """Load Sparkov swipes grouped by cc_num, preserving each cardholder's (mcc, merchant, amt)."""
     if sparkov_csv is None:
         return []
-    templates: list[tuple[str, str]] = []
+    by_card: dict[str, list[tuple[str, str, float]]] = {}
     with sparkov_csv.open(encoding="utf-8") as f:
         reader = csv.DictReader(f)
         for i, row in enumerate(reader):
             if i >= max_rows:
                 break
+            cc_num = (row.get("cc_num") or "").strip() or "_default"
             cat = row.get("category", "").strip().lower()
             mcc = SPARKOV_TO_MCC.get(cat, "5311")
-            merchant = row.get("merchant", "MERCHANT EXAMPLE").replace("fraud_", "").upper()[:22]
-            templates.append((mcc, merchant or "MERCHANT EXAMPLE"))
-    return templates
+            merchant = (
+                row.get("merchant", "MERCHANT EXAMPLE").replace("fraud_", "").upper()[:22]
+                or "MERCHANT EXAMPLE"
+            )
+            try:
+                amt = float(row.get("amt") or 0.0)
+            except (TypeError, ValueError):
+                amt = 0.0
+            amt = amt if amt > 0.0 else 50.0
+            by_card.setdefault(cc_num, []).append((mcc, merchant, amt))
+    return list(by_card.values())
+
+
+def _split_rappen(total_r: int, weights: list[float]) -> list[int]:
+    """Split positive total_r across len(weights) positive parts summing exactly to total_r."""
+    n = len(weights)
+    if n == 1:
+        return [total_r]
+    min_part = 100 if total_r >= 100 * n else 1
+    remainder = total_r - min_part * n
+    w_sum = sum(weights)
+    if w_sum <= 0.0:
+        weights = [1.0] * n
+        w_sum = float(n)
+    parts: list[int] = []
+    cum_w = 0.0
+    prev = 0
+    for i, w in enumerate(weights):
+        cum_w += w
+        curr = remainder if i == n - 1 else round(remainder * cum_w / w_sum)
+        curr = max(prev, min(remainder, curr))
+        parts.append(min_part + (curr - prev))
+        prev = curr
+    return parts
 
 
 def _write_csv(path: Path, header: tuple[str, ...], rows: list[list[str]]) -> None:
@@ -93,10 +128,18 @@ def map_uci_credit_card(
     """Map real UCI Credit Card Clients accounts (+ optional Sparkov swipes) to 7 Swiss CSVs."""
     rng = random.Random(seed)
     end_year, end_month = (int(p) for p in end_ym.split("-"))
-    templates = _load_sparkov_templates(sparkov_csv)
+    cardholders = _load_sparkov_cardholders(sparkov_csv)
+    if cardholders:
+        rng.shuffle(cardholders)
 
     with uci_csv.open(encoding="utf-8") as f:
-        uci_rows = list(csv.DictReader(f))[:limit]
+        all_uci_rows = list(csv.DictReader(f))
+    if len(all_uci_rows) > limit:
+        idxs = list(range(len(all_uci_rows)))
+        rng.shuffle(idxs)
+        uci_rows = [all_uci_rows[i] for i in idxs[: max(0, limit)]]
+    else:
+        uci_rows = all_uci_rows
 
     out_dir.mkdir(parents=True, exist_ok=True)
     cust_rows: list[list[str]] = []
@@ -110,7 +153,8 @@ def map_uci_credit_card(
     bill_cols = ("BILL_AMT6", "BILL_AMT5", "BILL_AMT4", "BILL_AMT3", "BILL_AMT2", "BILL_AMT1")
     pay_amt_cols = ("PAY_AMT6", "PAY_AMT5", "PAY_AMT4", "PAY_AMT3", "PAY_AMT2", "PAY_AMT1")
 
-    for row in uci_rows:
+    for acct_idx, row in enumerate(uci_rows):
+        acct_profile = cardholders[acct_idx % len(cardholders)] if cardholders else None
         cust_id = _hex16(rng, "0D")
         acct_id = _hex16(rng, "04")
         card_hash = _hex16(rng, "15")
@@ -162,7 +206,9 @@ def map_uci_credit_card(
             p_stat = pay_statuses[m_idx]
             target_close_r = round(bills_chf[m_idx] * 100)
             pay_r = round(pays_chf[m_idx] * 100)
-            if p_stat <= -1:
+            if p_stat <= -2:
+                pay_char = "Z"
+            elif p_stat == -1:
                 pay_char = "B"
                 if opening_rappen > 0:
                     pay_r = max(pay_r, opening_rappen)
@@ -172,10 +218,26 @@ def map_uci_credit_card(
                 pay_char = "N" if pay_r == 0 else "1"
             history_chars.append(pay_char)
 
+            int_r = (
+                max(100, round(max(0, opening_rappen - pay_r) * 0.011))
+                if p_stat >= 0 and max(0, opening_rappen - pay_r) > 500
+                else 0
+            )
+            late_r = 3000 if p_stat >= 1 else 0
+            fee_int_rappen = int_r + late_r
+
+            # Compute and clamp credits_rappen BEFORE emitting 1080 payment transaction
             credits_rappen = pay_r
-            if pay_r > 0:
+            organic_r = max(0, target_close_r - opening_rappen + credits_rappen - fee_int_rappen)
+            debits_rappen = fee_int_rappen + organic_r
+            closing_rappen = opening_rappen + debits_rappen - credits_rappen
+            if closing_rappen < 0:
+                credits_rappen += closing_rappen
+                closing_rappen = 0
+
+            if credits_rappen > 0:
                 pay_date = min(period_end, period_start + dt.timedelta(days=rng.randint(5, 20)))
-                pay_chf = pay_r / 100.0
+                pay_chf = credits_rappen / 100.0
                 if pay_chf > highest_pay_chf:
                     highest_pay_chf = pay_chf
                     highest_pay_date = pay_date
@@ -187,10 +249,7 @@ def map_uci_credit_card(
                     "", "", "", "", "", "", "", "", "", "0",
                 ])
 
-            fee_int_rappen = 0
-            if p_stat >= 0 and max(0, opening_rappen - pay_r) > 500:
-                int_r = max(100, round(max(0, opening_rappen - pay_r) * 0.011))
-                fee_int_rappen += int_r
+            if int_r > 0:
                 int_chf = int_r / 100.0
                 txn_seq += 1
                 txn_rows.append([
@@ -200,9 +259,7 @@ def map_uci_credit_card(
                     "", "", "", "", "", "", "", "", "", "0",
                 ])
 
-            if p_stat >= 1:
-                late_r = 3000
-                fee_int_rappen += late_r
+            if late_r > 0:
                 txn_seq += 1
                 txn_rows.append([
                     f"{period_end.year}{txn_seq:012d}", acct_id, "1060",
@@ -211,28 +268,25 @@ def map_uci_credit_card(
                     "", "", "", "", "", "", "", "", "", "0",
                 ])
 
-            # Derive organic spend needed to match real UCI closing bill
-            organic_r = max(0, target_close_r - opening_rappen + credits_rappen - fee_int_rappen)
-            debits_rappen = fee_int_rappen + organic_r
-            closing_rappen = opening_rappen + debits_rappen - credits_rappen
-            if closing_rappen < 0:
-                credits_rappen += closing_rappen
-                closing_rappen = 0
-
-            # Decompose organic_r into realistic swipes (Sparkov templates when supplied)
+            # Decompose organic_r into realistic swipes (preserving assigned Sparkov cardholder)
             if organic_r > 0:
-                n_swipes = max(1, min(10, round(organic_r / 8000) + rng.randint(1, 4)))
-                raw_w = [rng.uniform(0.3, 2.0) for _ in range(n_swipes)]
-                w_sum = sum(raw_w)
-                parts = [max(100, round(organic_r * w / w_sum)) for w in raw_w]
-                diff = organic_r - sum(parts)
-                parts[-1] = max(100, parts[-1] + diff)
+                max_swipes = max(1, organic_r // 100)
+                n_swipes = min(
+                    max_swipes, max(1, min(10, round(organic_r / 8000) + rng.randint(1, 4)))
+                )
+                if acct_profile:
+                    chosen = [rng.choice(acct_profile) for _ in range(n_swipes)]
+                    raw_w = [max(0.01, amt) * rng.uniform(0.85, 1.15) for _, _, amt in chosen]
+                else:
+                    chosen = None
+                    raw_w = [rng.uniform(0.3, 2.0) for _ in range(n_swipes)]
+                parts = _split_rappen(organic_r, raw_w)
                 cycle_days = max(1, (period_end - period_start).days)
-                for p_rappen in parts:
+                for idx, p_rappen in enumerate(parts):
                     t_date = period_start + dt.timedelta(days=rng.randint(0, cycle_days))
                     p_date = min(period_end, t_date + dt.timedelta(days=rng.randint(0, 1)))
-                    if templates:
-                        mcc, m_name = rng.choice(templates)
+                    if chosen is not None:
+                        mcc, m_name, _ = chosen[idx]
                     else:
                         mcc = rng.choice(DEFAULT_MCCS)
                         m_name = rng.choice(MERCHANTS_BY_MCC.get(mcc, ("MERCHANT EXAMPLE",)))

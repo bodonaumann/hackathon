@@ -25,11 +25,12 @@ The canonical dataset mixes CHF and Rappen (1/100 CHF):
 
 ## [DATA-3] Denoising & Cycle Alignment
 
-- **Cycle alignment:** Aggregate transactions by statement periods (`period_start_date..period_end_date` from `account_statements.csv`), never raw calendar months, preventing partial edge-month distortion (e.g. half-populated start/end months).
-- **Reversal netting:** Separate reversal `txn_type_code`s (`1090`, `1100`, `1110`, `1120`, `1130`, `1150`, `1170`, `1180`) from organic spend; retain `reversal_rate` as its own signal.
-- **Pass-through separation:** Separate fees/interest (`1010`, `1020`, `1060`, `1070`) and payments (`1080`) from organic spend (`1030`, `1040`, `1140`, `1160`).
-- **Unknown codes & missingness:** Unknown `txn_type_code` or missing `mcc` never crash; map to explicit `UNKNOWN` bucket and report fraction in Data-Drift & Noise Diagnostic Report.
-- **Outlier protection:** Winsorize extreme single-transaction amounts using data-derived robust bounds (IQR / upper quantile) for aggregate spend features while recording `outlier_spike_flag` so genuine one-off whale events (tax/hospital) do not corrupt persona clustering.
+- **Multi-format Swiss ingestion:** UTF-8 BOM (`utf-8-sig`), auto-sniffed delimiter (`,`, `;`, `\t`), Swiss numeric parsing (apostrophe thousands, comma decimals), multi-format & DE/FR/IT month date parsing (fails loud on >2% parse errors), unique `account_id` enforcement, zip nested `sample/`/`__MACOSX/` filtering & 2 GiB uncompressed cap.
+- **Dynamic `txn_type_codes.csv` role resolution:** Derives `txn_role` and `txn_semantic` from the dataset's own `txn_type_codes.csv` (`type_group`, `debit_credit_code`, description keywords) with `TXN_ROLE_MAP`/`TXN_SEMANTIC_MAP` fallback — zero hardcoded issuer-only assumptions.
+- **Cycle alignment:** Aggregate transactions by `posting_date` (fallback `txn_date`) into deduplicated statement periods (`period_start_date..period_end_date`).
+- **True reversal netting & net payments:** Net `spend_reversal` amounts out of cycle/MCC spend (floored at 0) and compute `pay_ratio` from `payment - payment_reversal` (`1080 - 1090`), preventing merchant refunds from inflating payment ratios or gross spend.
+- **Currency & sign canonicalization:** Canonicalize `posting_amount` to magnitude + `posting_amount_signed` via `debit_credit_code`; compute FX share as `txn_currency != posting_currency` and split neighbor-country everyday EUR spend from long-haul/travel FX.
+- **Unknown codes, missingness & outliers:** Unknown `txn_type_code` or missing `mcc` map cleanly to `UNKNOWN`; Winsorize extreme single-txn amounts using data-derived log-IQR fence while excluding `whale_spike_flag` from GMM persona clustering.
 
 ---
 
@@ -57,13 +58,10 @@ Every account is classified along three orthogonal behavioral axes (plus soft pr
 
 ## [MODEL-2] Shift-Invariant Features & Adaptive Weighting
 
-- **No static contract leakage:** `fixed_payment_code`, `product`, `segment_code`, `branch_code`, `language_code`, `gender_code` are excluded from behavioral cluster fitting; they are emitted only in post-hoc segment profile cross-tabs.
-- **Scale invariance:** All features are ratios, shares, entropies, slopes, or dataset-relative quantiles/ranks; scaled per target dataset via RobustScaler + quantile clipping.
-- **Block-balanced adaptive weighting:** Features are partitioned into semantic blocks (`payment_discipline`, `credit_stress`, `spend_mix`, `channel_fx`, `trajectory`). Within each block, per-feature weights are derived automatically from the target dataset by combining:
-  - completeness (down-weights high-null columns),
-  - non-degeneracy (zeros out near-constant columns),
-  - robust clusterability / bootstrap stability (down-weights pure noise columns).
-  Block L2 norms are equalized so wide blocks (MCC shares) cannot drown narrow blocks (payment discipline).
+- **No static contract leakage:** `fixed_payment_code`, `product`, `segment_code`, `branch_code`, `language_code`, `gender_code`, `travel_insurance_flag`, `guarantee_type_code` are excluded from behavioral cluster fitting; emitted only in post-hoc segment profile cross-tabs.
+- **Scale & horizon invariance:** Disjoint MCC shares, log-relative spend (`spend_rel_log`), `spend_to_limit_ratio`, full DPD severity (`1..9`, `N`, `D`, `C`) with recency decay, total-window Theil-Sen slopes with short-history shrinkage, symmetric frequency velocity, and bounded `[-3.5, 3.5]` robust standardization (no post-clip re-inflation).
+- **Collinearity-penalized block-balanced adaptive weighting:** Derived unsupervised per target dataset across all 5 blocks (`payment_discipline`, `credit_stress`, `spend_mix`, `channel_fx`, `trajectory`) using min-support `>= 3` (preserves rare `<1%` delinquency flags), non-Gaussian/peer signal score, collinearity shrinkage (`|r| > 0.85`), and exact L2 block normalization (`Σw² = 1`). Wired into all 3 classification axes.
+- **BIC-selected gated persona discovery:** Axis B selects `k ∈ [2..7]` via GMM BIC (`75%` GMM + `25%` gated directional prior), maps discovered clusters independently with cosine threshold `>= 0.15` and feature-presence gates (allows empty canonical personas when absent, e.g., zero `AFFLUENT_TRAVEL_FX` on 0%-FX portfolios), subsampled `silhouette_score` (`<=5,000`), and MAD-based density outlier flagging.
 
 ---
 
@@ -106,5 +104,5 @@ Every model revision is scored blind (ground truth withheld from training/fittin
 
 ## [DEPLOY-1] Public Dashboard Deployment (Traefik on `hp04`)
 
-- `docker/docker-compose.dashboard.yml` + `docker/nginx.conf` serve `out/public_site/index.html` from a hardened read-only `nginx:1.27-alpine` container (`cap_drop: ALL`, CSP/nosniff/DENY headers, gzip) on `docker_discovery` with Traefik `Host(\`hackathon.naumann.cloud\`)` and ACME `mytlschallenge`.
-- Traefik's `--providers.docker.constraints` allowlist on `hp04` (`/home/cloud/docker/docker-compose.override.yml`) must include `Label(\`com.docker.compose.project\`,\`hackathon\`)` for public HTTPS routing.
+- `docker/docker-compose.dashboard.yml` + `docker/nginx.conf` serve `out/public_site/index.html` from a hardened read-only `nginxinc/nginx-unprivileged:1.27-alpine` container (`:8080`, `cap_drop: ALL`, zero `cap_add`, `/healthz` healthcheck, resource limits, log rotation, `=404` on unknown routes, CSP/nosniff/DENY/Permissions-Policy headers, gzip) on `docker_discovery` with Traefik `Host(\`hackathon.naumann.cloud\`)` and ACME `mytlschallenge`.
+- **Production data guard:** Public unauthenticated deployment is strictly for synthetic and public benchmark datasets; real issuer production runs require Traefik auth middleware and pseudonymized `account_id`s (or `--no-dashboard`).
