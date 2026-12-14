@@ -1190,3 +1190,29 @@ def test_edge_cases_and_thread_safety() -> None:
         FraudSurgeMonitor(ewma_lambda=0.0)
     with pytest.raises(ValueError):
         FraudSurgeMonitor(recovery_windows=0)
+
+
+def test_fraud_surge_monitor_reset_to_normal_clears_surge_and_window() -> None:
+    mon = FraudSurgeMonitor(window_s=300, recovery_windows=3)
+    mon.seed_baseline(_baseline_buckets(12, n_per_bucket=200, fraud_per_bucket=1))
+
+    # Push into SURGE
+    for step in range(4):
+        mon.evaluate_window(
+            ts_ms=_T0 + step * 30_000,
+            window_txns=100,
+            window_fraud_txns=15,
+            window_fraud_chf=4500.0,
+            signature_counts={"VELOCITY_BURST": 15},
+        )
+    assert mon.state == "SURGE"
+
+    normal = mon.reset_to_normal(ts_ms=_T0 + 150_000)
+    assert mon.state == "NORMAL"
+    assert normal.state == "NORMAL"
+    assert normal.window_fraud_txns == 0
+    assert normal.window_fraud_chf == 0.0
+    assert normal.cusum_stat == 0.0
+    assert normal.signature_counts == {}
+    assert normal.dominant_signature == ""
+

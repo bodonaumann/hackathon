@@ -262,7 +262,7 @@ def render_live_css() -> str:
   #panel-live:not(.live-enabled) { display: none !important; }
   #fraudSurgeBanner[hidden] { display: none !important; }
   .live-toolbar, .presenter-bar, #liveLockBtn, #jumpToLiveBtn, #liveTickerCard, #liveTip,
-  #liveTriggerFraudWaveBtn, #liveFraudMixSelect, .live-ticker-filters, #fraudSurgeFilterBtn { display: none !important; }
+  #liveTriggerFraudWaveBtn, #liveStopFraudWaveBtn, #liveFraudMixSelect, .live-ticker-filters, #fraudSurgeFilterBtn { display: none !important; }
 }
 """
 
@@ -322,6 +322,7 @@ def render_live_panel_html() -> str:
       <label for="liveFraudMixSelect">Fraud Mix:</label>
       <select id="liveFraudMixSelect">{fraud_mix_opts}</select>
       <button class="btn-outline btn-fraud-wave" id="liveTriggerFraudWaveBtn" type="button">Trigger Fraud Wave</button>
+      <button class="btn-outline" id="liveStopFraudWaveBtn" type="button">Disable Fraud Wave</button>
       <span class="presenter-status" id="liveControlStatus"></span>
     </div>
 
@@ -2131,6 +2132,35 @@ def render_live_js() -> str:
             setCtrlStatus(`Fraud wave triggered (${mix}, ${FRAUD_WAVE_DURATION_S}s, ${FRAUD_WAVE_INTENSITY}x)`, false);
           })
           .catch(err => setCtrlStatus("Fraud wave trigger failed: " + err.message, true));
+      });
+    }
+
+    const stopFraudWaveBtn = $("liveStopFraudWaveBtn");
+    if (stopFraudWaveBtn) {
+      stopFraudWaveBtn.addEventListener("click", () => {
+        const tok = getAdminToken() || (tokInput ? tokInput.value.trim() : "");
+        if (!tok) { setCtrlStatus("Admin token required", true); return; }
+        fetch("/api/control/fraud-wave/stop", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Admin-Token": tok },
+          body: JSON.stringify({})
+        })
+          .then(r => {
+            if (!r.ok) throw new Error("HTTP " + r.status);
+            return r.json();
+          })
+          .then(data => {
+            if (data && data.scenario) {
+              currentScenario = data.scenario;
+              if ($("liveScenarioTag")) $("liveScenarioTag").textContent = `scenario: ${data.scenario}`;
+              if ($("liveKpiScenario")) $("liveKpiScenario").textContent = data.scenario;
+              const scSel = $("liveScenarioSelect");
+              if (scSel && scSel.value !== data.scenario) scSel.value = data.scenario;
+            }
+            const cleared = Number((data && data.events_cancelled) || 0);
+            setCtrlStatus(`Fraud wave disabled (${cleared} queued events cleared)`, false);
+          })
+          .catch(err => setCtrlStatus("Fraud wave disable failed: " + err.message, true));
       });
     }
 

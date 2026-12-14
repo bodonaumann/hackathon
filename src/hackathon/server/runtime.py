@@ -605,6 +605,24 @@ class LiveRuntime:
             "events_queued": info["events_queued"],
         }
 
+    def stop_fraud_wave(self, *, now_ms: int | None = None) -> dict[str, Any]:
+        """Stop any active fraud wave, reset surge SPC to NORMAL, and notify SSE clients."""
+        eff_now = int(time.time() * 1000) if now_ms is None else now_ms
+        info = self.generator.stop_fraud_wave()
+        with self._lock:
+            self._scenario = str(info["scenario"])
+        normal_ev = self.fraud_surge_monitor.reset_to_normal(ts_ms=eff_now)
+        self.store.save_fraud_surge(normal_ev)
+        self._notify_safe(
+            {"kind": "fraud_surge", "data": normal_ev.to_dict()},
+            {"kind": "fraud_surge", "surge_id": normal_ev.surge_id},
+        )
+        return {
+            **info,
+            "fraud_surge_state": normal_ev.state,
+            "surge_id": normal_ev.surge_id,
+        }
+
     def switch_scenario(self, scenario: str) -> str:
         """Validate and switch active scenario across generator and runtime."""
         if scenario not in ALLOWED_SCENARIOS:

@@ -79,7 +79,12 @@ def test_canonical_constants() -> None:
     )
     assert ALLOWED_SEVERITIES == ("LOW", "MEDIUM", "HIGH", "CRITICAL")
     assert ALLOWED_BPMN_STATUSES == ("STARTED", "COMPLETED", "GATEWAY_TAKEN", "FAILED")
-    assert ALLOWED_CONTROL_ACTIONS == ("switch_scenario", "trigger_bpmn", "trigger_fraud_wave")
+    assert ALLOWED_CONTROL_ACTIONS == (
+        "switch_scenario",
+        "trigger_bpmn",
+        "trigger_fraud_wave",
+        "stop_fraud_wave",
+    )
     assert ALLOWED_CHANNELS == ("hackathon_events",)
     assert ALLOWED_FRAUD_SIGNATURES == (
         "CARD_TESTING_LADDER",

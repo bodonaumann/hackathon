@@ -428,6 +428,26 @@ class LiveEventGenerator:
                 "rate_per_sec": self._rate_per_sec,
             }
 
+    def stop_fraud_wave(self) -> dict[str, Any]:
+        """Thread-safely cancel any active injected or scenario fraud wave and return to baseline."""
+        with self._lock:
+            was_active = (self._wave_active_until_ms is not None) or (self._scenario == "fraud-wave")
+            cancelled = self._purge_queue_by_tag_locked("wave")
+            cancelled += self._purge_queue_by_tag_locked("scenario_wave")
+            self._wave_active_until_ms = None
+            self._wave_signature_mix = "mixed"
+            self._wave_intensity = 1.0
+            self._scenario_wave_until_ms = None
+            if self._scenario == "fraud-wave":
+                self._scenario = "baseline"
+                self._switch_count += 1
+                self._apply_scenario_regime("baseline")
+            return {
+                "was_active": was_active,
+                "events_cancelled": cancelled,
+                "scenario": self._scenario,
+            }
+
     def _record_truth_locked(
         self,
         event_id: str,
@@ -446,12 +466,14 @@ class LiveEventGenerator:
         while len(self._truth_labels) > _MAX_TRUTH_RING:
             self._truth_labels.popitem(last=False)
 
-    def _purge_queue_by_tag_locked(self, tag: str) -> None:
+    def _purge_queue_by_tag_locked(self, tag: str) -> int:
         if not self._pending_heap:
-            return
+            return 0
+        before = len(self._pending_heap)
         kept = [item for item in self._pending_heap if item[2].source_tag != tag]
         heapq.heapify(kept)
         self._pending_heap = kept
+        return before - len(kept)
 
     def _push_planned_locked(self, ev: _PlannedEvent) -> None:
         heapq.heappush(self._pending_heap, (ev.due_ts_ms, ev.order_seq, ev))

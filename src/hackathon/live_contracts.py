@@ -49,6 +49,7 @@ ALLOWED_CONTROL_ACTIONS: tuple[str, ...] = (
     "switch_scenario",
     "trigger_bpmn",
     "trigger_fraud_wave",
+    "stop_fraud_wave",
 )
 
 ALLOWED_CHANNELS: tuple[str, ...] = ("hackathon_events",)

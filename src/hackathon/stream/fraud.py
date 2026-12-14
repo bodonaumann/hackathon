@@ -1182,6 +1182,27 @@ class FraudSurgeMonitor:
         with self._lock:
             return self._build_event_locked(eff_ts)
 
+    def reset_to_normal(self, ts_ms: int | None = None) -> FraudSurgeEvent:
+        """Clear active surge rolling window and EWMA/CUSUM state back to NORMAL."""
+        eff_ts = int(time.time() * 1000) if ts_ms is None else int(ts_ms)
+        with self._lock:
+            self._rolling.clear()
+            self._rolling_txns = 0
+            self._rolling_fraud_txns = 0
+            self._rolling_fraud_chf = 0.0
+            self._rolling_sig_counts.clear()
+            self._ewma_rate = self._mu0
+            self._cusum_stat = 0.0
+            self._state = "NORMAL"
+            self._calm_streak = 0
+            self._last_rate = 0.0
+            self._last_window_txns = 0
+            self._last_window_fraud_txns = 0
+            self._last_window_fraud_chf = 0.0
+            self._last_sig_counts = {}
+            self._last_emit_ts_ms = eff_ts
+            return self._build_event_locked(eff_ts)
+
 
 __all__ = [
     "ALLOWED_FRAUD_SIGNATURES",

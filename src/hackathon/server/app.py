@@ -488,6 +488,24 @@ def create_app(
             }
         )
 
+    async def control_fraud_wave_stop_endpoint(request: Request) -> JSONResponse:
+        auth_err = _verify_token(request, "x-admin-token", rt.config.admin_token)
+        if auth_err is not None:
+            return auth_err
+
+        body = await _read_bounded_body(request, MAX_CONTROL_BODY_BYTES)
+        if isinstance(body, JSONResponse):
+            return body
+
+        info = rt.stop_fraud_wave()
+        return JSONResponse(
+            {
+                "status": "ok",
+                **info,
+                "server_ts_ms": int(time.time() * 1000),
+            }
+        )
+
     routes = [
         Route("/api/health", health_endpoint, methods=["GET"]),
         Route("/api/snapshot", snapshot_endpoint, methods=["GET"]),
@@ -497,6 +515,7 @@ def create_app(
         Route("/api/control/scenario", control_scenario_endpoint, methods=["POST"]),
         Route("/api/control/bpmn/trigger", control_bpmn_trigger_endpoint, methods=["POST"]),
         Route("/api/control/fraud-wave", control_fraud_wave_endpoint, methods=["POST"]),
+        Route("/api/control/fraud-wave/stop", control_fraud_wave_stop_endpoint, methods=["POST"]),
         Route("/internal/bpmn/{action}", internal_bpmn_endpoint, methods=["POST"]),
     ]
     app = Starlette(routes=routes, lifespan=lifespan)

@@ -1806,4 +1806,113 @@ def test_fraud_surge_triggers_flowable_and_local_fallback_coalesced() -> None:
     asyncio.run(_run())
 
 
+def test_control_fraud_wave_stop_auth_validation_and_immediate_normal_reset() -> None:
+    async def _run() -> None:
+        # Fail-closed when ADMIN_TOKEN unset
+        async with _running_client(config=_make_config(admin_token="")) as (client, _rt):
+            r = await client.post("/api/control/fraud-wave/stop", json={})
+            assert r.status_code == 403
+
+        async with _running_client(config=_make_config(sse_queue_size=256)) as (client, rt):
+            # Missing / invalid auth + oversized body
+            r_no_auth = await client.post("/api/control/fraud-wave/stop", json={})
+            assert r_no_auth.status_code == 401
+            r_bad_auth = await client.post(
+                "/api/control/fraud-wave/stop",
+                headers={"X-Admin-Token": "wrong-token"},
+                json={},
+            )
+            assert r_bad_auth.status_code == 403
+            r_big = await client.post(
+                "/api/control/fraud-wave/stop",
+                headers={"X-Admin-Token": ADMIN_SECRET, "Content-Type": "application/json"},
+                content=b'{"pad":"' + (b"x" * 2048) + b'"}',
+            )
+            assert r_big.status_code == 413
+
+            # Trigger fraud wave & push monitor into SURGE
+            trig = await client.post(
+                "/api/control/fraud-wave",
+                headers={"X-Admin-Token": ADMIN_SECRET},
+                json={"signature_mix": "mixed", "duration_s": 90, "intensity": 8.0},
+            )
+            assert trig.status_code == 200
+            assert trig.json()["events_queued"] > 0
+
+            b1 = [
+                ev
+                for idx in range(4)
+                for ev in _make_impossible_travel(f"ACC-STP1-{idx:03d}", BASE_TS_MS + idx * 1000, idx * 10)
+            ]
+            b2 = [
+                ev
+                for idx in range(6)
+                for ev in _make_impossible_travel(
+                    f"ACC-STP2-{idx:03d}", BASE_TS_MS + 30_000 + idx * 1000, idx * 10
+                )
+            ]
+            assert (
+                await client.post(
+                    "/api/ingest/events",
+                    headers={"X-Ingest-Token": INGEST_SECRET},
+                    json={"events": [e.to_dict() for e in b1]},
+                )
+            ).status_code == 200
+            assert (
+                await client.post(
+                    "/api/ingest/events",
+                    headers={"X-Ingest-Token": INGEST_SECRET},
+                    json={"events": [e.to_dict() for e in b2]},
+                )
+            ).status_code == 200
+            assert rt.fraud_surge_monitor.state == "SURGE"
+
+            # Stop fraud wave -> clears wave queue, resets monitor to NORMAL, emits SSE fraud_surge
+            app = rt._test_app  # type: ignore[attr-defined]
+            async with _open_asgi_sse(app, "/api/stream?dim=ALL") as (status, _hdrs, lines):
+                assert status == 200
+                assert (await _read_sse_events(lines, 1))[0]["event"] == "hello"
+
+                stop_resp = await client.post(
+                    "/api/control/fraud-wave/stop",
+                    headers={"X-Admin-Token": ADMIN_SECRET},
+                    json={},
+                )
+                assert stop_resp.status_code == 200
+                body = stop_resp.json()
+                assert body["status"] == "ok"
+                assert body["was_active"] is True
+                assert body["events_cancelled"] > 0
+                assert body["fraud_surge_state"] == "NORMAL"
+                assert body["scenario"] == "baseline"
+
+                assert rt.fraud_surge_monitor.state == "NORMAL"
+                health = (await client.get("/api/health")).json()
+                assert health["fraud_surge_state"] == "NORMAL"
+                snap = (await client.get("/api/snapshot")).json()
+                assert snap["fraud_surge"]["state"] == "NORMAL"
+
+                seen_normal_sse = False
+                for _ in range(40):
+                    try:
+                        evts = await _read_sse_events(lines, 1, timeout_s=0.5)
+                    except TimeoutError:
+                        break
+                    for frame in evts:
+                        data = frame["data"]
+                        if (
+                            frame["event"] == "fraud_surge"
+                            and isinstance(data, dict)
+                            and data.get("state") == "NORMAL"
+                        ):
+                            seen_normal_sse = True
+                            break
+                    if seen_normal_sse:
+                        break
+                assert seen_normal_sse, "Expected fraud_surge NORMAL SSE event after stop"
+
+    asyncio.run(_run())
+
+
+
 

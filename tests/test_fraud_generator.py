@@ -709,3 +709,38 @@ def test_zero_accidental_impossible_travel_collisions_in_benign_live_traffic() -
         assert not cols, f"Accidental benign IMPOSSIBLE_TRAVEL collisions in {sc}: {cols[:5]}"
 
 
+def test_stop_fraud_wave_cancels_queued_wave_and_exits_fraud_wave_scenario() -> None:
+    gen = LiveEventGenerator(
+        seed=2026, scenario="baseline", rate_per_sec=10.0, accounts=60, start_ts_ms=START_TS_MS
+    )
+    info = gen.inject_fraud_wave(signature_mix="mixed", duration_s=90, intensity=8.0, now_ms=START_TS_MS)
+    assert info["events_queued"] > 0
+
+    stopped = gen.stop_fraud_wave()
+    assert stopped["was_active"] is True
+    assert stopped["events_cancelled"] == info["events_queued"]
+    assert stopped["scenario"] == "baseline"
+
+    # Subsequent batches stay at baseline endemic level (no wave flood)
+    post = gen.next_batch(120)
+    labels = gen.last_truth_labels()
+    wave_fraud = [e for e in post if labels[e.event_id]["is_fraud_truth"]]
+    assert len(wave_fraud) < 10
+
+    # Idempotent when no wave is active
+    stopped_again = gen.stop_fraud_wave()
+    assert stopped_again["was_active"] is False
+    assert stopped_again["events_cancelled"] == 0
+    assert stopped_again["scenario"] == "baseline"
+
+    # Also stops continuous fraud-wave scenario and reverts scenario to baseline
+    gen.switch_scenario("fraud-wave")
+    assert gen.scenario == "fraud-wave"
+    stopped_sc = gen.stop_fraud_wave()
+    assert stopped_sc["was_active"] is True
+    assert stopped_sc["events_cancelled"] > 0
+    assert stopped_sc["scenario"] == "baseline"
+    assert gen.scenario == "baseline"
+
+
+

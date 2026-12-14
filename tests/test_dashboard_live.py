@@ -344,6 +344,8 @@ def test_fraud_kpi_card_and_presenter_wave_controls(rendered_html: str) -> None:
     assert 'id="liveFraudMixSelect"' in presenter_html
     assert 'id="liveTriggerFraudWaveBtn"' in presenter_html
     assert "Trigger Fraud Wave" in presenter_html
+    assert 'id="liveStopFraudWaveBtn"' in presenter_html
+    assert "Disable Fraud Wave" in presenter_html
     assert 'value="fraud-wave"' in presenter_html
 
     mix_match = re.search(
@@ -357,8 +359,9 @@ def test_fraud_kpi_card_and_presenter_wave_controls(rendered_html: str) -> None:
     for sig in ALLOWED_FRAUD_SIGNATURES:
         assert f'value="{sig}"' in mix_body, f"Missing signature option {sig} in #liveFraudMixSelect"
 
-    # Wire call to POST /api/control/fraud-wave
+    # Wire call to POST /api/control/fraud-wave and POST /api/control/fraud-wave/stop
     assert "/api/control/fraud-wave" in rendered_html
+    assert "/api/control/fraud-wave/stop" in rendered_html
     assert "signature_mix" in rendered_html
     assert "duration_s" in rendered_html
     assert "intensity" in rendered_html
@@ -414,6 +417,7 @@ def test_ticker_filter_pills_and_print_hides_fraud_controls(rendered_html: str) 
     assert print_idx != -1
     print_section = rendered_html[print_idx:]
     assert "#liveTriggerFraudWaveBtn" in print_section
+    assert "#liveStopFraudWaveBtn" in print_section
     assert "#liveFraudMixSelect" in print_section
     assert ".live-ticker-filters" in print_section
     assert "#fraudSurgeFilterBtn" in print_section
