@@ -141,9 +141,24 @@ Every model revision is scored blind (ground truth withheld from training/fittin
 
 - *TBD (Wave 1).*
 
-## [BPMN-1] Executable BPMN Alert Triage Engine (`SpiffWorkflow`)
+## [BPMN-1] Flowable 7.x BPMN 2.0 Control Plane (`portfolioMonitor`)
 
-- *TBD (Wave 1).*
+- **Process definition (`workflows/portfolio_monitor.bpmn20.xml`):** Standard Flowable 7.x BPMN 2.0 XML (`process id="portfolioMonitor" isExecutable="true"`, `xmlns:flowable="http://flowable.org/bpmn"`) orchestrating the **control plane** only (triggered on timer, JSD drift spike, or admin scenario switch — NEVER per raw transaction).
+- **Zero-Java built-in HTTP service tasks (`flowable:type="http"`):**
+  1. `startMonitor` → `gather_window` (`POST ${apiBaseUrl}/internal/bpmn/gather`)
+  2. `validate_and_drift` (`POST ${apiBaseUrl}/internal/bpmn/validate_drift`, `responseVariableName=validateDriftResult`, `saveResponseVariableAsJson=true`, `end` executionListener projecting `driftSpike`)
+  3. `reclassify_portfolio` (`POST ${apiBaseUrl}/internal/bpmn/reclassify`, `responseVariableName=reclassifyResult`, `saveResponseVariableAsJson=true`, `end` executionListener projecting `newAlertCount`)
+  4. `alert_or_drift_gate` (`exclusiveGateway`, `default="flow_normal"`, Flowable JUEL alert flow `flow_alert`: `${driftSpike == true || newAlertCount > 0}`):
+     - Default normal branch (`flow_normal`): `publish_snapshot` (`POST ${apiBaseUrl}/internal/bpmn/publish_snapshot`) → `endNormal`
+     - Alert branch (`flow_alert`): `triage_alerts` (`POST ${apiBaseUrl}/internal/bpmn/triage_alerts`) → `endAlert`
+  - Every HTTP task sends `Content-Type: application/json` and `X-Internal-Bpmn-Token: ${internalToken}`, passes `{"processInstanceId":"${execution.processInstanceId}","scenario":"${scenario}","trigger":"${trigger}"}`, and uses operational timeout `15000` ms (`DEFAULT_TIMEOUT_S = 15.0`).
+- **Flowable REST client (`src/hackathon/workflow/flowable_client.py`):** Async `httpx.AsyncClient` wrapper (`FlowableClient`) exposing `health()`, idempotent `deploy_process()` (`enableDuplicateFiltering=true`, `deploymentName="hackathon-portfolio-monitor"`), `start_process()` (typed Flowable variables array returning `processInstanceId`), and `get_process_trace()` (ordered `historic-activity-instances`), raising sanitized `FlowableError` with zero secret leakage.
+- **Pure Python task handlers (`src/hackathon/workflow/handlers.py`):** `BpmnTaskHandlers` + `BpmnRuntimeDelegate` / `BpmnCallbackDelegate` back all 5 `/internal/bpmn/*` endpoints, emit ordered `BpmnStateEvent` records (`STARTED`, `COMPLETED`, `GATEWAY_TAKEN`, `FAILED`) with secret-key stripping, and enforce deterministic banking action triage (`ALERT_ACTION_MAP`, `map_alert_action`, `triage_alert_cases`):
+  - `HIDDEN_RISK` / `REVOLVER` → `"Credit Limit & Direct-Debit Review"`
+  - `EMERGING_STRESS` → `"Early-Warning Outreach"`
+  - `SILENT_ATTRITION` → `"Retention Offer"`
+  - `DRIFT_SPIKE` → `"Portfolio Risk Committee Escalation"`
+- **Ponytail upgrade path:** Synchronous HTTP service tasks assume ~10–30 s callback completion (`# ponytail:` ceiling); long-running ML jobs upgrade to Flowable `external-worker` tasks (`flowable:type="external-worker"`) without BPMN graph or PostgreSQL schema changes.
 
 ## [API-1] Live Starlette API, SSE Hub & Control Plane
 

@@ -1,0 +1,185 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Flowable 7.x BPMN 2.0 Control Plane Process: portfolioMonitor
+  Control-plane only (NEVER invoked per raw transaction).
+  Uses built-in Flowable HTTP service tasks (flowable:type="http") — zero custom Java.
+  # ponytail: Synchronous HTTP service tasks assume control-plane callbacks finish within
+  # ~10-30s (requestTimeout=15000 ms). Upgrade path for long-running ML jobs: switch task
+  # attribute to flowable:type="external-worker" + flowable:topic="..." with zero BPMN
+  # graph or PostgreSQL schema changes.
+-->
+<definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL"
+             xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+             xmlns:flowable="http://flowable.org/bpmn"
+             typeLanguage="http://www.w3.org/2001/XMLSchema"
+             expressionLanguage="http://www.w3.org/1999/XPath"
+             targetNamespace="http://hackathon.naumann.cloud/bpmn">
+
+  <process id="portfolioMonitor" name="Portfolio Monitor Control Plane" isExecutable="true">
+
+    <startEvent id="startMonitor" name="Start Portfolio Monitor"/>
+
+    <sequenceFlow id="flow_start_gather" sourceRef="startMonitor" targetRef="gather_window"/>
+
+    <serviceTask id="gather_window" name="Gather Rolling Window" flowable:type="http">
+      <extensionElements>
+        <flowable:field name="requestMethod">
+          <flowable:string><![CDATA[POST]]></flowable:string>
+        </flowable:field>
+        <flowable:field name="requestUrl">
+          <flowable:expression><![CDATA[${apiBaseUrl}/internal/bpmn/gather]]></flowable:expression>
+        </flowable:field>
+        <flowable:field name="requestHeaders">
+          <flowable:expression><![CDATA[Content-Type: application/json
+X-Internal-Bpmn-Token: ${internalToken}]]></flowable:expression>
+        </flowable:field>
+        <flowable:field name="requestBody">
+          <flowable:expression><![CDATA[{"processInstanceId":"${execution.processInstanceId}","scenario":"${scenario}","trigger":"${trigger}"}]]></flowable:expression>
+        </flowable:field>
+        <flowable:field name="requestTimeout">
+          <flowable:string><![CDATA[15000]]></flowable:string>
+        </flowable:field>
+        <flowable:field name="saveResponseVariableAsJson">
+          <flowable:string><![CDATA[true]]></flowable:string>
+        </flowable:field>
+        <flowable:field name="responseVariableName">
+          <flowable:string><![CDATA[gatherResult]]></flowable:string>
+        </flowable:field>
+      </extensionElements>
+    </serviceTask>
+
+    <sequenceFlow id="flow_gather_validate" sourceRef="gather_window" targetRef="validate_and_drift"/>
+
+    <serviceTask id="validate_and_drift" name="Validate &amp; Detect Drift" flowable:type="http">
+      <extensionElements>
+        <flowable:field name="requestMethod">
+          <flowable:string><![CDATA[POST]]></flowable:string>
+        </flowable:field>
+        <flowable:field name="requestUrl">
+          <flowable:expression><![CDATA[${apiBaseUrl}/internal/bpmn/validate_drift]]></flowable:expression>
+        </flowable:field>
+        <flowable:field name="requestHeaders">
+          <flowable:expression><![CDATA[Content-Type: application/json
+X-Internal-Bpmn-Token: ${internalToken}]]></flowable:expression>
+        </flowable:field>
+        <flowable:field name="requestBody">
+          <flowable:expression><![CDATA[{"processInstanceId":"${execution.processInstanceId}","scenario":"${scenario}","trigger":"${trigger}"}]]></flowable:expression>
+        </flowable:field>
+        <flowable:field name="requestTimeout">
+          <flowable:string><![CDATA[15000]]></flowable:string>
+        </flowable:field>
+        <flowable:field name="saveResponseVariableAsJson">
+          <flowable:string><![CDATA[true]]></flowable:string>
+        </flowable:field>
+        <flowable:field name="responseVariableName">
+          <flowable:string><![CDATA[validateDriftResult]]></flowable:string>
+        </flowable:field>
+        <flowable:executionListener event="end" expression="${execution.setVariable('driftSpike', validateDriftResult.path('driftSpike').asBoolean(false))}"/>
+      </extensionElements>
+    </serviceTask>
+
+    <sequenceFlow id="flow_validate_reclassify" sourceRef="validate_and_drift" targetRef="reclassify_portfolio"/>
+
+    <serviceTask id="reclassify_portfolio" name="Reclassify Portfolio" flowable:type="http">
+      <extensionElements>
+        <flowable:field name="requestMethod">
+          <flowable:string><![CDATA[POST]]></flowable:string>
+        </flowable:field>
+        <flowable:field name="requestUrl">
+          <flowable:expression><![CDATA[${apiBaseUrl}/internal/bpmn/reclassify]]></flowable:expression>
+        </flowable:field>
+        <flowable:field name="requestHeaders">
+          <flowable:expression><![CDATA[Content-Type: application/json
+X-Internal-Bpmn-Token: ${internalToken}]]></flowable:expression>
+        </flowable:field>
+        <flowable:field name="requestBody">
+          <flowable:expression><![CDATA[{"processInstanceId":"${execution.processInstanceId}","scenario":"${scenario}","trigger":"${trigger}"}]]></flowable:expression>
+        </flowable:field>
+        <flowable:field name="requestTimeout">
+          <flowable:string><![CDATA[15000]]></flowable:string>
+        </flowable:field>
+        <flowable:field name="saveResponseVariableAsJson">
+          <flowable:string><![CDATA[true]]></flowable:string>
+        </flowable:field>
+        <flowable:field name="responseVariableName">
+          <flowable:string><![CDATA[reclassifyResult]]></flowable:string>
+        </flowable:field>
+        <flowable:executionListener event="end" expression="${execution.setVariable('newAlertCount', reclassifyResult.path('newAlertCount').asInt(0))}"/>
+      </extensionElements>
+    </serviceTask>
+
+    <sequenceFlow id="flow_reclassify_gate" sourceRef="reclassify_portfolio" targetRef="alert_or_drift_gate"/>
+
+    <exclusiveGateway id="alert_or_drift_gate" name="Alert or Drift Spike?" default="flow_normal"/>
+
+    <sequenceFlow id="flow_normal" name="Normal" sourceRef="alert_or_drift_gate" targetRef="publish_snapshot"/>
+
+    <sequenceFlow id="flow_alert" name="Alert or Drift" sourceRef="alert_or_drift_gate" targetRef="triage_alerts">
+      <conditionExpression xsi:type="tFormalExpression"><![CDATA[${driftSpike == true || newAlertCount > 0}]]></conditionExpression>
+    </sequenceFlow>
+
+    <serviceTask id="publish_snapshot" name="Publish Snapshot" flowable:type="http">
+      <extensionElements>
+        <flowable:field name="requestMethod">
+          <flowable:string><![CDATA[POST]]></flowable:string>
+        </flowable:field>
+        <flowable:field name="requestUrl">
+          <flowable:expression><![CDATA[${apiBaseUrl}/internal/bpmn/publish_snapshot]]></flowable:expression>
+        </flowable:field>
+        <flowable:field name="requestHeaders">
+          <flowable:expression><![CDATA[Content-Type: application/json
+X-Internal-Bpmn-Token: ${internalToken}]]></flowable:expression>
+        </flowable:field>
+        <flowable:field name="requestBody">
+          <flowable:expression><![CDATA[{"processInstanceId":"${execution.processInstanceId}","scenario":"${scenario}","trigger":"${trigger}"}]]></flowable:expression>
+        </flowable:field>
+        <flowable:field name="requestTimeout">
+          <flowable:string><![CDATA[15000]]></flowable:string>
+        </flowable:field>
+        <flowable:field name="saveResponseVariableAsJson">
+          <flowable:string><![CDATA[true]]></flowable:string>
+        </flowable:field>
+        <flowable:field name="responseVariableName">
+          <flowable:string><![CDATA[publishSnapshotResult]]></flowable:string>
+        </flowable:field>
+      </extensionElements>
+    </serviceTask>
+
+    <sequenceFlow id="flow_publish_end" sourceRef="publish_snapshot" targetRef="endNormal"/>
+
+    <endEvent id="endNormal" name="Monitor Complete (Normal)"/>
+
+    <serviceTask id="triage_alerts" name="Triage Alerts" flowable:type="http">
+      <extensionElements>
+        <flowable:field name="requestMethod">
+          <flowable:string><![CDATA[POST]]></flowable:string>
+        </flowable:field>
+        <flowable:field name="requestUrl">
+          <flowable:expression><![CDATA[${apiBaseUrl}/internal/bpmn/triage_alerts]]></flowable:expression>
+        </flowable:field>
+        <flowable:field name="requestHeaders">
+          <flowable:expression><![CDATA[Content-Type: application/json
+X-Internal-Bpmn-Token: ${internalToken}]]></flowable:expression>
+        </flowable:field>
+        <flowable:field name="requestBody">
+          <flowable:expression><![CDATA[{"processInstanceId":"${execution.processInstanceId}","scenario":"${scenario}","trigger":"${trigger}"}]]></flowable:expression>
+        </flowable:field>
+        <flowable:field name="requestTimeout">
+          <flowable:string><![CDATA[15000]]></flowable:string>
+        </flowable:field>
+        <flowable:field name="saveResponseVariableAsJson">
+          <flowable:string><![CDATA[true]]></flowable:string>
+        </flowable:field>
+        <flowable:field name="responseVariableName">
+          <flowable:string><![CDATA[triageAlertsResult]]></flowable:string>
+        </flowable:field>
+      </extensionElements>
+    </serviceTask>
+
+    <sequenceFlow id="flow_triage_end" sourceRef="triage_alerts" targetRef="endAlert"/>
+
+    <endEvent id="endAlert" name="Monitor Complete (Alert Triaged)"/>
+
+  </process>
+
+</definitions>
