@@ -103,14 +103,15 @@ def render_live_css() -> str:
 }
 .fraud-surge-banner[hidden] { display: none !important; }
 .fraud-surge-banner[data-state="ELEVATED"] {
-  background: linear-gradient(135deg, rgba(251,191,36,.16), rgba(251,191,36,.05));
+  background: linear-gradient(135deg, rgba(251,191,36,.18), rgba(251,191,36,.06)), var(--surface);
   border-color: var(--warn);
 }
 .fraud-surge-banner[data-state="SURGE"] {
-  background: linear-gradient(135deg, rgba(220,38,38,.22), rgba(220,38,38,.08));
+  background: linear-gradient(135deg, rgba(220,38,38,.24), rgba(220,38,38,.10)), var(--surface);
   border-color: #dc2626;
   animation: fraudBannerPulse 1.6s ease-in-out infinite;
 }
+.fraud-surge-actions { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .fraud-surge-main { display: flex; flex-direction: column; gap: 6px; min-width: 240px; flex: 1; }
 .fraud-surge-headline { font-size: 13.5px; font-weight: 800; color: var(--text); }
 .fraud-surge-banner[data-state="SURGE"] .fraud-surge-headline { color: #fca5a5; }
@@ -123,10 +124,11 @@ def render_live_css() -> str:
 }
 [data-theme="light"] .fraud-sig-chip { color: #991b1b; background: rgba(220,38,38,.10); }
 
+#liveKpiFraud .label { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
 .fraud-state-badge {
-  display: inline-block; margin-left: 6px; padding: 1px 6px; border-radius: 999px;
+  display: inline-block; padding: 1px 6px; border-radius: 999px;
   font-size: 10px; font-weight: 800; background: var(--ok-bg); color: var(--ok);
-  border: 1px solid var(--ok-border);
+  border: 1px solid var(--ok-border); white-space: nowrap;
 }
 #liveKpiFraud[data-state="ELEVATED"] { border-top-color: var(--warn); }
 #liveKpiFraud[data-state="ELEVATED"] .fraud-state-badge {
@@ -141,6 +143,15 @@ def render_live_css() -> str:
 .btn-fraud-wave { border-color: rgba(220,38,38,.7); color: #f87171; }
 [data-theme="light"] .btn-fraud-wave { color: #b91c1c; }
 .btn-fraud-wave:hover { border-color: #dc2626; background: rgba(220,38,38,.12); }
+.btn-stop-wave.is-active { border-color: var(--ok-border); color: var(--ok); background: var(--ok-bg); font-weight: 700; }
+.wave-status-pill {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 3px 8px; border-radius: 999px; font-size: 11px; font-weight: 700;
+  background: rgba(220,38,38,.18); border: 1px solid rgba(220,38,38,.55); color: #fca5a5;
+  white-space: nowrap;
+}
+[data-theme="light"] .wave-status-pill { color: #991b1b; background: rgba(220,38,38,.10); }
+.wave-status-pill[hidden] { display: none !important; }
 
 .live-ticker-filters { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
 .ticker-filter-btn { font-size: 11.5px; padding: 4px 10px; }
@@ -173,22 +184,45 @@ def render_live_css() -> str:
 }
 
 .live-lock-btn {
+  display: inline-flex; align-items: center; gap: 6px;
   background: var(--surface2); color: var(--muted); border: 1px solid var(--border);
   padding: 5px 10px; border-radius: 8px; font-size: 12px; font-weight: 600; cursor: pointer;
 }
 .live-lock-btn:hover { color: var(--text); border-color: var(--accent); }
+.live-lock-btn.unlocked { color: var(--ok); border-color: var(--ok-border); background: var(--ok-bg); }
 
 .presenter-bar {
-  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 10px 12px;
   background: var(--surface); border: 1px solid var(--border); border-left: 3px solid var(--warn);
   border-radius: 10px; padding: 10px 14px; margin-bottom: 16px; font-size: 12px;
 }
 .presenter-bar[hidden] { display: none; }
+.presenter-group {
+  display: inline-flex; flex-wrap: nowrap; align-items: center; gap: 6px;
+  padding-right: 10px; border-right: 1px solid var(--border);
+}
+.presenter-group:last-of-type { border-right: none; padding-right: 0; }
+.presenter-group label { white-space: nowrap; color: var(--muted); font-weight: 600; }
 .presenter-bar input, .presenter-bar select {
   background: var(--surface2); color: var(--text); border: 1px solid var(--border);
   padding: 5px 9px; border-radius: 7px; font-size: 12px;
 }
 .presenter-status { font-size: 11.5px; color: var(--muted); margin-left: auto; }
+
+.chart-legend {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 12px;
+  font-size: 11px; color: var(--muted); margin: 2px 0 8px;
+}
+.chart-legend-item { display: inline-flex; align-items: center; gap: 5px; }
+.chart-swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; }
+.chart-swatch-line { display: inline-block; width: 14px; height: 0; border-top: 2px dashed #dc2626; }
+.chart-swatch-curve { display: inline-block; width: 14px; height: 0; border-top: 2px solid #ef4444; }
+.chart-swatch-diamond {
+  display: inline-block; width: 8px; height: 8px; background: #dc2626;
+  border: 1px solid #fff; transform: rotate(45deg);
+}
+#liveTickerCard { scroll-margin-top: 150px; }
+.live-alert-action { font-weight: 700; color: var(--text); font-size: 11.5px; margin-top: 2px; }
 
 .live-kpi-grid {
   display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
@@ -262,7 +296,7 @@ def render_live_css() -> str:
   #panel-live:not(.live-enabled) { display: none !important; }
   #fraudSurgeBanner[hidden] { display: none !important; }
   .live-toolbar, .presenter-bar, #liveLockBtn, #jumpToLiveBtn, #liveTickerCard, #liveTip,
-  #liveTriggerFraudWaveBtn, #liveStopFraudWaveBtn, #liveFraudMixSelect, .live-ticker-filters, #fraudSurgeFilterBtn { display: none !important; }
+  #liveTriggerFraudWaveBtn, #liveStopFraudWaveBtn, #fraudSurgeStopBtn, #liveFraudMixSelect, .live-ticker-filters, #fraudSurgeFilterBtn { display: none !important; }
 }
 """
 
@@ -285,7 +319,7 @@ def render_live_panel_html() -> str:
     )
     fraud_mix_opts = '<option value="mixed">Mixed (All 7 Signatures)</option>' + "".join(
         f'<option value="{html_lib.escape(sig)}">'
-        f"{html_lib.escape(FRAUD_SIGNATURE_LABELS.get(sig, sig))} ({html_lib.escape(sig)})"
+        f"{html_lib.escape(FRAUD_SIGNATURE_LABELS.get(sig, sig))}"
         f"</option>"
         for sig in ALLOWED_FRAUD_SIGNATURES
     )
@@ -296,7 +330,10 @@ def render_live_panel_html() -> str:
       <div class="fraud-surge-headline" id="fraudSurgeHeadline"></div>
       <div class="fraud-surge-chips" id="fraudSurgeChips"></div>
     </div>
-    <button class="btn-outline" id="fraudSurgeFilterBtn" type="button">Filter Fraud Feed</button>
+    <div class="fraud-surge-actions">
+      <button class="btn-outline" id="fraudSurgeFilterBtn" type="button">Filter Fraud Feed</button>
+      <button class="btn-outline btn-stop-wave" id="fraudSurgeStopBtn" type="button" hidden>Stop Wave</button>
+    </div>
   </div>
 
   <!-- ==================== TAB 4: LIVE MONITOR (FEATURE-GATED) ==================== -->
@@ -307,22 +344,29 @@ def render_live_panel_html() -> str:
         <span class="shift-tag mono" id="liveWatermarkTag">watermark: 0</span>
         <span class="shift-tag" id="liveScenarioTag">scenario: baseline</span>
       </div>
-      <button class="live-lock-btn" id="liveLockBtn" type="button" aria-expanded="false" title="Presenter Controls">&#128274; Presenter</button>
+      <button class="live-lock-btn" id="liveLockBtn" type="button" aria-expanded="false" title="Presenter Controls"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="3" y="7" width="10" height="7" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></svg><span id="liveLockBtnLabel">Presenter</span></button>
     </div>
 
     <div class="presenter-bar" id="presenterBar" hidden>
-      <label for="liveAdminToken">Admin Token:</label>
-      <input id="liveAdminToken" type="password" autocomplete="off" placeholder="sessionStorage only" />
-      <button class="btn-outline" id="liveSaveTokenBtn" type="button">Unlock</button>
-      <button class="btn-outline" id="liveClearTokenBtn" type="button">Lock</button>
-      <label for="liveScenarioSelect">Scenario:</label>
-      <select id="liveScenarioSelect">{scenario_opts}</select>
-      <button class="btn-outline" id="liveSwitchScenarioBtn" type="button">Switch Scenario</button>
-      <button class="btn-outline" id="liveTriggerBpmnBtn" type="button">Trigger BPMN</button>
-      <label for="liveFraudMixSelect">Fraud Mix:</label>
-      <select id="liveFraudMixSelect">{fraud_mix_opts}</select>
-      <button class="btn-outline btn-fraud-wave" id="liveTriggerFraudWaveBtn" type="button">Trigger Fraud Wave</button>
-      <button class="btn-outline" id="liveStopFraudWaveBtn" type="button">Disable Fraud Wave</button>
+      <span class="presenter-group">
+        <label for="liveAdminToken">Admin Token:</label>
+        <input id="liveAdminToken" type="password" autocomplete="off" placeholder="sessionStorage only" />
+        <button class="btn-outline" id="liveSaveTokenBtn" type="button">Unlock</button>
+        <button class="btn-outline" id="liveClearTokenBtn" type="button">Lock</button>
+      </span>
+      <span class="presenter-group">
+        <label for="liveScenarioSelect">Scenario:</label>
+        <select id="liveScenarioSelect">{scenario_opts}</select>
+        <button class="btn-outline" id="liveSwitchScenarioBtn" type="button">Switch</button>
+        <button class="btn-outline" id="liveTriggerBpmnBtn" type="button">Trigger BPMN</button>
+      </span>
+      <span class="presenter-group">
+        <label for="liveFraudMixSelect">Fraud Mix:</label>
+        <select id="liveFraudMixSelect">{fraud_mix_opts}</select>
+        <button class="btn-outline btn-fraud-wave" id="liveTriggerFraudWaveBtn" type="button">Trigger Fraud Wave</button>
+        <button class="btn-outline btn-stop-wave" id="liveStopFraudWaveBtn" type="button">Disable Fraud Wave</button>
+        <span class="wave-status-pill" id="liveWaveStatusPill" hidden></span>
+      </span>
       <span class="presenter-status" id="liveControlStatus"></span>
     </div>
 
@@ -363,7 +407,7 @@ def render_live_panel_html() -> str:
       <div class="card-head">
         <div>
           <h2>Continuous Semantic Zoom Timeline</h2>
-          <div class="hint">Wheel / pinch to zoom (10s &harr; 12m), drag to pan &middot; Zooming into the live edge (&le;2m) auto-attaches SSE</div>
+          <div class="hint">Wheel / pinch to zoom (10s &harr; 12m), drag to pan &middot; Zooming into the live edge (&le;2m) auto-attaches SSE &middot; Hover bars or red diamonds for details</div>
         </div>
         <span class="shift-tag mono" id="liveWindowLabel">60s &middot; 1s</span>
       </div>
@@ -380,6 +424,15 @@ def render_live_panel_html() -> str:
           <input type="range" id="liveZoomSlider" min="0" max="1000" value="175" aria-label="Continuous log-scale time window zoom" />
         </div>
         <button class="btn-outline live-jump-btn" id="jumpToLiveBtn" type="button">Jump to Live</button>
+      </div>
+      <div class="chart-legend" id="liveChartLegend">
+        <span class="chart-legend-item"><span class="chart-swatch" style="background:var(--accent)"></span>Spend (CHF)</span>
+        <span class="chart-legend-item"><span class="chart-swatch" style="background:var(--warn)"></span>FX</span>
+        <span class="chart-legend-item"><span class="chart-swatch" style="background:var(--danger)"></span>Credit Stress</span>
+        <span class="chart-legend-item"><span class="chart-swatch" style="background:#dc2626"></span>Flagged Fraud CHF</span>
+        <span class="chart-legend-item"><span class="chart-swatch-curve"></span>Smoothed Fraud %</span>
+        <span class="chart-legend-item"><span class="chart-swatch-line"></span>Usual Fraud Ceiling (UCL)</span>
+        <span class="chart-legend-item"><span class="chart-swatch-diamond"></span>Fraud Signature</span>
       </div>
       <div class="live-canvas-wrap">
         <canvas id="liveCanvas"></canvas>
@@ -551,6 +604,8 @@ def render_live_js() -> str:
   let seriesBaselineFraudRate = null;
   let seriesUclWarn = null;
   let seriesUclCrit = null;
+  let activeWaveUntilMs = null;
+  let ctrlStatusTimer = null;
 
   const liveRing = [];
   let historyPoints = [];
@@ -580,14 +635,55 @@ def render_live_js() -> str:
     }
   }
 
+  const STATE_DISPLAY_LABELS = {
+    LIVE_ATTACHED: "LIVE",
+    HISTORICAL_DETACHED: "HISTORY",
+    RECONNECTING: "RECONNECTING",
+    OFFLINE: "OFFLINE"
+  };
+
   function setLiveState(next) {
     liveState = next;
     const pill = $("liveStatePill");
     if (pill) {
-      pill.textContent = next;
+      pill.textContent = STATE_DISPLAY_LABELS[next] || next;
       pill.setAttribute("data-state", next);
     }
     syncTabDotState();
+  }
+
+  function fmtRateRatio(ratio, baseRate) {
+    if (!Number.isFinite(ratio) || ratio <= 0) return "0.0x";
+    if (ratio >= 100 || (typeof baseRate === "number" && baseRate < 0.0001 && ratio > 50)) {
+      return ">99x";
+    }
+    return ratio.toFixed(1) + "x";
+  }
+
+  function syncWaveControls() {
+    let hasTok = false;
+    try { hasTok = !!(sessionStorage.getItem(ADMIN_TOKEN_KEY) || "").trim(); } catch (_) {}
+    const now = serverNow();
+    const waveRemSec = (typeof activeWaveUntilMs === "number" && activeWaveUntilMs > now)
+      ? Math.ceil((activeWaveUntilMs - now) / 1000) : 0;
+    const isWaveRunning = waveRemSec > 0 || currentScenario === "fraud-wave";
+    const needsStop = isWaveRunning || fraudSurgeState !== "NORMAL";
+
+    const wavePill = $("liveWaveStatusPill");
+    if (wavePill) {
+      wavePill.hidden = !isWaveRunning;
+      if (isWaveRunning) {
+        wavePill.textContent = waveRemSec > 0 ? `Wave active · ${waveRemSec}s left` : "Wave scenario active";
+      }
+    }
+    const stopBtn = $("liveStopFraudWaveBtn");
+    if (stopBtn) stopBtn.classList.toggle("is-active", needsStop);
+    const bannerStop = $("fraudSurgeStopBtn");
+    if (bannerStop) bannerStop.hidden = !(hasTok && needsStop);
+    const lockBtn = $("liveLockBtn");
+    const lockLbl = $("liveLockBtnLabel");
+    if (lockBtn) lockBtn.classList.toggle("unlocked", hasTok);
+    if (lockLbl) lockLbl.textContent = hasTok ? "Presenter · Unlocked" : "Presenter";
   }
 
   function syncTabDotState() {
@@ -665,8 +761,9 @@ def render_live_js() -> str:
     }
     if (headline && st !== "NORMAL") {
       const prefix = st === "SURGE" ? "FRAUD SURGE" : "ELEVATED FRAUD";
+      const ratioTxt = fmtRateRatio(ratio, baseRate);
       headline.textContent =
-        `${prefix} — ${ratio.toFixed(1)}x usual rate (${curPct} vs ${basePct} baseline · ${fmtChf(chfRisk)} at risk)`;
+        `${prefix} — ${ratioTxt} usual rate (${curPct} vs ${basePct} baseline · ${fmtChf(chfRisk)} at risk · 5m)`;
     }
     if (chips) {
       chips.textContent = "";
@@ -703,14 +800,16 @@ def render_live_js() -> str:
     const kpiBadge = $("liveKpiFraudBadge");
     if (kpiBadge) kpiBadge.textContent = st;
     const kpiRate = $("liveKpiFraudRate");
-    if (kpiRate) kpiRate.textContent = `${curPct} (${ratio.toFixed(1)}x)`;
+    if (kpiRate) kpiRate.textContent = curPct;
     const kpiSub = $("liveKpiFraudSub");
     if (kpiSub) {
       const cusumTxt = cusumThr > 0 && cusumStat > 0
         ? (cusumStat >= cusumThr ? "CUSUM BREACH" : `CUSUM ${Math.min(99, Math.round((cusumStat / cusumThr) * 100))}%`)
         : "CUSUM OK";
-      kpiSub.textContent = `${basePct} base · ${cusumTxt} · ${fmtChf(chfRisk)} at risk`;
+      const ratioTxt = fmtRateRatio(ratio, baseRate);
+      kpiSub.textContent = `${ratioTxt} of ${basePct} base · ${cusumTxt} · ${fmtChf(chfRisk)} (5m)`;
     }
+    syncWaveControls();
     scheduleRender();
   }
 
@@ -913,19 +1012,20 @@ def render_live_js() -> str:
     const volEl = $("liveKpiVolume");
     if (volEl) volEl.textContent = `${fmtChf(totalSpend)} · ${totalN.toLocaleString()} txns`;
 
-    if (!latestFraudSurge) {
+    if (!latestFraudSurge || liveState === "HISTORICAL_DETACHED") {
       const totalFraudN = visible.reduce((s, p) => s + Number(p.fraud_count || 0), 0);
       const totalFraudChf = visible.reduce((s, p) => s + Number(p.fraud_chf || 0), 0);
       const fraudRate = totalN > 0 ? totalFraudN / totalN : 0;
       const base = (typeof seriesBaselineFraudRate === "number" && seriesBaselineFraudRate > 0)
         ? seriesBaselineFraudRate : 0;
-      const mult = base > 0 ? (fraudRate / base) : (fraudRate > 0 ? 1 : 0);
+      const mult = base > 0 ? (fraudRate / base) : 0;
       const fRateEl = $("liveKpiFraudRate");
       if (fRateEl) fRateEl.textContent = (fraudRate * 100).toFixed(2) + "%";
       const fSubEl = $("liveKpiFraudSub");
       if (fSubEl) {
-        const multTxt = base > 0 ? `${mult.toFixed(1)}x baseline` : `${totalFraudN} flagged`;
-        fSubEl.textContent = `${multTxt} · CUSUM OK · ${fmtChf(totalFraudChf)} at risk`;
+        const multTxt = base > 0 ? `${fmtRateRatio(mult, base)} of ${(base * 100).toFixed(2)}% base` : `${totalFraudN} flagged`;
+        const scopeTxt = liveState === "HISTORICAL_DETACHED" ? "window" : "CUSUM OK";
+        fSubEl.textContent = `${multTxt} · ${scopeTxt} · ${fmtChf(totalFraudChf)}`;
       }
     }
   }
@@ -988,7 +1088,9 @@ def render_live_js() -> str:
     document.querySelectorAll("#liveTickerFilters .ticker-filter-btn").forEach(btn => {
       const f = btn.dataset.tickerFilter;
       if (f && labels[f]) {
-        btn.textContent = `${labels[f]} (${counts[f] || 0})`;
+        const n = counts[f] || 0;
+        const suffix = (f === "fraud" && n >= TICKER_MAX_ROWS) ? `${n}+` : `${n}`;
+        btn.textContent = `${labels[f]} (${suffix})`;
         btn.classList.toggle("active", f === tickerFilter);
       }
     });
@@ -1035,7 +1137,9 @@ def render_live_js() -> str:
       acct.textContent = String(ev.account_id || "");
       left.appendChild(acct);
       const flags = (isFraud ? " [FRAUD]" : "") + (ev.is_stress ? " [STRESS]" : "") + (ev.is_fx ? " [FX]" : "");
-      const desc = ` · ${String(ev.txn_role || "")} · MCC ${String(ev.mcc_group || "")}${flags}`;
+      const mccDisp = (ev.payload && ev.payload.mcc) ? String(ev.payload.mcc) : String(ev.mcc_group || "");
+      const cityDisp = (ev.payload && ev.payload.merchant_city) ? ` · ${String(ev.payload.merchant_city)}` : "";
+      const desc = ` · MCC ${mccDisp}${cityDisp}${flags}`;
       left.appendChild(document.createTextNode(desc));
       if (isFraud || ev.is_stress) left.style.color = "var(--danger)";
 
@@ -1057,7 +1161,7 @@ def render_live_js() -> str:
           for (const sig of sigs) {
             const chip = document.createElement("span");
             chip.className = "fraud-sig-chip";
-            chip.textContent = `${fraudSigLabel(sig)} · ${String(sig)}`;
+            chip.textContent = fraudSigLabel(sig);
             chipsWrap.appendChild(chip);
           }
           row.appendChild(chipsWrap);
@@ -1097,7 +1201,10 @@ def render_live_js() -> str:
   function renderAlertsDom() {
     const box = $("liveAlertList");
     const kpi = $("liveKpiAlerts");
-    if (kpi) kpi.textContent = `${recentAlerts.length} active alerts`;
+    if (kpi) {
+      const cntTxt = recentAlerts.length >= ALERT_MAX_ROWS ? `${recentAlerts.length}+` : `${recentAlerts.length}`;
+      kpi.textContent = `${cntTxt} active fraud/risk alerts`;
+    }
     if (!box) return;
     if (!recentAlerts.length) {
       box.innerHTML = '<div class="live-empty">No active alerts.</div>';
@@ -1128,13 +1235,19 @@ def render_live_js() -> str:
       head.appendChild(typ);
       head.appendChild(acct);
 
-      const sub = document.createElement("div");
-      sub.className = "live-alert-sub";
-      const drvs = Array.isArray(a.drivers) ? a.drivers.join(", ") : "";
-      sub.textContent = `${String(a.recommended_action || "")}${drvs ? " · " + drvs : ""}`;
+      const actEl = document.createElement("div");
+      actEl.className = "live-alert-action";
+      actEl.textContent = String(a.recommended_action || "");
 
       row.appendChild(head);
-      row.appendChild(sub);
+      row.appendChild(actEl);
+      const drvs = Array.isArray(a.drivers) ? a.drivers.join(" · ") : "";
+      if (drvs) {
+        const sub = document.createElement("div");
+        sub.className = "live-alert-sub";
+        sub.textContent = drvs;
+        row.appendChild(sub);
+      }
       box.appendChild(row);
     }
   }
@@ -1307,7 +1420,7 @@ def render_live_js() -> str:
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, W, H);
 
-    const padL = 56, padR = 16, padT = 18;
+    const padL = 56, padR = 44, padT = 18;
     const ribbonH = 34, ribbonGap = 12, padB = 26;
     const chartH = H - padT - ribbonH - ribbonGap - padB;
     const plotW = Math.max(40, W - padL - padR);
@@ -1318,7 +1431,7 @@ def render_live_js() -> str:
       .filter(p => p.t >= tStart - span * 0.05 && p.t <= tEnd + span * 0.05);
     const maxSpend = Math.max(10, ...pts.map(p => p.spend || 0));
 
-    // Horizontal grid & Y labels
+    // Horizontal grid & left Y labels (CHF)
     ctx.strokeStyle = grid;
     ctx.lineWidth = 1;
     ctx.font = "600 10px -apple-system, BlinkMacSystemFont, sans-serif";
@@ -1336,6 +1449,7 @@ def render_live_js() -> str:
       const lblY = v >= 1000 ? (v / 1000).toFixed(1) + "k" : Math.round(v).toString();
       ctx.fillText(lblY, padL - 7, y);
     }
+    ctx.fillText("CHF", padL - 7, padT - 9);
 
     // Bars (rolling spend with stress/FX emphasis + crimson fraud surge bands & sub-bars)
     const activeUclWarn = (typeof seriesUclWarn === "number" && seriesUclWarn > 0)
@@ -1390,32 +1504,51 @@ def render_live_js() -> str:
       plottedBars.push({ x, y, w: approxBarW, h: bh, p });
     }
 
-    // Dashed horizontal "Usual Fraud Ceiling (UCL)" reference line + subtle fraud-rate curve
+    // Dashed horizontal "Usual Fraud Ceiling (UCL)" reference line + smoothed fraud-rate curve + right % axis
     if (activeUclWarn !== null || activeUclCrit !== null) {
-      const peakBucketRate = pts.reduce((mx, p) => {
+      const smoothedRates = [];
+      let emaR = 0;
+      for (const p of pts) {
         const r = p.n > 0 ? Number(p.fraud_count || 0) / p.n : 0;
-        return Math.max(mx, r);
-      }, 0);
+        emaR = smoothedRates.length === 0 ? r : (0.35 * r + 0.65 * emaR);
+        smoothedRates.push({ t: p.t, n: p.n, r: emaR });
+      }
+      const peakSmoothRate = smoothedRates.reduce((mx, s) => Math.max(mx, s.r), 0);
       const maxRate = Math.max(
-        0.01,
-        peakBucketRate * 1.15,
-        (activeUclCrit || 0) * 1.35,
-        (activeUclWarn || 0) * 1.5
+        0.02,
+        peakSmoothRate * 1.2,
+        (activeUclCrit || 0) * 1.6,
+        (activeUclWarn || 0) * 2.0
       );
       const rateToY = r => padT + chartH - Math.min(1, Math.max(0, r / maxRate)) * (chartH - 8);
 
-      // Subtle crimson fraud rate sparkline across buckets
-      if (pts.length > 1) {
+      // Right-hand Fraud % Y-axis ticks
+      ctx.save();
+      ctx.fillStyle = "rgba(248,113,113,0.85)";
+      ctx.font = "600 9.5px -apple-system, BlinkMacSystemFont, sans-serif";
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.fillText("Fraud %", W - padR + 5, padT - 9);
+      for (const frac of [0, 0.5, 1]) {
+        const ry = padT + chartH - frac * (chartH - 8);
+        const pctVal = maxRate * frac * 100;
+        const pctStr = pctVal >= 10 ? pctVal.toFixed(0) + "%" : pctVal.toFixed(1) + "%";
+        ctx.fillText(pctStr, W - padR + 5, ry);
+      }
+      ctx.restore();
+
+      // Smoothed crimson fraud rate curve across buckets
+      if (smoothedRates.length > 1) {
         ctx.save();
-        ctx.strokeStyle = "rgba(239,68,68,0.75)";
-        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = "rgba(239,68,68,0.8)";
+        ctx.lineWidth = 1.6;
         ctx.beginPath();
         let started = false;
-        for (const p of pts) {
-          if (!p.n) continue;
-          const rx = sx(p.t);
+        for (const sr of smoothedRates) {
+          if (!sr.n) continue;
+          const rx = sx(sr.t);
           if (rx < padL || rx > W - padR) continue;
-          const ry = rateToY(Number(p.fraud_count || 0) / p.n);
+          const ry = rateToY(sr.r);
           if (!started) { ctx.moveTo(rx, ry); started = true; } else { ctx.lineTo(rx, ry); }
         }
         if (started) ctx.stroke();
@@ -1445,15 +1578,17 @@ def render_live_js() -> str:
       ctx.lineTo(W - padR, uy);
       ctx.stroke();
       ctx.setLineDash([]);
-      ctx.fillStyle = "#f87171";
+      const uclLabel = `Usual Fraud Ceiling (UCL) ${(primaryUcl * 100).toFixed(2)}%`;
       ctx.font = "700 10px -apple-system, BlinkMacSystemFont, sans-serif";
+      const tw = ctx.measureText(uclLabel).width;
+      const pillY = Math.min(padT + chartH - 18, Math.max(padT + 4, uy - 17));
+      const pillX = W - padR - tw - 14;
+      ctx.fillStyle = "rgba(10,16,28,0.88)";
+      ctx.fillRect(pillX, pillY, tw + 10, 15);
+      ctx.fillStyle = "#fca5a5";
       ctx.textAlign = "right";
-      ctx.textBaseline = "bottom";
-      ctx.fillText(
-        `Usual Fraud Ceiling (UCL) ${(primaryUcl * 100).toFixed(2)}%`,
-        W - padR - 4,
-        Math.max(padT + 11, uy - 3)
-      );
+      ctx.textBaseline = "top";
+      ctx.fillText(uclLabel, W - padR - 9, pillY + 2);
       ctx.restore();
     }
 
@@ -1481,30 +1616,53 @@ def render_live_js() -> str:
       ctx.restore();
     }
 
-    // Crimson diamond markers for flagged fraud signatures
+    // Clustered crimson diamond markers for flagged fraud signatures (merge markers within 12px)
     plottedFraudMarkers = [];
-    for (const fm of fraudMarkers) {
-      if (fm.t < tStart || fm.t > tEnd) continue;
+    const visFraud = fraudMarkers
+      .filter(fm => fm.t >= tStart && fm.t <= tEnd)
+      .sort((a, b) => a.t - b.t);
+    const clusters = [];
+    for (const fm of visFraud) {
       const fx = sx(fm.t);
-      const fy = padT + 16;
+      const prev = clusters.length ? clusters[clusters.length - 1] : null;
+      if (prev && Math.abs(fx - prev.x) < 12) {
+        prev.count += 1;
+        prev.m = fm;
+      } else {
+        clusters.push({ x: fx, y: padT + 16, count: 1, m: fm });
+      }
+    }
+    for (const cl of clusters) {
       ctx.save();
       ctx.fillStyle = "#dc2626";
       ctx.strokeStyle = "#ffffff";
       ctx.lineWidth = 1.2;
       ctx.beginPath();
-      ctx.moveTo(fx, fy - 6);
-      ctx.lineTo(fx + 6, fy);
-      ctx.lineTo(fx, fy + 6);
-      ctx.lineTo(fx - 6, fy);
+      ctx.moveTo(cl.x, cl.y - 6);
+      ctx.lineTo(cl.x + 6, cl.y);
+      ctx.lineTo(cl.x, cl.y + 6);
+      ctx.lineTo(cl.x - 6, cl.y);
       ctx.closePath();
       ctx.fill();
       ctx.stroke();
+      if (cl.count > 1) {
+        ctx.fillStyle = "#fca5a5";
+        ctx.font = "700 9px -apple-system, BlinkMacSystemFont, sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "top";
+        ctx.fillText(`×${cl.count}`, cl.x, cl.y + 7);
+      }
       ctx.restore();
-      plottedFraudMarkers.push({ x: fx, y: fy, m: fm });
+      plottedFraudMarkers.push({ x: cl.x, y: cl.y, m: cl.m });
     }
 
     // Stacked 6-segment share ribbon
     const ribbonY = padT + chartH + ribbonGap;
+    ctx.fillStyle = muted;
+    ctx.font = "600 9.5px -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.textAlign = "right";
+    ctx.textBaseline = "middle";
+    ctx.fillText("Segments", padL - 7, ribbonY + ribbonH / 2);
     ctx.strokeStyle = grid;
     ctx.strokeRect(padL, ribbonY, plotW, ribbonH);
     const segKeys = (DATA.axes && DATA.axes.customer_segment) || [];
@@ -1534,15 +1692,16 @@ def render_live_js() -> str:
       ctx.fillText("Segment-share ribbon hydrates on first portfolio snapshot", padL + plotW / 2, ribbonY + ribbonH / 2);
     }
 
-    // X-axis time ticks
+    // X-axis time ticks (left/right edge aligned to prevent clipping)
     ctx.fillStyle = muted;
-    ctx.textAlign = "center";
+    ctx.font = "600 10px -apple-system, BlinkMacSystemFont, sans-serif";
     ctx.textBaseline = "alphabetic";
     const nTicks = Math.max(3, Math.min(7, Math.floor(plotW / 115)));
     for (let i = 0; i <= nTicks; i++) {
       const frac = i / nTicks;
       const x = padL + frac * plotW;
       const ts = tStart + frac * span;
+      ctx.textAlign = i === 0 ? "left" : (i === nTicks ? "right" : "center");
       ctx.fillText(fmtAxisTime(ts, span), x, H - 7);
     }
   }
@@ -1791,7 +1950,11 @@ def render_live_js() -> str:
         if (Array.isArray(data.bpmn_trace)) {
           data.bpmn_trace.slice().reverse().forEach(applyBpmnState);
         }
+        if (typeof data.active_wave_until_ms === "number") {
+          activeWaveUntilMs = data.active_wave_until_ms;
+        }
         if (data.fraud_surge) applyFraudSurge(data.fraud_surge);
+        syncWaveControls();
         if (Array.isArray(data.recent_fraud)) {
           data.recent_fraud.slice().reverse().forEach(addFraudFeedRow);
           updateTickerFilterCounts();
@@ -1974,8 +2137,10 @@ def render_live_js() -> str:
           }
         }
         tip.style.display = "block";
-        tip.style.left = Math.min(rect.width - 250, Math.max(8, mx + 14)) + "px";
-        tip.style.top = Math.max(8, my - 24) + "px";
+        const tipW = tip.offsetWidth || 250;
+        const tipH = tip.offsetHeight || 90;
+        tip.style.left = Math.min(rect.width - tipW - 8, Math.max(8, mx + 14)) + "px";
+        tip.style.top = Math.min(rect.height - tipH - 8, Math.max(8, my - 24)) + "px";
       });
 
       const releasePointer = e => {
@@ -2031,6 +2196,12 @@ def render_live_js() -> str:
       if (!statusEl) return;
       statusEl.textContent = msg;
       statusEl.style.color = isErr ? "var(--danger)" : "var(--ok)";
+      if (ctrlStatusTimer) clearTimeout(ctrlStatusTimer);
+      if (msg) {
+        ctrlStatusTimer = setTimeout(() => {
+          if (statusEl && statusEl.textContent === msg) statusEl.textContent = "";
+        }, 8000);
+      }
     };
 
     const getAdminToken = () => {
@@ -2045,6 +2216,7 @@ def render_live_js() -> str:
         if (!nextHidden && tokInput && getAdminToken()) {
           tokInput.value = getAdminToken();
         }
+        syncWaveControls();
       });
     }
 
@@ -2055,6 +2227,7 @@ def render_live_js() -> str:
         if (!v) { setCtrlStatus("Enter admin token first", true); return; }
         try { sessionStorage.setItem(ADMIN_TOKEN_KEY, v); } catch (_) {}
         setCtrlStatus("Unlocked (sessionStorage)", false);
+        syncWaveControls();
       });
     }
 
@@ -2064,6 +2237,7 @@ def render_live_js() -> str:
         tokInput.value = "";
         try { sessionStorage.removeItem(ADMIN_TOKEN_KEY); } catch (_) {}
         setCtrlStatus("Locked (token cleared)", false);
+        syncWaveControls();
       });
     }
 
@@ -2129,40 +2303,72 @@ def render_live_js() -> str:
         })
           .then(r => {
             if (!r.ok) throw new Error("HTTP " + r.status);
+            return r.json();
+          })
+          .then(data => {
+            if (data && typeof data.active_until_ms === "number") {
+              activeWaveUntilMs = data.active_until_ms;
+            }
+            syncWaveControls();
             setCtrlStatus(`Fraud wave triggered (${mix}, ${FRAUD_WAVE_DURATION_S}s, ${FRAUD_WAVE_INTENSITY}x)`, false);
           })
           .catch(err => setCtrlStatus("Fraud wave trigger failed: " + err.message, true));
       });
     }
 
-    const stopFraudWaveBtn = $("liveStopFraudWaveBtn");
-    if (stopFraudWaveBtn) {
-      stopFraudWaveBtn.addEventListener("click", () => {
-        const tok = getAdminToken() || (tokInput ? tokInput.value.trim() : "");
-        if (!tok) { setCtrlStatus("Admin token required", true); return; }
-        fetch("/api/control/fraud-wave/stop", {
-          method: "POST",
-          headers: { "Content-Type": "application/json", "X-Admin-Token": tok },
-          body: JSON.stringify({})
+    const triggerStopFraudWave = () => {
+      const tok = getAdminToken() || (tokInput ? tokInput.value.trim() : "");
+      if (!tok) { setCtrlStatus("Admin token required", true); return; }
+      fetch("/api/control/fraud-wave/stop", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Admin-Token": tok },
+        body: JSON.stringify({})
+      })
+        .then(r => {
+          if (!r.ok) throw new Error("HTTP " + r.status);
+          return r.json();
         })
-          .then(r => {
-            if (!r.ok) throw new Error("HTTP " + r.status);
-            return r.json();
-          })
-          .then(data => {
-            if (data && data.scenario) {
-              currentScenario = data.scenario;
-              if ($("liveScenarioTag")) $("liveScenarioTag").textContent = `scenario: ${data.scenario}`;
-              if ($("liveKpiScenario")) $("liveKpiScenario").textContent = data.scenario;
-              const scSel = $("liveScenarioSelect");
-              if (scSel && scSel.value !== data.scenario) scSel.value = data.scenario;
-            }
-            const cleared = Number((data && data.events_cancelled) || 0);
-            setCtrlStatus(`Fraud wave disabled (${cleared} queued events cleared)`, false);
-          })
-          .catch(err => setCtrlStatus("Fraud wave disable failed: " + err.message, true));
-      });
-    }
+        .then(data => {
+          activeWaveUntilMs = null;
+          if (data && data.scenario) {
+            currentScenario = data.scenario;
+            if ($("liveScenarioTag")) $("liveScenarioTag").textContent = `scenario: ${data.scenario}`;
+            if ($("liveKpiScenario")) $("liveKpiScenario").textContent = data.scenario;
+            const scSel = $("liveScenarioSelect");
+            if (scSel && scSel.value !== data.scenario) scSel.value = data.scenario;
+          }
+          if (data && data.fraud_surge) {
+            applyFraudSurge(data.fraud_surge);
+          } else {
+            applyFraudSurge({
+              state: "NORMAL",
+              current_fraud_rate: 0,
+              baseline_fraud_rate: seriesBaselineFraudRate || 0.002,
+              rate_ratio: 0,
+              window_fraud_chf: 0,
+              cusum_stat: 0,
+              cusum_threshold: 0,
+              signature_counts: {}
+            });
+          }
+          syncWaveControls();
+          const cleared = Number((data && data.events_cancelled) || 0);
+          setCtrlStatus(
+            cleared > 0
+              ? `Fraud wave disabled (${cleared} queued events cleared)`
+              : "Fraud wave disabled · surge monitor reset to NORMAL",
+            false
+          );
+        })
+        .catch(err => setCtrlStatus("Fraud wave disable failed: " + err.message, true));
+    };
+
+    const stopFraudWaveBtn = $("liveStopFraudWaveBtn");
+    if (stopFraudWaveBtn) stopFraudWaveBtn.addEventListener("click", triggerStopFraudWave);
+    const bannerStopBtn = $("fraudSurgeStopBtn");
+    if (bannerStopBtn) bannerStopBtn.addEventListener("click", triggerStopFraudWave);
+    setInterval(syncWaveControls, 1000);
+    syncWaveControls();
 
     // Visibility, theme, resize, print hooks
     document.addEventListener("visibilitychange", () => {

@@ -426,16 +426,17 @@ class LiveRuntime:
         buckets_1h = self.store.query_series(
             0, eff_to, "1h", dim_key="ALL", max_points=500
         ).points
-        valid_1h = [b for b in buckets_1h if b.n > 0]
+        valid_1h = [b for b in buckets_1h if b.n >= 10]
         if len(valid_1h) >= 3:
-            return self.fraud_surge_monitor.seed_baseline(valid_1h)
-
-        buckets_1d = self.store.query_series(
-            0, eff_to, "1d", dim_key="ALL", max_points=500
-        ).points
-        valid_1d = [b for b in buckets_1d if b.n > 0]
-        chosen = valid_1d if len(valid_1d) > len(valid_1h) else valid_1h
-        if chosen:
+            chosen = valid_1h
+        else:
+            buckets_1d = self.store.query_series(
+                0, eff_to, "1d", dim_key="ALL", max_points=500
+            ).points
+            valid_1d = [b for b in buckets_1d if b.n > 0]
+            chosen = valid_1d if len(valid_1d) > len(valid_1h) else valid_1h
+        # Keep endemic prior (0.2%) if historical rollups predate fraud telemetry (all-zero fraud_count).
+        if chosen and sum(b.fraud_count for b in chosen) > 0:
             return self.fraud_surge_monitor.seed_baseline(chosen)
         spc = self.fraud_surge_monitor.spc_params()
         return float(spc["baseline_fraud_rate"]), float(spc["sigma_0"])
@@ -606,12 +607,13 @@ class LiveRuntime:
         }
 
     def stop_fraud_wave(self, *, now_ms: int | None = None) -> dict[str, Any]:
-        """Stop any active fraud wave, reset surge SPC to NORMAL, and notify SSE clients."""
+        """Stop any active fraud wave, reset transient windows & SPC to NORMAL, and notify SSE clients."""
         eff_now = int(time.time() * 1000) if now_ms is None else now_ms
-        info = self.generator.stop_fraud_wave()
         with self._lock:
+            info = self.generator.stop_fraud_wave()
             self._scenario = str(info["scenario"])
-        normal_ev = self.fraud_surge_monitor.reset_to_normal(ts_ms=eff_now)
+            self.fraud_detector.reset_transient_windows()
+            normal_ev = self.fraud_surge_monitor.reset_to_normal(ts_ms=eff_now)
         self.store.save_fraud_surge(normal_ev)
         self._notify_safe(
             {"kind": "fraud_surge", "data": normal_ev.to_dict()},
@@ -621,6 +623,7 @@ class LiveRuntime:
             **info,
             "fraud_surge_state": normal_ev.state,
             "surge_id": normal_ev.surge_id,
+            "fraud_surge": normal_ev.to_dict(),
         }
 
     def switch_scenario(self, scenario: str) -> str:

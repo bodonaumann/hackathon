@@ -1885,6 +1885,7 @@ def test_control_fraud_wave_stop_auth_validation_and_immediate_normal_reset() ->
                 assert body["events_cancelled"] > 0
                 assert body["fraud_surge_state"] == "NORMAL"
                 assert body["scenario"] == "baseline"
+                assert body["fraud_surge"]["state"] == "NORMAL"
 
                 assert rt.fraud_surge_monitor.state == "NORMAL"
                 health = (await client.get("/api/health")).json()

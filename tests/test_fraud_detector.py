@@ -1216,3 +1216,146 @@ def test_fraud_surge_monitor_reset_to_normal_clears_surge_and_window() -> None:
     assert normal.signature_counts == {}
     assert normal.dominant_signature == ""
 
+
+def test_live_2hz_baseline_120_accounts_stays_normal_and_wave_stop_recovers() -> None:
+    """Reproduces prod 2Hz / 120-account baseline storm (was 61% FPR) and verifies clean stop recovery."""
+    from hackathon.stream.generator import LiveEventGenerator
+
+    gen = LiveEventGenerator(
+        seed=2026, scenario="baseline", rate_per_sec=2.0, accounts=120, start_ts_ms=_T0
+    )
+    det = FraudSignatureDetector()
+    mon = FraudSurgeMonitor(window_s=300)
+
+    benign_total = 0
+    benign_fp = 0
+    for _ in range(900):  # 7.5 minutes at 2Hz (1 event per tick like _demo_loop)
+        batch = gen.next_batch(1)
+        res = det.score_batch(batch)
+        mon.record_batch(res, now_ms=batch[-1].ts_ms)
+        labels = gen.last_truth_labels()
+        for ev in res.events:
+            if not labels.get(ev.event_id, {}).get("is_fraud_truth"):
+                benign_total += 1
+                if ev.is_fraud_suspect:
+                    benign_fp += 1
+
+    fpr = benign_fp / max(1, benign_total)
+    assert fpr <= 0.01, f"Live 2Hz baseline benign FPR too high: {fpr:.4f} ({benign_fp}/{benign_total})"
+    assert mon.state == "NORMAL", f"Baseline drifted into {mon.state}"
+
+    # Inject live wave -> must escalate to SURGE within <= 20s simulated (40 ticks)
+    gen.inject_fraud_wave(signature_mix="mixed", duration_s=60, intensity=8.0)
+    reached_surge = False
+    for _ in range(60):
+        batch = gen.next_batch(1)
+        res = det.score_batch(batch)
+        mon.record_batch(res, now_ms=batch[-1].ts_ms)
+        if mon.state == "SURGE":
+            reached_surge = True
+            break
+    assert reached_surge, f"Expected live wave to reach SURGE, stuck at {mon.state}"
+
+    # Disable wave -> reset transient windows + SPC -> next 120 ticks (60s) MUST stay NORMAL
+    gen.stop_fraud_wave()
+    det.reset_transient_windows()
+    mon.reset_to_normal(ts_ms=batch[-1].ts_ms)
+    assert mon.state == "NORMAL"
+    for _ in range(120):
+        batch = gen.next_batch(1)
+        res = det.score_batch(batch)
+        mon.record_batch(res, now_ms=batch[-1].ts_ms)
+    assert mon.state == "NORMAL", f"Post-disable baseline falsely re-escalated to {mon.state}"
+
+
+def test_small_sample_calm_window_and_domain_false_positive_guards() -> None:
+    # 1. Small sample + singleton + calm-window SPC guards
+    mon = FraudSurgeMonitor(window_s=300, recovery_windows=3)
+    mon.seed_baseline(_baseline_buckets(10, n_per_bucket=200, fraud_per_bucket=1))
+    # Single flagged event right after reset MUST NOT trigger ELEVATED/SURGE
+    single_bad = _txn(1, account_id="ACC-S1", ts_ms=_T0, amount_chf=50.0)
+    single_flagged = TxnEvent.from_dict(
+        {
+            **single_bad.to_dict(),
+            "is_fraud_suspect": True,
+            "fraud_score": 0.9,
+            "fraud_signatures": ["VELOCITY_BURST"],
+        }
+    )
+    mon.record_batch([single_flagged], now_ms=_T0)
+    assert mon.state == "NORMAL"
+
+    # Calm window right after ELEVATED must NEVER escalate to SURGE
+    mon2 = FraudSurgeMonitor(window_s=300, recovery_windows=3)
+    mon2.seed_baseline(_baseline_buckets(10, n_per_bucket=200, fraud_per_bucket=1))
+    mon2.evaluate_window(ts_ms=_T0, window_txns=100, window_fraud_txns=8, window_fraud_chf=800.0)
+    assert mon2.state == "ELEVATED"
+    mon2.evaluate_window(ts_ms=_T0 + 30_000, window_txns=100, window_fraud_txns=0, window_fraud_chf=0.0)
+    assert mon2.state != "SURGE"
+
+    # 2. Zurich <-> Zug (23km) clearing HQ mismatch must NOT trigger IMPOSSIBLE_TRAVEL
+    det = FraudSignatureDetector()
+    _seed_baseline_portfolio(det)
+    ch_pair = [
+        _txn(10, account_id="ACC-ZG", ts_ms=_T0, amount_chf=40.0, merchant_city="ZURICH", card_present=True),
+        _txn(11, account_id="ACC-ZG", ts_ms=_T0 + 60_000, amount_chf=42.0, merchant_city="ZUG", card_present=True),
+    ]
+    res_zg = det.score_batch(ch_pair)
+    assert "IMPOSSIBLE_TRAVEL" not in res_zg.events[1].fraud_signatures
+
+    # 3. 3-minute pause in active cadence must NOT trigger DORMANT_ATO
+    fast_hist = [
+        _txn(20 + i, account_id="ACC-ACT", ts_ms=_T0 + i * 40_000, amount_chf=50.0, credit_limit_chf=4000.0)
+        for i in range(6)
+    ]
+    det.score_batch(fast_hist)
+    res_pause = det.score_batch(
+        [
+            _txn(
+                30,
+                account_id="ACC-ACT",
+                ts_ms=_T0 + 6 * 40_000 + 180_000,  # 3m pause (> 3x 40s, but < 1 day!)
+                amount_chf=1200.0,
+                mcc="5732",
+                mcc_group="30",
+                credit_limit_chf=4000.0,
+            )
+        ]
+    )
+    assert "DORMANT_ATO" not in res_pause.events[0].fraud_signatures
+
+    # 4. Cross-merchant similar amounts must NOT trigger SPLIT_TICKET_STRUCTURING
+    base_s = [
+        _txn(40 + i, account_id="ACC-XMER", ts_ms=_T0 + i * 86_400_000, amount_chf=60.0 + i * 10.0)
+        for i in range(6)
+    ]
+    det.score_batch(base_s)
+    t_xm = _T0 + 7 * 86_400_000
+    xmer = [
+        _txn(50, account_id="ACC-XMER", ts_ms=t_xm, amount_chf=95.0, merchant_id="M-A"),
+        _txn(51, account_id="ACC-XMER", ts_ms=t_xm + 120_000, amount_chf=96.0, merchant_id="M-B"),
+        _txn(52, account_id="ACC-XMER", ts_ms=t_xm + 240_000, amount_chf=94.0, merchant_id="M-C"),
+    ]
+    res_xm = det.score_batch(xmer)
+    assert "SPLIT_TICKET_STRUCTURING" not in res_xm.events[2].fraud_signatures
+
+    # 5. Recurring streaming subscriptions (mcc=4899) must NOT trigger BIN_MERCHANT_WAVE
+    subs = [
+        _txn(
+            60 + i,
+            account_id=f"ACC-SUB-{i}",
+            ts_ms=_T0 + i * 60_000,
+            amount_chf=19.90,
+            mcc="4899",
+            mcc_group="40",
+            merchant_id="880000000004899",
+            terminal_id="",
+            card_present=False,
+            credit_limit_chf=5000.0,
+        )
+        for i in range(4)
+    ]
+    res_sub = det.score_batch(subs)
+    assert all("BIN_MERCHANT_WAVE" not in e.fraud_signatures for e in res_sub.events)
+
+

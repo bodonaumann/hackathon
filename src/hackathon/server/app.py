@@ -205,6 +205,7 @@ def create_app(
                 "scenario": rt.scenario,
                 "fraud_surge": fraud_surge.to_dict() if fraud_surge is not None else None,
                 "recent_fraud": [ev.to_dict() for _seq, ev in recent_fraud],
+                "active_wave_until_ms": rt.generator.active_wave_until_ms,
             }
         )
 

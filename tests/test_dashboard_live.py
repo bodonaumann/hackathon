@@ -362,6 +362,13 @@ def test_fraud_kpi_card_and_presenter_wave_controls(rendered_html: str) -> None:
     # Wire call to POST /api/control/fraud-wave and POST /api/control/fraud-wave/stop
     assert "/api/control/fraud-wave" in rendered_html
     assert "/api/control/fraud-wave/stop" in rendered_html
+    # UX audit pins: SVG padlock (no tofu emoji), grouped presenter bar, banner quick-stop, ratio cap, chart legend
+    assert "&#128274;" not in rendered_html
+    assert 'class="presenter-group"' in rendered_html
+    assert 'id="fraudSurgeStopBtn"' in rendered_html
+    assert 'id="liveWaveStatusPill"' in rendered_html
+    assert "function fmtRateRatio(" in rendered_html
+    assert 'id="liveChartLegend"' in rendered_html
     assert "signature_mix" in rendered_html
     assert "duration_s" in rendered_html
     assert "intensity" in rendered_html

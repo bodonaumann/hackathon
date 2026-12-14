@@ -428,6 +428,11 @@ class LiveEventGenerator:
                 "rate_per_sec": self._rate_per_sec,
             }
 
+    @property
+    def active_wave_until_ms(self) -> int | None:
+        with self._lock:
+            return self._wave_active_until_ms
+
     def stop_fraud_wave(self) -> dict[str, Any]:
         """Thread-safely cancel any active injected or scenario fraud wave and return to baseline."""
         with self._lock:
@@ -749,7 +754,7 @@ class LiveEventGenerator:
         elif (not is_fraud) and sig == "BENIGN_PARKING_MICRO":
             acct = self._pick_account_for_sig_locked(sig)
             t = anchor_ms
-            for _ in range(rng.choice((3, 4))):
+            for _ in range(3):
                 amt = round(min(acct.credit_limit_chf * 0.003, rng.uniform(2.4, 4.6)), 2)
                 _add(
                     t,
@@ -761,7 +766,7 @@ class LiveEventGenerator:
                     terminal_id=_live_terminal_id(rng),
                     card_present=True,
                 )
-                t += rng.randint(500, 1400)
+                t += rng.randint(5000, 9000)
 
         elif (not is_fraud) and sig == "BENIGN_RECURRING_SUB":
             acct = self._pick_account_for_sig_locked(sig)

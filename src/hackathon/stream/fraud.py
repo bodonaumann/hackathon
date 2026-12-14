@@ -186,6 +186,8 @@ class _TxnPoint:
     is_high_risk: bool
     is_probe: bool
     is_unseen: bool
+    merchant_id: str = ""
+    terminal_id: str = ""
 
 
 @dataclass(slots=True)
@@ -292,13 +294,29 @@ class FraudSignatureDetector:
         self._q90_cache: float = 0.0
         self._portfolio_dirty_count: int = 0
 
-        # Rolling per-peer-group 10m velocity counts for robust fence max(4, median + 4*MAD).
+        # Rolling per-peer-group 10m velocity counts for robust fence max(4, median + 4*1.4826*MAD).
         self._peer_vel_samples: dict[str, deque[int]] = {}
         self._peer_vel_fence_cache: dict[str, float] = {}
         self._peer_vel_dirty: dict[str, int] = {}
+        # Cold-start 10m portfolio spend tracker + inter-arrival gaps for adaptive velocity/rapid bounds.
+        self._portfolio_spend_10m: deque[tuple[int, str]] = deque()
+        self._portfolio_gaps_ms: deque[float] = deque(maxlen=512)
 
         # TTL-bounded per-merchant / terminal recent-account collision window (10m).
         self._merchant_hits: dict[str, deque[tuple[int, str]]] = {}
+
+    def reset_transient_windows(self) -> None:
+        """Clear transient per-account sliding history and merchant collision windows while keeping learned baselines."""
+        with self._lock:
+            for st in self._accounts.values():
+                st.history.clear()
+                st.wakeup_ts_ms = None
+                st.first_risk_ts_ms = None
+                st.win10m_start_ts_ms = None
+                st.win10m_count = 0
+                st.win10m_had_fraud = False
+            self._merchant_hits.clear()
+            self._portfolio_spend_10m.clear()
 
     def update_peer_context(self, account_states: Mapping[str, Mapping[str, Any]]) -> None:
         """Merge latest peer-group context (segment/persona/trajectory) from TwoSpeedScorer."""
@@ -330,7 +348,7 @@ class FraudSignatureDetector:
         self._q90_cache = _quantile_sorted(sorted_amts, 0.90)
         self._portfolio_dirty_count = 0
 
-    def _get_velocity_fence_locked(self, peer_key: str) -> float:
+    def _get_velocity_fence_locked(self, peer_key: str, ts_ms: int) -> float:
         samples = self._peer_vel_samples.get(peer_key)
         if not samples or len(samples) < 5:
             samples = self._peer_vel_samples.get("_GLOBAL")
@@ -338,12 +356,33 @@ class FraudSignatureDetector:
         else:
             cache_key = peer_key
         if not samples or len(samples) < 5:
-            return 4.0
-        if self._peer_vel_dirty.get(cache_key, 0) > 0 or cache_key not in self._peer_vel_fence_cache:
-            med, mad = _median_and_mad(list(samples))
-            self._peer_vel_fence_cache[cache_key] = max(4.0, med + 4.0 * mad)
-            self._peer_vel_dirty[cache_key] = 0
-        return self._peer_vel_fence_cache[cache_key]
+            completed_fence = 4.0
+        else:
+            if self._peer_vel_dirty.get(cache_key, 0) > 0 or cache_key not in self._peer_vel_fence_cache:
+                med, mad = _median_and_mad(list(samples))
+                self._peer_vel_fence_cache[cache_key] = max(4.0, med + 4.0 * 1.4826 * mad)
+                self._peer_vel_dirty[cache_key] = 0
+            completed_fence = self._peer_vel_fence_cache[cache_key]
+
+        # Zero-lag Poisson cold-start fence during first 10m across active portfolio (>= 5 accounts).
+        cutoff = ts_ms - _TEN_MIN_MS
+        while self._portfolio_spend_10m and self._portfolio_spend_10m[0][0] < cutoff:
+            self._portfolio_spend_10m.popleft()
+        if len(self._portfolio_spend_10m) >= 20:
+            active_accts = len({aid for _, aid in self._portfolio_spend_10m})
+            if active_accts >= 5:
+                # Account for heterogeneous customer activity (~1.35x upper-tier mean) during cold start.
+                lam = (len(self._portfolio_spend_10m) / float(active_accts)) * 1.35
+                cold_fence = max(4.0, lam + 4.5 * math.sqrt(lam))
+                return max(completed_fence, cold_fence)
+        return completed_fence
+
+    def _effective_rapid_swipe_ms_locked(self) -> float:
+        if len(self._portfolio_gaps_ms) >= 20:
+            med_gap = float(statistics.median(self._portfolio_gaps_ms))
+            if med_gap > 0.0:
+                return max(2_000.0, min(float(_RAPID_SWIPE_MS), 0.10 * med_gap))
+        return float(_RAPID_SWIPE_MS)
 
     def _record_velocity_sample_locked(self, peer_key: str, completed_window_count: int) -> None:
         for key in (peer_key, "_GLOBAL"):
@@ -355,7 +394,7 @@ class FraudSignatureDetector:
             dirty = self._peer_vel_dirty.get(key, 0) + 1
             if dirty >= 16 or len(dq) <= 16:
                 med, mad = _median_and_mad(list(dq))
-                self._peer_vel_fence_cache[key] = max(4.0, med + 4.0 * mad)
+                self._peer_vel_fence_cache[key] = max(4.0, med + 4.0 * 1.4826 * mad)
                 self._peer_vel_dirty[key] = 0
             else:
                 self._peer_vel_dirty[key] = dirty
@@ -442,7 +481,7 @@ class FraudSignatureDetector:
         card_present = _parse_bool_flag(payload.get("card_present", False))
 
         is_high_risk = (
-            ev.is_fx
+            (ev.is_fx and country not in {"DEU", "FRA", "ITA", "AUT"})
             or mcc in _HIGH_RISK_MCCS
             or ev.mcc_group in _HIGH_RISK_MCC_GROUPS
             or txn_code in _HIGH_RISK_TXN_CODES
@@ -467,7 +506,12 @@ class FraudSignatureDetector:
         # Precompute inter-arrival gap vs established median before mutating state.
         gap_ms = float(ts_ms - st.last_ts_ms) if (st.last_ts_ms is not None and ts_ms >= st.last_ts_ms) else None
         median_gap_ms = float(statistics.median(st.recent_gaps_ms)) if len(st.recent_gaps_ms) >= 3 else 0.0
-        is_gap_wakeup = gap_ms is not None and median_gap_ms > 0.0 and gap_ms > 3.0 * median_gap_ms
+        is_gap_wakeup = (
+            gap_ms is not None
+            and median_gap_ms > 0.0
+            and gap_ms >= _ONE_DAY_MS
+            and gap_ms > 3.0 * median_gap_ms
+        )
         if is_gap_wakeup:
             st.wakeup_ts_ms = ts_ms
 
@@ -481,7 +525,13 @@ class FraudSignatureDetector:
         # --- Monitor 1: CARD_TESTING_LADDER ---
         if probe_cap > 0.0 and amt > probe_cap and st.history:
             probes_30m = sorted(
-                (p for p in st.history if 0 <= (ts_ms - p.ts_ms) <= _THIRTY_MIN_MS and p.is_probe),
+                (
+                    p
+                    for p in st.history
+                    if 0 <= (ts_ms - p.ts_ms) <= _THIRTY_MIN_MS
+                    and p.is_probe
+                    and not (p.card_present and p.mcc == "4111")
+                ),
                 key=lambda p: p.ts_ms,
             )
             best_cluster: list[_TxnPoint] = []
@@ -495,28 +545,32 @@ class FraudSignatureDetector:
                 probe_ref = float(statistics.median(p.amount_chf for p in best_cluster))
                 if probe_ref > 0.0:
                     jump = amt / probe_ref
-                    if jump >= 10.0:
+                    elevated_cashout = (
+                        st.txn_count < 5 or st.ewma_amount <= 0.0 or amt >= 2.5 * st.ewma_amount
+                    )
+                    if jump >= 10.0 and elevated_cashout:
                         e1 = min(
                             1.0,
                             0.78 + 0.05 * min(4.4, math.log2(jump / 10.0) + (len(best_cluster) - 3)),
                         )
                         evidence["CARD_TESTING_LADDER"] = e1
                         drivers["CARD_TESTING_LADDER"] = (
-                            f"CARD_TESTING_LADDER: {len(best_cluster)} probes<={probe_cap:.2f} "
-                            f"in 10m followed by {jump:.1f}x jump"
+                            f"CARD_TESTING_LADDER: {len(best_cluster)} micro-probes <= CHF {probe_cap:.2f} "
+                            f"in 10m followed by {jump:.1f}x jump to CHF {amt:.2f}"
                         )
 
         # --- Monitor 2: VELOCITY_BURST ---
         win_10m = [p for p in st.history if 0 <= (ts_ms - p.ts_ms) <= _TEN_MIN_MS]
         count_10m = len(win_10m) + 1
-        vel_fence = self._get_velocity_fence_locked(peer_key)
+        vel_fence = self._get_velocity_fence_locked(peer_key, ts_ms)
+        eff_rapid_ms = self._effective_rapid_swipe_ms_locked()
 
-        # Count trailing rapid swipe streak (< 45s between consecutive swipes).
+        # Count trailing rapid swipe streak (< eff_rapid_ms between consecutive swipes).
         rapid_streak = 1
         prev_t = ts_ms
         for p in reversed(st.history):
             dt_ms = prev_t - p.ts_ms
-            if 0 <= dt_ms < _RAPID_SWIPE_MS:
+            if 0 <= dt_ms < eff_rapid_ms:
                 rapid_streak += 1
                 prev_t = p.ts_ms
             else:
@@ -528,12 +582,12 @@ class FraudSignatureDetector:
             evidence["VELOCITY_BURST"] = e2
             if rapid_streak >= 4:
                 drivers["VELOCITY_BURST"] = (
-                    f"VELOCITY_BURST: {rapid_streak} swipes <45s apart "
-                    f"(10m_count={count_10m}, fence={vel_fence:.1f})"
+                    f"VELOCITY_BURST: {rapid_streak} rapid swipes <{eff_rapid_ms / 1000.0:.0f}s apart "
+                    f"({count_10m} in 10m, peer ceiling {vel_fence:.1f})"
                 )
             else:
                 drivers["VELOCITY_BURST"] = (
-                    f"VELOCITY_BURST: {count_10m} txns in 10m > peer fence {vel_fence:.1f}"
+                    f"VELOCITY_BURST: {count_10m} swipes in 10m > peer ceiling {vel_fence:.1f}"
                 )
 
         # --- Monitor 3: IMPOSSIBLE_TRAVEL ---
@@ -551,6 +605,8 @@ class FraudSignatureDetector:
                     continue
                 p_lat, p_lon = CITY_COORDS[p.merchant_city]
                 dist_km = haversine_km(p_lat, p_lon, c_lat, c_lon)
+                if dist_km < 250.0:
+                    continue
                 delta_h = max(dt_ms / 3_600_000.0, 1e-6)
                 speed_kmh = dist_km / delta_h
                 if speed_kmh > MAX_PLAUSIBLE_TRAVEL_KMH and speed_kmh > worst_speed:
@@ -580,11 +636,11 @@ class FraudSignatureDetector:
             unseen_in_burst = is_unseen_curr or any(p.is_unseen for p in win_1h)
             if burn_ratio >= 0.25 and unseen_in_burst:
                 e4 = min(1.0, 0.80 + 0.40 * min(0.5, burn_ratio - 0.25))
-                reason = "dormant/attriting peer" if peer_dormant else "gap>3x median"
-                unseen_tag = f"unseen mcc={mcc or 'N/A'}/country={country or 'N/A'}"
+                reason = "dormant/attriting account" if peer_dormant else "dormancy wakeup (>1d & >3x median gap)"
+                unseen_tag = f"unseen MCC {mcc or 'N/A'}/{country or 'N/A'}"
                 evidence["DORMANT_ATO"] = e4
                 drivers["DORMANT_ATO"] = (
-                    f"DORMANT_ATO: {reason}, burned {burn_ratio * 100.0:.0f}% limit in <1h ({unseen_tag})"
+                    f"DORMANT_ATO: {reason}, CHF {burn_1h:.0f} ({burn_ratio * 100.0:.0f}% of limit) in <1h ({unseen_tag})"
                 )
 
         # --- Monitor 5: PEER_CHANNEL_BREAK ---
@@ -594,9 +650,9 @@ class FraudSignatureDetector:
         is_domestic_peer = (
             persona == "EVERYDAY_DOMESTIC"
             or (persona is None and seg == "DINING_EVERYDAY")
-            or (persona is None and seg is None and st.txn_count >= 3 and everyday_prior)
+            or (persona is None and seg is None and st.txn_count >= 6 and everyday_prior)
         )
-        if is_domestic_peer and is_high_risk and st.txn_count >= 1 and st.ewma_amount > 0.0:
+        if is_domestic_peer and is_high_risk and st.txn_count >= 5 and st.ewma_amount > 0.0:
             # Verify account had zero prior FX/gambling/cash before the current 24h break window.
             had_prior_baseline_risk = (
                 st.first_risk_ts_ms is not None and (ts_ms - st.first_risk_ts_ms) > _ONE_DAY_MS
@@ -617,13 +673,22 @@ class FraudSignatureDetector:
                         e5 = min(1.0, 0.78 + 0.06 * min(3.6, ratio - 3.0))
                         evidence["PEER_CHANNEL_BREAK"] = e5
                         drivers["PEER_CHANNEL_BREAK"] = (
-                            f"PEER_CHANNEL_BREAK: domestic peer (0 prior FX/gambling/cash) fired "
-                            f"{liq_count} high-risk txns ({ratio:.1f}x EWMA)"
+                            f"PEER_CHANNEL_BREAK: domestic everyday card (0 prior high-risk) fired "
+                            f"{liq_count} high-risk txns (CHF {amt:.0f}, {ratio:.1f}x usual ticket)"
                         )
 
         # --- Monitor 6: BIN_MERCHANT_WAVE ---
-        is_vel_hit = ("VELOCITY_BURST" in evidence) or (rapid_streak >= 3) or (count_10m >= 3)
-        if is_probe or is_vel_hit:
+        same_merch_small_rapid = (
+            st.credit_limit_chf > 0.0
+            and amt <= 0.01 * st.credit_limit_chf
+            and any(
+                0 <= (ts_ms - p.ts_ms) < _RAPID_SWIPE_MS
+                and ((merchant_id and p.merchant_id == merchant_id) or (terminal_id and p.terminal_id == terminal_id))
+                for p in st.history
+            )
+        )
+        is_vel_hit = ("VELOCITY_BURST" in evidence) or same_merch_small_rapid
+        if (is_probe and mcc != "4899") or is_vel_hit:
             m_keys: list[str] = []
             if merchant_id:
                 m_keys.append(f"merchant:{merchant_id}")
@@ -635,13 +700,22 @@ class FraudSignatureDetector:
                     e6 = min(1.0, 0.80 + 0.05 * (distinct_accts - 3))
                     evidence["BIN_MERCHANT_WAVE"] = e6
                     drivers["BIN_MERCHANT_WAVE"] = (
-                        f"BIN_MERCHANT_WAVE: {distinct_accts} distinct accounts probing/bursting "
+                        f"BIN_MERCHANT_WAVE: {distinct_accts} distinct cards probing/bursting "
                         f"at {hit_key} within 10m"
                     )
 
         # --- Monitor 7: SPLIT_TICKET_STRUCTURING ---
-        win_20m_amts = [p.amount_chf for p in st.history if 0 <= (ts_ms - p.ts_ms) <= _TWENTY_MIN_MS]
-        win_20m_amts.append(amt)
+        win_20m_amts = (
+            [
+                p.amount_chf
+                for p in st.history
+                if 0 <= (ts_ms - p.ts_ms) <= _TWENTY_MIN_MS and p.merchant_id == merchant_id
+            ]
+            if merchant_id
+            else []
+        )
+        if merchant_id:
+            win_20m_amts.append(amt)
         if len(win_20m_amts) >= 3:
             best_split: tuple[int, float, float, float] | None = None
             all_prior = list(st.recent_amounts)
@@ -672,8 +746,8 @@ class FraudSignatureDetector:
                 e7 = min(1.0, 0.78 + 0.10 * min(2.2, ratio - 1.0))
                 evidence["SPLIT_TICKET_STRUCTURING"] = e7
                 drivers["SPLIT_TICKET_STRUCTURING"] = (
-                    f"SPLIT_TICKET_STRUCTURING: {k_cnt} swipes in 20m "
-                    f"(CV={cv_val:.3f}<0.08, sum={cum_sum:.2f}>Q90={acct_q90:.2f})"
+                    f"SPLIT_TICKET_STRUCTURING: {k_cnt} near-identical swipes at {merchant_id} in 20m "
+                    f"(total CHF {cum_sum:.2f} > Q90 CHF {acct_q90:.2f}, CV={cv_val:.3f})"
                 )
 
         # --- Noisy-OR Combination: P_fraud = 1 - prod(1 - w_i * e_i) ---
@@ -706,6 +780,8 @@ class FraudSignatureDetector:
         if gap_ms is not None:
             st.recent_gaps_ms.append(gap_ms)
             st.ewma_gap_ms = gap_ms if st.ewma_gap_ms == 0.0 else (0.2 * gap_ms + 0.8 * st.ewma_gap_ms)
+            if gap_ms > 0.0:
+                self._portfolio_gaps_ms.append(gap_ms)
 
         st.last_ts_ms = ts_ms if st.last_ts_ms is None else max(st.last_ts_ms, ts_ms)
         st.txn_count += 1
@@ -731,26 +807,33 @@ class FraudSignatureDetector:
                 is_high_risk=is_high_risk,
                 is_probe=is_probe,
                 is_unseen=is_unseen_curr,
+                merchant_id=merchant_id,
+                terminal_id=terminal_id,
             )
         )
 
         self._portfolio_amounts.append(amt)
         self._portfolio_dirty_count += 1
+        self._portfolio_spend_10m.append((ts_ms, ev.account_id))
 
-        # Record completed benign 10m window counts into peer velocity fence (never intra-burst).
+        # Record completed 10m window counts into peer velocity fence; never censor count-fence-only
+        # velocity flags (avoids right-truncation death spiral while MAD resists fraud wave outliers).
+        non_vel_or_rapid_fraud = bool(
+            (set(fired_sigs) - {"VELOCITY_BURST"}) or rapid_streak >= 4
+        )
         if st.win10m_start_ts_ms is None:
             st.win10m_start_ts_ms = ts_ms
             st.win10m_count = 1
-            st.win10m_had_fraud = is_suspect
+            st.win10m_had_fraud = non_vel_or_rapid_fraud
         elif (ts_ms - st.win10m_start_ts_ms) > _TEN_MIN_MS:
             if not st.win10m_had_fraud and st.win10m_count > 0:
                 self._record_velocity_sample_locked(peer_key, st.win10m_count)
             st.win10m_start_ts_ms = ts_ms
             st.win10m_count = 1
-            st.win10m_had_fraud = is_suspect
+            st.win10m_had_fraud = non_vel_or_rapid_fraud
         else:
             st.win10m_count += 1
-            if is_suspect:
+            if non_vel_or_rapid_fraud:
                 st.win10m_had_fraud = True
 
         if not is_suspect:
@@ -882,6 +965,9 @@ class FraudSurgeMonitor:
         periodic_emit_s: float = 30.0,
         default_baseline_rate: float = 0.002,
         default_window_txns: int = 200,
+        min_window_txns: int = 6,
+        min_surge_fraud_txns: int = 2,
+        step_interval_s: float = 5.0,
     ) -> None:
         if isinstance(window_s, bool) or not isinstance(window_s, int) or window_s < 1:
             raise ValueError(f"window_s must be int >= 1, got {window_s!r}")
@@ -906,9 +992,14 @@ class FraudSurgeMonitor:
         self._cusum_h_k = float(cusum_h_k)
         self._recovery_windows = recovery_windows
         self._periodic_emit_ms = int(periodic_emit_s * 1000)
+        self._min_window_txns = max(1, int(min_window_txns))
+        self._min_surge_fraud_txns = max(1, int(min_surge_fraud_txns))
+        self._step_interval_ms = max(0, int(step_interval_s * 1000))
+        self._last_step_ts_ms: int | None = None
 
+        self._default_baseline_rate = max(1e-4, min(1.0, float(default_baseline_rate)))
         self._mu0 = max(0.0, min(1.0, float(default_baseline_rate)))
-        eff_mu = max(self._mu0, 1e-4)
+        eff_mu = self._mu0 if self._mu0 > 0.0 else self._default_baseline_rate
         self._sigma0 = math.sqrt(eff_mu * (1.0 - eff_mu) / max(1, default_window_txns))
         self._sigma_z = self._compute_sigma_z(self._sigma0)
         self._ucl_warn = self._mu0 + self._ucl_warn_k * self._sigma_z
@@ -956,7 +1047,7 @@ class FraudSurgeMonitor:
         mu0, mad = _median_and_mad(rates)
         robust_sd = 1.4826 * mad
         n_win = max(1.0, float(statistics.median(ns)))
-        eff_mu = max(mu0, 1e-4)
+        eff_mu = mu0 if mu0 > 0.0 else self._default_baseline_rate
         binom_sd = math.sqrt(eff_mu * (1.0 - eff_mu) / n_win)
         sigma0 = max(robust_sd, binom_sd, 1e-6)
 
@@ -971,6 +1062,7 @@ class FraudSurgeMonitor:
             self._cusum_stat = 0.0
             self._state = "NORMAL"
             self._calm_streak = 0
+            self._last_step_ts_ms = None
             return self._mu0, self._sigma0
 
     def spc_params(self) -> dict[str, float | str]:
@@ -1005,15 +1097,17 @@ class FraudSurgeMonitor:
         w_fraud = min(w_txns, max(0, int(window_fraud_txns)))
         w_chf = max(0.0, float(window_fraud_chf))
         r_t = (w_fraud / w_txns) if w_txns > 0 else 0.0
+        # Prevent a single stray flagged txn during small-sample warmup from poisoning EWMA/CUSUM.
+        r_spc = r_t if (w_fraud >= self._min_surge_fraud_txns or r_t <= self._ucl_warn) else self._mu0
 
         # One-sided upper EWMA (reflected at baseline mu_0 to avoid downward inertia).
-        raw_ewma = self._lambda * r_t + (1.0 - self._lambda) * self._ewma_rate
+        raw_ewma = self._lambda * r_spc + (1.0 - self._lambda) * self._ewma_rate
         self._ewma_rate = min(1.0, max(self._mu0, raw_ewma))
 
-        # Page's One-Sided CUSUM: S_t = max(0, S_{t-1} + (r_t - mu_0 - 0.5*sigma_0)).
+        # Page's One-Sided CUSUM: S_t = max(0, S_{t-1} + (r_spc - mu_0 - 0.5*sigma_0)).
         self._cusum_stat = max(
             0.0,
-            self._cusum_stat + (r_t - self._mu0 - self._cusum_slack_k * self._sigma0),
+            self._cusum_stat + (r_spc - self._mu0 - self._cusum_slack_k * self._sigma0),
         )
 
         prev_state = self._state
@@ -1021,7 +1115,7 @@ class FraudSurgeMonitor:
         ewma_crit = self._ewma_rate > self._ucl_crit
         cusum_warn = self._cusum_stat >= 0.5 * self._cusum_h
         cusum_crit = self._cusum_stat >= self._cusum_h
-        is_calm_window = r_t <= self._ucl_warn
+        is_calm_window = r_spc <= self._ucl_warn
 
         if self._state == "NORMAL":
             self._calm_streak = 0
@@ -1029,7 +1123,7 @@ class FraudSurgeMonitor:
                 # Step through ELEVATED first so a single transient window never pages SURGE.
                 self._state = "ELEVATED"
         elif self._state == "ELEVATED":
-            if ewma_crit or cusum_crit:
+            if (ewma_crit or cusum_crit) and r_spc > (self._mu0 + self._cusum_slack_k * self._sigma0):
                 self._state = "SURGE"
                 self._calm_streak = 0
             elif is_calm_window:
@@ -1079,7 +1173,8 @@ class FraudSurgeMonitor:
 
     def _build_event_locked(self, ts_ms: int) -> FraudSurgeEvent:
         self._surge_seq += 1
-        rate_ratio = self._last_rate / max(self._mu0, 1e-4)
+        denom = self._mu0 if self._mu0 > 0.0 else self._default_baseline_rate
+        rate_ratio = self._last_rate / max(denom, 1e-4)
         dom_sig = self._dominant_signature(self._last_sig_counts)
         return FraudSurgeEvent(
             surge_id=f"surge-{ts_ms}-{self._surge_seq:04d}",
@@ -1167,6 +1262,29 @@ class FraudSurgeMonitor:
                         else:
                             self._rolling_sig_counts[sig] = rem
 
+            self._last_window_txns = self._rolling_txns
+            self._last_window_fraud_txns = self._rolling_fraud_txns
+            self._last_window_fraud_chf = round(self._rolling_fraud_chf, 2)
+            self._last_rate = (
+                self._rolling_fraud_txns / self._rolling_txns if self._rolling_txns > 0 else 0.0
+            )
+            self._last_sig_counts = dict(self._rolling_sig_counts)
+
+            # Bulk batches (>= 4 events) step immediately; single-event live ticks gate on
+            # min_window_txns + step_interval_ms so post-reset warmup noise never false-surges.
+            step_clock = max((ev.ts_ms for ev in events), default=eff_now)
+            is_bulk = len(events) >= 4
+            step_due = is_bulk or (
+                self._rolling_txns >= self._min_window_txns
+                and (
+                    self._last_step_ts_ms is None
+                    or (step_clock - self._last_step_ts_ms) >= self._step_interval_ms
+                )
+            )
+            if not (force_emit or step_due):
+                return None
+
+            self._last_step_ts_ms = step_clock
             return self._step_spc_locked(
                 ts_ms=eff_now,
                 window_txns=self._rolling_txns,
@@ -1201,6 +1319,7 @@ class FraudSurgeMonitor:
             self._last_window_fraud_chf = 0.0
             self._last_sig_counts = {}
             self._last_emit_ts_ms = eff_ts
+            self._last_step_ts_ms = None
             return self._build_event_locked(eff_ts)
 
 
