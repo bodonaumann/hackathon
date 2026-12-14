@@ -1408,6 +1408,75 @@ def test_e2e_fraud_wave_lifecycle_spc_sse_zoom_and_recovery(e2e_store: EventStor
     asyncio.run(_run())
 
 
+async def _wait_for_flowable_trace(
+    flw: Any,
+    run_id: str,
+    required_activity: str,
+    *,
+    timeout_s: float = 10.0,
+    poll_s: float = 0.1,
+) -> list[dict[str, Any]]:
+    """Poll Flowable historic trace until `required_activity` commits or timeout elapses."""
+    deadline = time.monotonic() + timeout_s
+    trace: list[dict[str, Any]] = []
+    while True:
+        trace = list(await flw.get_process_trace(run_id))
+        if any(item.get("activity_id") == required_activity for item in trace):
+            return trace
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            return trace
+        await asyncio.sleep(min(poll_s, remaining))
+
+
+def test_wait_for_flowable_trace_polls_until_terminal_activity() -> None:
+    """Bounded poll waits through uncommitted PG READ COMMITTED trace until endAlert lands."""
+
+    class _FakeFlowable:
+        def __init__(self, responses: list[list[dict[str, Any]]]) -> None:
+            self._responses = responses
+            self.calls = 0
+
+        async def get_process_trace(self, run_id: str) -> list[dict[str, Any]]:
+            assert run_id == "pi-42"
+            idx = min(self.calls, len(self._responses) - 1)
+            self.calls += 1
+            return self._responses[idx]
+
+    async def _run() -> None:
+        # Simulates Flowable still committing: [] -> partial without endAlert -> full with endAlert
+        fake = _FakeFlowable(
+            [
+                [],
+                [{"activity_id": "startMonitor"}, {"activity_id": "triage_alerts"}],
+                [
+                    {"activity_id": "startMonitor"},
+                    {"activity_id": "triage_alerts"},
+                    {"activity_id": "endAlert"},
+                ],
+            ]
+        )
+        trace = await _wait_for_flowable_trace(
+            fake, "pi-42", "endAlert", timeout_s=1.0, poll_s=0.01
+        )
+        assert fake.calls == 3
+        assert [item["activity_id"] for item in trace] == [
+            "startMonitor",
+            "triage_alerts",
+            "endAlert",
+        ]
+
+        # Bounded timeout returns last observed trace without hanging
+        stalled = _FakeFlowable([[{"activity_id": "triage_alerts"}]])
+        partial = await _wait_for_flowable_trace(
+            stalled, "pi-42", "endAlert", timeout_s=0.05, poll_s=0.01
+        )
+        assert stalled.calls >= 2
+        assert [item["activity_id"] for item in partial] == ["triage_alerts"]
+
+    asyncio.run(_run())
+
+
 @pytest.mark.skipif(
     not (DATABASE_URL and FLOWABLE_URL),
     reason="DATABASE_URL and FLOWABLE_URL must both be set for real Flowable + PG17 fraud E2E test",
@@ -1622,10 +1691,14 @@ def test_e2e_real_flowable_and_postgres_fraud_surge_escalation() -> None:
             )
 
             # Verify real Flowable 7.1.0 historic trace took flow_alert -> triage_alerts -> endAlert
+            # Poll boundedly so Flowable finishes endAlert & commits its PG CommandContext txn
+            # before trace assertions and server/schema teardown.
             async with FlowableClient(
                 FLOWABLE_URL, username=flowable_user, password=flowable_pass
             ) as flw:
-                trace = await flw.get_process_trace(run_id)
+                trace = await _wait_for_flowable_trace(
+                    flw, run_id, "endAlert", timeout_s=10.0, poll_s=0.1
+                )
                 activity_ids = [item["activity_id"] for item in trace]
                 for expected_id in (
                     "startMonitor",
