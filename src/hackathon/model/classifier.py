@@ -9,6 +9,8 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import linear_sum_assignment
 from scipy.special import softmax
+from sklearn.decomposition import PCA
+from sklearn.metrics import davies_bouldin_score, silhouette_score
 from sklearn.mixture import GaussianMixture
 
 from hackathon.contract.loader import DatasetBundle
@@ -89,9 +91,26 @@ class AdaptiveWeights:
     feature_weights: dict[str, float]
     block_active_counts: dict[str, int]
     dropped_features: tuple[str, ...]
+    drop_reasons: dict[str, str]
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+@dataclass(frozen=True)
+class ClusterQuality:
+    spend_silhouette: float
+    spend_davies_bouldin: float
+    gmm_bic: float
+    pca_explained_variance: tuple[float, float]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "spend_silhouette": self.spend_silhouette,
+            "spend_davies_bouldin": self.spend_davies_bouldin,
+            "gmm_bic": self.gmm_bic,
+            "pca_explained_variance": list(self.pca_explained_variance),
+        }
 
 
 @dataclass(frozen=True)
@@ -99,6 +118,8 @@ class ClassificationResult:
     predictions: pd.DataFrame
     adaptive_weights: AdaptiveWeights
     segment_profiles: pd.DataFrame
+    cluster_quality: ClusterQuality
+    feature_matrix: pd.DataFrame
 
 
 def _robust_standardize(df: pd.DataFrame) -> pd.DataFrame:
@@ -127,6 +148,7 @@ def compute_adaptive_weights(
     all_cols = [c for cols in blocks.values() for c in cols if c in features.columns]
     raw_weights: dict[str, float] = {}
     dropped: list[str] = []
+    drop_reasons: dict[str, str] = {}
     active_cols: list[str] = []
 
     for col in all_cols:
@@ -136,12 +158,20 @@ def compute_adaptive_weights(
         if len(vals) < 2:
             raw_weights[col] = 0.0
             dropped.append(col)
+            drop_reasons[col] = "insufficient_rows"
             continue
         std = float(np.std(vals))
         q01, q99 = np.quantile(vals, [0.01, 0.99])
-        if std < 1e-8 or (q99 - q01) < 1e-8:
+        if std < 1e-8:
             raw_weights[col] = 0.0
             dropped.append(col)
+            v0 = float(vals[0])
+            drop_reasons[col] = f"const={v0:g}"
+            continue
+        if (q99 - q01) < 1e-8:
+            raw_weights[col] = 0.0
+            dropped.append(col)
+            drop_reasons[col] = "zero_p01_p99_spread"
             continue
         active_cols.append(col)
         raw_weights[col] = 1.0 - null_rate
@@ -195,6 +225,7 @@ def compute_adaptive_weights(
         feature_weights=final_weights,
         block_active_counts=block_active_counts,
         dropped_features=tuple(sorted(dropped)),
+        drop_reasons=drop_reasons,
     )
 
 
@@ -284,7 +315,7 @@ def _classify_spend_persona_axis(
     aw: AdaptiveWeights,
     *,
     seed: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float, float, float]:
     """Axis B: adaptive-weighted GMM + Hungarian-aligned behavioral spend personas."""
     cols = list(FEATURE_BLOCKS["spend_mix"]) + list(FEATURE_BLOCKS["channel_fx"])
     active = [c for c in cols if aw.feature_weights.get(c, 0.0) > 0.0]
@@ -295,6 +326,9 @@ def _classify_spend_persona_axis(
             np.array(["EVERYDAY_DOMESTIC"] * n),
             np.full(n, 0.5),
             np.zeros(n, dtype=bool),
+            0.0,
+            0.0,
+            0.0,
         )
 
     w_vec = np.array([aw.feature_weights[c] for c in active], dtype=float)
@@ -327,6 +361,7 @@ def _classify_spend_persona_axis(
     )
     gmm.fit(x_mat)
     gmm_raw_probs = gmm.predict_proba(x_mat)  # (n, k)
+    gmm_bic = float(gmm.bic(x_mat))
     log_dens = gmm.score_samples(x_mat)
     outlier_cut = float(np.quantile(log_dens, 0.015))
     is_outlier = log_dens < outlier_cut
@@ -348,7 +383,14 @@ def _classify_spend_persona_axis(
     idx = np.argmax(blended, axis=1)
     labels = np.array([SPEND_PERSONAS[i] for i in idx])
     confs = blended[np.arange(n), idx]
-    return labels, confs, is_outlier
+
+    n_unique = len(set(idx.tolist()))
+    if 2 <= n_unique < n:
+        sil = float(silhouette_score(x_mat, idx))
+        db = float(davies_bouldin_score(x_mat, idx))
+    else:
+        sil, db = 0.0, 0.0
+    return labels, confs, is_outlier, round(sil, 4), round(db, 4), round(gmm_bic, 2)
 
 
 def _classify_trajectory_axis(feat: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
@@ -362,23 +404,30 @@ def _classify_trajectory_axis(feat: pd.DataFrame) -> tuple[np.ndarray, np.ndarra
     stress_on = feat["late_stress_onset"].to_numpy(dtype=float)
 
     # Composite directional drift signals (dimensionless, invariant to CHF scale)
-    growth_sig = 0.50 * sp_vel + 0.35 * np.clip(fr_vel, -1.5, 1.5) + 1.8 * np.clip(sp_slope, -0.5, 0.5)
-    attrit_sig = -growth_sig
-    stress_sig = (
-        -3.2 * np.minimum(0.0, pay_delta)
-        + 3.0 * np.maximum(0.0, stress_on)
-        + 1.8 * np.maximum(0.0, util_slp)
+    growth_sig = (
+        0.55 * sp_vel + 0.35 * np.clip(fr_vel, -1.5, 1.5) + 2.2 * np.clip(sp_slope, -0.5, 0.5)
     )
+    attrit_sig = -growth_sig
+
+    # Rising utilization alone on a healthy full payer is growth, NOT financial stress.
+    # Require genuine payment deterioration (>=15% H2 drop) or H2 onset (>=30% net stress cycles).
+    pay_decay = np.maximum(0.0, -pay_delta)
+    onset = np.maximum(0.0, stress_on)
+    util_rise = np.maximum(0.0, util_slp)
+    has_stress_shift = ((pay_decay >= 0.15) | (onset >= 0.30)).astype(float)
+    stress_sig = (
+        4.2 * pay_decay + 3.6 * onset + 1.4 * util_rise * has_stress_shift
+    ) * has_stress_shift
 
     scores = np.zeros((n, len(TRAJECTORY_CLASSES)), dtype=float)
-    # 0: STABLE (baseline when no strong directional drift or stress onset)
-    scores[:, 0] = 2.0 - 2.2 * np.abs(growth_sig) - 2.0 * stress_sig
+    # 0: STABLE
+    scores[:, 0] = 2.45 - 2.6 * np.abs(growth_sig) - 2.6 * stress_sig
     # 1: GROWING
-    scores[:, 1] = 3.8 * growth_sig + 0.25 - 1.5 * stress_sig
+    scores[:, 1] = 4.0 * growth_sig + 0.30 - 2.4 * stress_sig
     # 2: SILENT_ATTRITION
-    scores[:, 2] = 3.6 * attrit_sig + 0.25 - 1.5 * stress_sig
+    scores[:, 2] = 4.0 * attrit_sig + 0.30 - 2.4 * stress_sig
     # 3: EMERGING_STRESS
-    scores[:, 3] = 3.4 * stress_sig - 0.15
+    scores[:, 3] = 3.8 * stress_sig - 0.55
 
     probs = softmax(scores, axis=1)
     idx = np.argmax(probs, axis=1)
@@ -387,19 +436,50 @@ def _classify_trajectory_axis(feat: pd.DataFrame) -> tuple[np.ndarray, np.ndarra
     return labels, confs
 
 
-def _format_top_drivers(z_feat: pd.DataFrame, aw: AdaptiveWeights, top_k: int = 3) -> list[str]:
+def _compute_pca_projection(
+    z_feat: pd.DataFrame, aw: AdaptiveWeights
+) -> tuple[np.ndarray, np.ndarray, tuple[float, float]]:
     cols = [c for c in z_feat.columns if aw.feature_weights.get(c, 0.0) > 0.0]
-    if not cols:
-        return ["none"] * len(z_feat)
+    n = len(z_feat)
+    if len(cols) < 2 or n < 3:
+        return np.zeros(n), np.zeros(n), (0.0, 0.0)
     w = np.array([aw.feature_weights[c] for c in cols], dtype=float)
-    z_mat = z_feat[cols].to_numpy(dtype=float)
-    weighted = z_mat * w
+    x_mat = z_feat[cols].to_numpy(dtype=float) * w
+    pca = PCA(n_components=2, svd_solver="full")
+    coords = pca.fit_transform(x_mat)
+    evr = pca.explained_variance_ratio_
+    return (
+        np.round(coords[:, 0], 4),
+        np.round(coords[:, 1], 4),
+        (round(float(evr[0]), 4), round(float(evr[1]), 4)),
+    )
+
+
+def _format_top_drivers(z_feat: pd.DataFrame, aw: AdaptiveWeights) -> list[str]:
+    """Return one top active driver per analytical axis (PAY, SPEND, DRIFT) for explainability."""
+    axis_groups: tuple[tuple[str, tuple[str, ...]], ...] = (
+        ("PAY", FEATURE_BLOCKS["payment_discipline"] + FEATURE_BLOCKS["credit_stress"]),
+        ("SPEND", FEATURE_BLOCKS["spend_mix"] + FEATURE_BLOCKS["channel_fx"]),
+        ("DRIFT", FEATURE_BLOCKS["trajectory"]),
+    )
+    active_by_axis: list[tuple[str, list[str], np.ndarray]] = []
+    for tag, cols in axis_groups:
+        act = [c for c in cols if c in z_feat.columns and aw.feature_weights.get(c, 0.0) > 0.0]
+        if act:
+            # Rank within each axis by |z| (not global weight) so high-weight FX cannot mask risk
+            active_by_axis.append((tag, act, z_feat[act].to_numpy(dtype=float)))
+
+    if not active_by_axis:
+        return ["none"] * len(z_feat)
+
     out: list[str] = []
     for i in range(len(z_feat)):
-        row = weighted[i]
-        top_idx = np.argsort(np.abs(row))[::-1][:top_k]
-        parts = [f"{cols[j]}={z_mat[i, j]:+.1f}z" for j in top_idx]
-        out.append(", ".join(parts))
+        parts: list[str] = []
+        for tag, act, z_mat in active_by_axis:
+            row = z_mat[i]
+            best_j = int(np.argmax(np.abs(row)))
+            parts.append(f"{tag}:{act[best_j]}={row[best_j]:+.1f}z")
+        out.append(" · ".join(parts))
     return out
 
 
@@ -438,11 +518,12 @@ class CustomerClassifier:
         z_feat = _robust_standardize(feat)
 
         pay_labels, pay_confs = _classify_payment_axis(feat)
-        spend_labels, spend_confs, is_outlier = _classify_spend_persona_axis(
+        spend_labels, spend_confs, is_outlier, sil, db, bic = _classify_spend_persona_axis(
             feat, z_feat, aw, seed=self.seed
         )
         traj_labels, traj_confs = _classify_trajectory_axis(feat)
-        drivers = _format_top_drivers(z_feat, aw, top_k=3)
+        pc1, pc2, evr = _compute_pca_projection(z_feat, aw)
+        drivers = _format_top_drivers(z_feat, aw)
 
         preds = pd.DataFrame(
             {
@@ -453,13 +534,23 @@ class CustomerClassifier:
                 "trajectory_class": traj_labels,
                 "trajectory_conf": np.round(traj_confs, 4),
                 "is_outlier": is_outlier,
+                "pc1": pc1,
+                "pc2": pc2,
                 "top_drivers": drivers,
             },
             index=feat.index,
         )
         profiles = _build_segment_profiles(preds, ff)
+        quality = ClusterQuality(
+            spend_silhouette=sil,
+            spend_davies_bouldin=db,
+            gmm_bic=bic,
+            pca_explained_variance=evr,
+        )
         return ClassificationResult(
             predictions=preds,
             adaptive_weights=aw,
             segment_profiles=profiles,
+            cluster_quality=quality,
+            feature_matrix=feat,
         )

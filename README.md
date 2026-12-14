@@ -30,7 +30,13 @@ uv run ruff check src tests
   ```bash
   uv run hackathon-classify --in <dataset_dir_or_zip> --out <output_dir>
   ```
-  Writes `classifications.csv`, `segment_profiles.csv`, `diagnostics.json`, and executive `summary.md`.
+  Writes `classifications.csv`, `segment_profiles.csv`, `diagnostics.json`, `summary.md`, and self-contained interactive `dashboard.html`.
+- **Multi-dataset interactive dashboard & Traefik deployment:**
+  ```bash
+  uv run python scripts/build_site.py
+  docker compose -f docker/docker-compose.dashboard.yml up -d
+  ```
+  Builds `out/public_site/index.html` across Seed Swiss, Real UCI + Sparkov, Real UCI, and 5 synthetic shift worlds + blind benchmark, served at `https://hackathon.naumann.cloud`.
 - **Blind multi-world benchmark:**
   ```bash
   uv run python -m hackathon.eval.benchmark

@@ -62,6 +62,6 @@ def test_multiworld_benchmark_enforces_invariance_and_cross_world_bars() -> None
     mean_pay_f1 = sum(w.payment_macro_f1 for w in report.worlds) / len(report.worlds)
     mean_spend_ari = sum(w.spend_ari for w in report.worlds) / len(report.worlds)
     mean_traj_f1 = sum(w.trajectory_macro_f1 for w in report.worlds) / len(report.worlds)
-    assert mean_pay_f1 >= 0.72, f"mean payment macro-F1 {mean_pay_f1:.3f}"
-    assert mean_spend_ari >= 0.45, f"mean spend ARI {mean_spend_ari:.3f}"
-    assert mean_traj_f1 >= 0.65, f"mean trajectory macro-F1 {mean_traj_f1:.3f}"
+    assert mean_pay_f1 >= 0.75, f"mean payment macro-F1 {mean_pay_f1:.3f}"
+    assert mean_spend_ari >= 0.80, f"mean spend ARI {mean_spend_ari:.3f}"
+    assert mean_traj_f1 >= 0.80, f"mean trajectory macro-F1 {mean_traj_f1:.3f}"

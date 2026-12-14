@@ -91,7 +91,20 @@ Every account is classified along three orthogonal behavioral axes (plus soft pr
 ## [EVAL-1] Multi-World Benchmark Bars
 
 Every model revision is scored blind (ground truth withheld from training/fitting) across all 5 scenarios:
-- **Hidden-label accuracy:** Adjusted Rand Index (ARI), Normalized Mutual Information (NMI), and macro-F1 on Payment Behavior and Trajectory axes.
-- **Noise invariance:** Agreement (ARI / label-match rate) between clean `baseline` and its noisy twin `prod-dirty-noise` (same seed).
-- **Bootstrap stability:** Mean ARI across resampled fits on target dataset (including `full_dataset.zip`).
-- **Drift recall:** Recall on `SILENT_ATTRITION` and `EMERGING_STRESS` in `abrupt-drift`.
+- **Hidden-label accuracy:** Adjusted Rand Index (ARI), Normalized Mutual Information (NMI), and macro-F1 on Payment Behavior (`>=0.75`), Spend Persona (`ARI >= 0.80`), and Trajectory (`>=0.80`) axes, plus `SILENT_ATTRITION` and `EMERGING_STRESS` Recall & Precision.
+- **Noise invariance:** Agreement (ARI / label-match rate) between clean `baseline` and its noisy twin `prod-dirty-noise` (same seed) across all 3 axes.
+- **Scale invariance:** Agreement between `baseline` and `1.8×` rescaled CHF twin (`>=0.98` pay, `>=0.95` spend/traj).
+- **Bootstrap stability:** Mean ARI across resampled fits on target dataset (including `full_dataset.zip` and real UCI 500).
+
+## [REPORT-1] Interactive Visual Dashboard & Printable Report
+
+- `src/hackathon/report/dashboard.py` renders a zero-dependency single-file interactive HTML/SVG/Canvas dashboard (`dashboard.html` per CLI run, or multi-dataset portfolio site via `scripts/build_site.py`):
+  - Multi-dataset switcher + `Compare vs` baseline reference with Jensen-Shannon Divergence (`JSD`), per-account normalized KPI deltas, and All-Worlds 100% category-shift strips.
+  - Contract vs Actual Payment Behavior alluvial flow with exact `Hidden Risk` (`FULL` + stressed payment) and `Silent Good-Payer` (`MINP` + `TRANSACTOR`) click-through drill-down.
+  - HiDPI 2D PCA cluster map with pixel-space 68% covariance ellipses, collision-free centroid pills, and semantic biplot pole labels.
+  - 3-mode (`Count` / `Risk Lift O/E` / `CHF Exposure`) Payment × Spend matrix, L2-normalized adaptive weight delta visualizer with `drop_reasons`, blind 5-world dot-range benchmark, searchable/sortable Account Explorer with axis-aware `PAY · SPEND · DRIFT` drivers + RFC-4180 CSV export, Light/Dark toggle, and print-safe PDF stylesheet.
+
+## [DEPLOY-1] Public Dashboard Deployment (Traefik on `hp04`)
+
+- `docker/docker-compose.dashboard.yml` + `docker/nginx.conf` serve `out/public_site/index.html` from a hardened read-only `nginx:1.27-alpine` container (`cap_drop: ALL`, CSP/nosniff/DENY headers, gzip) on `docker_discovery` with Traefik `Host(\`hackathon.naumann.cloud\`)` and ACME `mytlschallenge`.
+- Traefik's `--providers.docker.constraints` allowlist on `hp04` (`/home/cloud/docker/docker-compose.override.yml`) must include `Label(\`com.docker.compose.project\`,\`hackathon\`)` for public HTTPS routing.

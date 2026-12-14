@@ -10,6 +10,7 @@ import pandas as pd
 
 from hackathon.contract import load_dataset
 from hackathon.model import CustomerClassifier
+from hackathon.report import render_dashboard_html
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -110,6 +111,7 @@ def main(argv: list[str] | None = None) -> int:
     diag_payload = {
         "input": str(in_path),
         "diagnostics": bundle.diagnostics.to_dict(),
+        "cluster_quality": result.cluster_quality.to_dict(),
         "adaptive_weights": result.adaptive_weights.to_dict(),
     }
     (out_dir / "diagnostics.json").write_text(
@@ -124,6 +126,9 @@ def main(argv: list[str] | None = None) -> int:
         result.segment_profiles,
     )
     (out_dir / "summary.md").write_text(summary_md, encoding="utf-8")
+
+    dash_html = render_dashboard_html(datasets={in_path.name: (bundle, result)})
+    (out_dir / "dashboard.html").write_text(dash_html, encoding="utf-8")
     return 0
 
 

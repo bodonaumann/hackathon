@@ -40,6 +40,7 @@ def test_adaptive_weights_drop_constant_attenuate_noise_and_balance_blocks() -> 
     aw = compute_adaptive_weights(df, blocks)
 
     assert "const_col" in aw.dropped_features
+    assert aw.drop_reasons["const_col"].startswith("const=")
     assert aw.feature_weights["const_col"] == 0.0
     assert aw.feature_weights["pure_noise"] < 0.5 * aw.feature_weights["sig_a"]
 
@@ -75,16 +76,23 @@ def test_classifier_outputs_valid_3_axes_and_hits_accuracy_bars_on_baseline(
     assert ((preds["payment_conf"] >= 0.0) & (preds["payment_conf"] <= 1.0)).all()
     assert ((preds["spend_conf"] >= 0.0) & (preds["spend_conf"] <= 1.0)).all()
     assert ((preds["trajectory_conf"] >= 0.0) & (preds["trajectory_conf"] <= 1.0)).all()
-    assert preds["top_drivers"].str.len().gt(0).all()
+    assert preds["top_drivers"].str.contains("PAY:").all()
+    assert preds["top_drivers"].str.contains("SPEND:").all()
+    assert preds["top_drivers"].str.contains("DRIFT:").all()
 
     gt = pd.read_csv(truth_p).set_index("account_id").reindex(preds.index)
     pay_f1 = f1_score(gt["payment_class"], preds["payment_class"], average="macro")
     spend_ari = adjusted_rand_score(gt["spend_persona"], preds["spend_persona"])
     traj_f1 = f1_score(gt["trajectory_class"], preds["trajectory_class"], average="macro")
 
-    assert pay_f1 >= 0.72, f"payment macro-F1 too low: {pay_f1:.3f}"
-    assert spend_ari >= 0.45, f"spend persona ARI too low: {spend_ari:.3f}"
-    assert traj_f1 >= 0.65, f"trajectory macro-F1 too low: {traj_f1:.3f}"
+    assert pay_f1 >= 0.75, f"payment macro-F1 too low: {pay_f1:.3f}"
+    assert spend_ari >= 0.80, f"spend persona ARI too low: {spend_ari:.3f}"
+    assert traj_f1 >= 0.80, f"trajectory macro-F1 too low: {traj_f1:.3f}"
+    assert {"pc1", "pc2"} <= set(preds.columns)
+    assert np.isfinite(preds[["pc1", "pc2"]].to_numpy(dtype=float)).all()
+    assert res.cluster_quality.spend_silhouette > 0.15
+    assert res.cluster_quality.spend_davies_bouldin > 0.0
+    assert np.isfinite(res.cluster_quality.gmm_bic)
 
 
 def test_classifier_is_noise_invariant_between_clean_and_dirty_twin(tmp_path: Path) -> None:

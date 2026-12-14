@@ -14,6 +14,7 @@ from sklearn.metrics import (
     adjusted_rand_score,
     f1_score,
     normalized_mutual_info_score,
+    precision_score,
     recall_score,
 )
 
@@ -40,7 +41,9 @@ class WorldMetrics:
     spend_nmi: float
     trajectory_macro_f1: float
     attrition_recall: float
+    attrition_precision: float
     emerging_stress_recall: float
+    emerging_stress_precision: float
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -127,6 +130,13 @@ def _class_recall(y_true: pd.Series, y_pred: pd.Series, label: str) -> float:
     if not mask.any():
         return 1.0
     return float(recall_score(mask, y_pred == label, zero_division=0))
+
+
+def _class_precision(y_true: pd.Series, y_pred: pd.Series, label: str) -> float:
+    pred_mask = y_pred == label
+    if not pred_mask.any():
+        return 1.0 if not (y_true == label).any() else 0.0
+    return float(precision_score(y_true == label, pred_mask, zero_division=0))
 
 
 def measure_bootstrap_stability(
@@ -231,8 +241,20 @@ def run_multiworld_benchmark(
                         ),
                         4,
                     ),
+                    attrition_precision=round(
+                        _class_precision(
+                            gt["trajectory_class"], preds["trajectory_class"], "SILENT_ATTRITION"
+                        ),
+                        4,
+                    ),
                     emerging_stress_recall=round(
                         _class_recall(
+                            gt["trajectory_class"], preds["trajectory_class"], "EMERGING_STRESS"
+                        ),
+                        4,
+                    ),
+                    emerging_stress_precision=round(
+                        _class_precision(
                             gt["trajectory_class"], preds["trajectory_class"], "EMERGING_STRESS"
                         ),
                         4,

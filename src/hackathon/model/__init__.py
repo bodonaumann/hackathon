@@ -6,6 +6,7 @@ from hackathon.model.classifier import (
     TRAJECTORY_CLASSES,
     AdaptiveWeights,
     ClassificationResult,
+    ClusterQuality,
     CustomerClassifier,
     compute_adaptive_weights,
 )
@@ -16,6 +17,7 @@ __all__ = [
     "TRAJECTORY_CLASSES",
     "AdaptiveWeights",
     "ClassificationResult",
+    "ClusterQuality",
     "CustomerClassifier",
     "compute_adaptive_weights",
 ]
