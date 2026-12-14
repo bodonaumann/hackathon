@@ -1,0 +1,89 @@
+# Specification (`hackathon`)
+
+Living behavioral specification. Code, tests, and this file move in lockstep (see `.claude/skills/spec-sync/SKILL.md`).
+
+---
+
+## [DATA-1] Canonical 7-Table Schema
+
+Input datasets are directories (or `.zip` archives) containing 7 UTF-8 comma-separated CSVs with header row and empty cell = null:
+
+1. `customers.csv` (8 cols): `customer_id, first_name, family_name, birth_date, language_code, gender_code, branch_code, main_contact_id`
+2. `accounts.csv` (21 cols): `institution_code, account_type_code, account_id, customer_id, credit_limit_amt, cash_limit_amt, current_cycle_nbr, preferred_cycle_day, number_active_cards, current_balance_amt, auto_status_code, manual_status_code, direct_debit_flag, open_date, payment_history, highest_payment_date, highest_payment_amt, guarantee_type_code, fixed_payment_code, travel_insurance_flag, segment_code`
+3. `cards.csv` (29 cols): `card_id, account_id, customer_id, product, card_organization_code, card_number_hash, pan, card_status, plastic_status_code, plastic_id, plastic_issue_nbr, plastic_style_code, production_status_code, issue_date, valid_from_date, valid_to_date, embosser_name, currency_code, spending_limit_amt, cash_limit_amt, available_amt, transferable_credit_amt, holder_first_name, holder_family_name, holder_birth_date, branch_code, secure3d_enrolled, is_virtual, money_send_flag`
+4. `account_statements.csv` (15 cols): `statement_id, account_id, statement_date, period_start_date, period_end_date, payment_due_date, currency_code, opening_balance_amt, total_debits_amt, total_credits_amt, closing_balance_amt, closing_min_payment_amt, credit_limit_amt, fixed_payment_code, statement_type_code`
+5. `cleared_transactions.csv` (25 cols): `transaction_id, account_id, txn_type_code, txn_date, txn_currency, txn_amount, posting_currency, posting_amount, card_number_hash, debit_credit_code, mcc, on_statement_flag, txn_time, txn_description, posting_date, markup_pct, markup_amt, exchange_rate, authorization_code, merchant_id, merchant_name, merchant_city, merchant_country, terminal_id, dcc_flag`
+6. `merchant_categories.csv` (4 cols): `mcc, category_name, mcc_group, group_name`
+7. `txn_type_codes.csv` (5 cols): `institution_code, txn_type_code, description, type_group, debit_credit_code`
+
+## [DATA-2] Monetary Unit Normalization (CHF vs Rappen)
+
+The canonical dataset mixes CHF and Rappen (1/100 CHF):
+- **CHF columns:** `accounts.credit_limit_amt`, `accounts.cash_limit_amt`, `accounts.highest_payment_amt`, `cards.*_amt`, `cleared_transactions.txn_amount`, `cleared_transactions.posting_amount`.
+- **Rappen columns (divide by 100 → CHF):** `accounts.current_balance_amt`, ALL `account_statements.*_amt`.
+- **Auto-verification invariant:** Loader checks median ratio of `account_statements.credit_limit_amt / accounts.credit_limit_amt` (expected `~100.0` if Rappen, `~1.0` if already CHF) and cross-checks `cards.available_amt + current_balance_chf ≈ accounts.credit_limit_amt` on active single-card accounts. Normalization adapts cleanly if production exports statements in CHF instead of Rappen, logging detected scale in the diagnostic report.
+
+## [DATA-3] Denoising & Cycle Alignment
+
+- **Cycle alignment:** Aggregate transactions by statement periods (`period_start_date..period_end_date` from `account_statements.csv`), never raw calendar months, preventing partial edge-month distortion (e.g. half-populated start/end months).
+- **Reversal netting:** Separate reversal `txn_type_code`s (`1090`, `1100`, `1110`, `1120`, `1130`, `1150`, `1170`, `1180`) from organic spend; retain `reversal_rate` as its own signal.
+- **Pass-through separation:** Separate fees/interest (`1010`, `1020`, `1060`, `1070`) and payments (`1080`) from organic spend (`1030`, `1040`, `1140`, `1160`).
+- **Unknown codes & missingness:** Unknown `txn_type_code` or missing `mcc` never crash; map to explicit `UNKNOWN` bucket and report fraction in Data-Drift & Noise Diagnostic Report.
+- **Outlier protection:** Winsorize extreme single-transaction amounts using data-derived robust bounds (IQR / upper quantile) for aggregate spend features while recording `outlier_spike_flag` so genuine one-off whale events (tax/hospital) do not corrupt persona clustering.
+
+---
+
+## [MODEL-1] Three-Axis Customer Classification Taxonomy
+
+Every account is classified along three orthogonal behavioral axes (plus soft probabilities, confidence, outlier flag, and top-3 feature explanations):
+
+1. **Axis A — Payment Behavior (`payment_class`):**
+   - `TRANSACTOR`: consistently pays full balance; zero/negligible debit interest & delinquency.
+   - `CONVENIENCE_REVOLVER`: mostly full payer with occasional partial payment cycles.
+   - `CHRONIC_REVOLVER`: persistent carried balance, recurring partial/minimum payments, debit interest (`1010`).
+   - `CASH_GAMBLING_STRESS`: elevated ATM cash advance (`1140`) and/or gambling (`1040` / MCC `7995`) paired with elevated utilization or credit stress.
+   - `DELINQUENT_DISTRESSED`: repeated late/missed payment flags (`payment_history` containing `1`/`N`, `auto_status_code=DQPD`, payment reversals `1090`, fee cascade `1060`).
+2. **Axis B — Spend & Usage Persona (`spend_persona`):**
+   - `EVERYDAY_DOMESTIC`: regular domestic groceries, dining, transport, TWINT (`1160`).
+   - `AFFLUENT_TRAVEL_FX`: elevated spend-to-portfolio rank, high travel/luxury MCC share, multi-currency FX & DCC (`dcc_flag`).
+   - `DIGITAL_ECOM`: high e-commerce (`5964`/`5999`), subscriptions (`4814`/`4899`), virtual card usage.
+   - `COMMERCIAL_BUSINESS`: business-like ticket/MCC profile (inferred purely behaviorally; `segment_code` used only for post-hoc validation, never leaked into cluster fit).
+   - `LOW_ACTIVITY_DORMANT`: sparse or near-zero organic transaction activity.
+3. **Axis C — Temporal Trajectory (`trajectory_class`):**
+   - `STABLE`: consistent spend velocity and payment discipline across cycles.
+   - `GROWING`: sustained positive spend/frequency slope.
+   - `SILENT_ATTRITION`: sustained negative spend/frequency slope (H2 decay / rising dormancy).
+   - `EMERGING_STRESS`: deteriorating payment ratio, rising utilization slope, or onset of revolving/cash/late signals in recent cycles.
+
+## [MODEL-2] Shift-Invariant Features & Adaptive Weighting
+
+- **No static contract leakage:** `fixed_payment_code`, `product`, `segment_code`, `branch_code`, `language_code`, `gender_code` are excluded from behavioral cluster fitting; they are emitted only in post-hoc segment profile cross-tabs.
+- **Scale invariance:** All features are ratios, shares, entropies, slopes, or dataset-relative quantiles/ranks; scaled per target dataset via RobustScaler + quantile clipping.
+- **Block-balanced adaptive weighting:** Features are partitioned into semantic blocks (`payment_discipline`, `credit_stress`, `spend_mix`, `channel_fx`, `trajectory`). Within each block, per-feature weights are derived automatically from the target dataset by combining:
+  - completeness (down-weights high-null columns),
+  - non-degeneracy (zeros out near-constant columns),
+  - robust clusterability / bootstrap stability (down-weights pure noise columns).
+  Block L2 norms are equalized so wide blocks (MCC shares) cannot drown narrow blocks (payment discipline).
+
+---
+
+## [SYNTH-1] Synthetic Generator & Variation Clusters
+
+- `src/hackathon/synth/generate.py` uses **Python 3 standard library only**.
+- CLI flags: `--customers` (default `500`), `--months` (default `12`), `--end` (default `2026-11`), `--seed` (default `2026`), `--out` (folder), `--sample N` (optional N-row sample per table), `--scenario` (default `baseline`), `--write-truth` (optional flag writing `ground_truth.csv` to a separate sidecar path).
+- **5 Variation-Cluster Scenarios:**
+  1. `baseline` — Swiss portfolio baseline matching [DATA-1]/[DATA-2].
+  2. `recession-stress` — 2× revolver & delinquency prevalence, lower discretionary spend.
+  3. `affluent-fx-skew` — 1.6× spend scale, heavy FX/travel/luxury, higher commercial share.
+  4. `prod-dirty-noise` — missing MCCs/times, unknown `txn_type_code`, posting lags, extra reversals, whale spike outliers.
+  5. `abrupt-drift` — strong mid-year behavioral switches (transactor→revolver, active→attrition).
+
+---
+
+## [EVAL-1] Multi-World Benchmark Bars
+
+Every model revision is scored blind (ground truth withheld from training/fitting) across all 5 scenarios:
+- **Hidden-label accuracy:** Adjusted Rand Index (ARI), Normalized Mutual Information (NMI), and macro-F1 on Payment Behavior and Trajectory axes.
+- **Noise invariance:** Agreement (ARI / label-match rate) between clean `baseline` and its noisy twin `prod-dirty-noise` (same seed).
+- **Bootstrap stability:** Mean ARI across resampled fits on target dataset (including `full_dataset.zip`).
+- **Drift recall:** Recall on `SILENT_ATTRITION` and `EMERGING_STRESS` in `abrupt-drift`.
