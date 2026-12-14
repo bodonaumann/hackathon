@@ -202,6 +202,9 @@ def render_live_css() -> str:
   padding-right: 10px; border-right: 1px solid var(--border);
 }
 .presenter-group-last { border-right: none; padding-right: 0; }
+@media (max-width: 720px) {
+  .presenter-group { flex-wrap: wrap; border-right: none; padding-right: 0; width: 100%; }
+}
 .presenter-group label { white-space: nowrap; color: var(--muted); font-weight: 600; }
 .presenter-bar input, .presenter-bar select {
   background: var(--surface2); color: var(--text); border: 1px solid var(--border);

@@ -759,7 +759,11 @@ class LiveRuntime:
         if self.config.demo_generator_enabled:
             # Clear stale pre-restart SURGE/ELEVATED row from DB so fresh live demo boots cleanly in NORMAL.
             prev_surge = await anyio.to_thread.run_sync(self.store.latest_fraud_surge)
-            if prev_surge is None or prev_surge.state != "NORMAL":
+            if (
+                prev_surge is None
+                or prev_surge.state != "NORMAL"
+                or prev_surge.baseline_fraud_rate <= 0.0
+            ):
                 await anyio.to_thread.run_sync(
                     self.store.save_fraud_surge,
                     self.fraud_surge_monitor.current_status(ts_ms=int(time.time() * 1000)),
