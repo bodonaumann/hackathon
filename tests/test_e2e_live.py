@@ -245,7 +245,7 @@ def test_compose_hardening_isolation_and_zero_secrets() -> None:
     assert "shared_buffers=128MB" in db_svc
     assert "work_mem=8MB" in db_svc
     assert "max_connections=60" in db_svc
-    assert "pg_isready" in db_svc
+    assert "pg_isready -h 127.0.0.1" in db_svc
     assert "${POSTGRES_PASSWORD:?" in db_svc
 
     # flowable service specifics
@@ -330,6 +330,17 @@ def test_postgres_init_sql_and_dockerfile_api_hardening() -> None:
     # Cap BLAS/OpenMP thread pools so pids_limit=64 does not abort OpenBLAS on high-core hosts
     assert "OPENBLAS_NUM_THREADS=1" in dockerfile
     assert "OMP_NUM_THREADS=1" in dockerfile
+
+
+def test_ci_contract_pg_isready_uses_tcp_loopback() -> None:
+    """ci/contract.sh must probe PG17 via TCP (-h 127.0.0.1) so initdb's temp Unix socket
+    never causes a premature readiness break and silent failure during server restart."""
+    contract = (REPO_ROOT / "ci" / "contract.sh").read_text(encoding="utf-8")
+    pg_isready_lines = [line for line in contract.splitlines() if "pg_isready" in line]
+    assert pg_isready_lines, "ci/contract.sh must check PostgreSQL readiness with pg_isready"
+    for line in pg_isready_lines:
+        assert "-h 127.0.0.1" in line, f"pg_isready must target TCP loopback: {line!r}"
+    assert "pg_ready" in contract
 
 
 # ---------------------------------------------------------------------------

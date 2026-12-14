@@ -45,13 +45,21 @@ case "$TARGET" in
         postgres:17-alpine \
         postgres -c shared_buffers=128MB -c work_mem=8MB -c max_connections=60 >/dev/null
 
+      # Probe TCP (-h 127.0.0.1) so pg_isready waits until initdb's temp Unix-socket
+      # server has finished /docker-entrypoint-initdb.d/* and the real server is up.
+      pg_ready=0
       for _ in $(seq 1 30); do
-        if docker exec "$ci_pg" pg_isready -U "$ci_pg_user" -d "$ci_pg_db" >/dev/null 2>&1; then
+        if docker exec "$ci_pg" pg_isready -h 127.0.0.1 -U "$ci_pg_user" -d "$ci_pg_db" >/dev/null 2>&1; then
+          pg_ready=1
           break
         fi
         sleep 1
       done
-      docker exec "$ci_pg" pg_isready -U "$ci_pg_user" -d "$ci_pg_db" >/dev/null
+      if [ "$pg_ready" -ne 1 ]; then
+        echo "PostgreSQL 17 failed to become ready on TCP 127.0.0.1:5432 within 30s" >&2
+        docker logs --tail 50 "$ci_pg" >&2 || true
+        exit 1
+      fi
 
       pg_port="$(docker port "$ci_pg" 5432/tcp | head -n1 | awk -F: '{print $NF}')"
       export DATABASE_URL="postgresql://${ci_pg_user}:${ci_pg_pass}@127.0.0.1:${pg_port}/${ci_pg_db}"
