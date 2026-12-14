@@ -20,6 +20,8 @@ from hackathon.live_contracts import (
     ALLOWED_SCENARIOS,
     MAX_SERIES_POINTS,
     ControlCommand,
+    FraudWaveCommand,
+    SeriesResponse,
     TxnEvent,
     select_resolution_for_span,
 )
@@ -156,6 +158,7 @@ def create_app(
                 "server_ts_ms": int(time.time() * 1000),
                 "scenario": rt.scenario,
                 "sse_clients": rt.sse_hub.client_count,
+                "fraud_surge_state": rt.fraud_surge_monitor.state,
             },
             status_code=status_code,
         )
@@ -172,17 +175,26 @@ def create_app(
                 if "bpmn_limit" in request.query_params
                 else 50
             )
+            fraud_lim = (
+                min(200, _parse_int_param(request.query_params.get("fraud_limit"), "fraud_limit", min_val=1))
+                if "fraud_limit" in request.query_params
+                else 50
+            )
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
 
-        def _fetch_all() -> tuple[Any, list[Any], list[Any], int]:
+        def _fetch_all() -> tuple[Any, list[Any], list[Any], int, Any, list[Any]]:
             snap = rt.store.latest_snapshot()
             alerts = rt.store.recent_alerts(limit=alerts_lim)
             bpmn = rt.store.recent_bpmn_events(limit=bpmn_lim)
             wm = rt.store.current_watermark()
-            return snap, alerts, bpmn, wm
+            fraud_surge = rt.store.latest_fraud_surge()
+            recent_fraud = rt.store.recent_fraud_events(limit=fraud_lim)
+            return snap, alerts, bpmn, wm, fraud_surge, recent_fraud
 
-        snap, alerts, bpmn, wm = await anyio.to_thread.run_sync(_fetch_all)
+        snap, alerts, bpmn, wm, fraud_surge, recent_fraud = await anyio.to_thread.run_sync(
+            _fetch_all
+        )
         return JSONResponse(
             {
                 "snapshot": snap.to_dict() if snap is not None else None,
@@ -191,6 +203,8 @@ def create_app(
                 "watermark_seq_id": wm,
                 "server_ts_ms": int(time.time() * 1000),
                 "scenario": rt.scenario,
+                "fraud_surge": fraud_surge.to_dict() if fraud_surge is not None else None,
+                "recent_fraud": [ev.to_dict() for _seq, ev in recent_fraud],
             }
         )
 
@@ -230,7 +244,19 @@ def create_app(
         series = await anyio.to_thread.run_sync(
             rt.store.query_series, from_ms, to_ms, resolution, dim, max_points
         )
-        return JSONResponse(series.to_dict())
+        spc = rt.fraud_surge_monitor.spc_params()
+        enriched = SeriesResponse(
+            resolution=series.resolution,
+            bucket_ms=series.bucket_ms,
+            watermark_seq_id=series.watermark_seq_id,
+            truncated=series.truncated,
+            points=series.points,
+            server_ts_ms=series.server_ts_ms,
+            baseline_fraud_rate=float(spc["baseline_fraud_rate"]),
+            ucl_warn=float(spc["ucl_warn"]),
+            ucl_crit=float(spc["ucl_crit"]),
+        )
+        return JSONResponse(enriched.to_dict())
 
     async def stream_endpoint(request: Request) -> Response:
         qp = request.query_params
@@ -423,6 +449,45 @@ def create_app(
             }
         )
 
+    async def control_fraud_wave_endpoint(request: Request) -> JSONResponse:
+        auth_err = _verify_token(request, "x-admin-token", rt.config.admin_token)
+        if auth_err is not None:
+            return auth_err
+
+        body = await _read_bounded_body(request, MAX_CONTROL_BODY_BYTES)
+        if isinstance(body, JSONResponse):
+            return body
+
+        parsed: dict[str, Any]
+        if not body.strip():
+            parsed = {}
+        else:
+            try:
+                raw_parsed = json.loads(body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                return JSONResponse({"error": f"invalid JSON body: {exc}"}, status_code=400)
+            if not isinstance(raw_parsed, dict):
+                return JSONResponse({"error": "request body must be a JSON object"}, status_code=400)
+            parsed = raw_parsed
+
+        try:
+            cmd = FraudWaveCommand.from_dict(parsed)
+        except (ValueError, TypeError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+        info = rt.trigger_fraud_wave(
+            signature_mix=cmd.signature_mix,
+            duration_s=cmd.duration_s,
+            intensity=cmd.intensity,
+        )
+        return JSONResponse(
+            {
+                "status": "ok",
+                **info,
+                "server_ts_ms": int(time.time() * 1000),
+            }
+        )
+
     routes = [
         Route("/api/health", health_endpoint, methods=["GET"]),
         Route("/api/snapshot", snapshot_endpoint, methods=["GET"]),
@@ -431,6 +496,7 @@ def create_app(
         Route("/api/ingest/events", ingest_events_endpoint, methods=["POST"]),
         Route("/api/control/scenario", control_scenario_endpoint, methods=["POST"]),
         Route("/api/control/bpmn/trigger", control_bpmn_trigger_endpoint, methods=["POST"]),
+        Route("/api/control/fraud-wave", control_fraud_wave_endpoint, methods=["POST"]),
         Route("/internal/bpmn/{action}", internal_bpmn_endpoint, methods=["POST"]),
     ]
     app = Starlette(routes=routes, lifespan=lifespan)

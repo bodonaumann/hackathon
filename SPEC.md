@@ -296,9 +296,16 @@ Every model revision is scored blind (ground truth withheld from training/fittin
 
 ### [FRAUD-API-1] Live Fraud Endpoints, Surge SSE & Control Plane
 
-<!-- Reserved for Issue #16 (Wave 2): /api/control/fraud-wave, fraud surge SSE frames, and /api/series SPC control-chart overlays. -->
-<!-- Keep this placeholder separated by >=4 lines from surrounding sections to avoid parallel merge conflicts. -->
-<!-- Status: pending Issue #16 implementation. -->
+- **Hot-path fraud wiring (`src/hackathon/server/runtime.py`):** `LiveRuntime` owns `FraudSignatureDetector` and `FraudSurgeMonitor` (imported directly from `hackathon.stream.fraud`), calibrating `FraudSurgeMonitor` baseline `mu_0`/`sigma_0` via `seed_fraud_baseline()` from historical `1h`/`1d` rollups on startup and immediately after demo backfill, and pushing slow-refit `account_states` into `FraudSignatureDetector.update_peer_context()`.
+  - `ingest_events(events, broadcast=...)` runs sub-5ms `FraudSignatureDetector.score_batch(events, peer_context=...)` to enrich `is_fraud_suspect`, `fraud_score`, and `fraud_signatures` before atomic `store.ingest_batch(enriched, notify=broadcast)` and `TwoSpeedScorer.score_batch(inserted_events)`.
+  - For live (`broadcast=True`) committed events, advances `FraudSurgeMonitor.record_batch(...)`, persists and broadcasts `FraudSurgeEvent` (`kind="fraud_surge"`) plus `triage_alert_cases()`-triaged `FRAUD_SIGNATURE`/`FRAUD_SURGE` `AlertCaseEvent`s (`kind="alert"`) via `store.notify_channel(...)`, and schedules a coalesced asynchronous `portfolioMonitor` trigger (`trigger="fraud_surge"`, `variables={"fraudSurge": True}`) strictly on transitions into `SURGE` (falling back cleanly to in-process BPMN alert branch when Flowable is disabled/unreachable).
+  - `_bpmn_validate_drift()` returns `"fraudSurge": self.fraud_surge_monitor.state == "SURGE"` and `_run_in_process_bpmn()` routes `fraudSurge=True` to `triage_alerts`.
+- **Surge SSE fan-out (`src/hackathon/server/sse.py`):** `SseHub` broadcasts `event: fraud_surge\ndata: <FraudSurgeEvent JSON>\n\n` over the single PG `LISTEN/NOTIFY` connection, hydrating compact pointer notifications (`{"kind": "fraud_surge", "surge_id": ...}`) via `store.latest_fraud_surge()` when inline `data` is omitted.
+- **API endpoints (`src/hackathon/server/app.py`):**
+  - `GET /api/health` includes `"fraud_surge_state": "NORMAL|ELEVATED|SURGE"`.
+  - `GET /api/snapshot` (optional `fraud_limit`, default `50`, cap `200`) includes `"fraud_surge": <FraudSurgeEvent dict | None>` and `"recent_fraud": [<enriched TxnEvent dicts>]`.
+  - `GET /api/series` enriches `SeriesResponse` with current SPC control-chart overlays (`baseline_fraud_rate`, `ucl_warn`, `ucl_crit`) alongside per-bucket `fraud_count`/`fraud_chf`.
+  - `POST /api/control/fraud-wave` enforces fail-closed `X-Admin-Token` via `hmac.compare_digest` (`403` when `ADMIN_TOKEN` unset/invalid, `401` when missing), `<= 1024 B` body cap (`413`), and `FraudWaveCommand` validation (`signature_mix ∈ {"mixed", *ALLOWED_FRAUD_SIGNATURES}`, `duration_s ∈ [10, 300]`, `intensity ∈ [1.5, 10.0]` → `400`), invoking `runtime.trigger_fraud_wave(...)` (`LiveEventGenerator.inject_fraud_wave(...)`) and returning `200 {"status": "ok", "wave_id", "signature_mix", "duration_s", "intensity", "active_until_ms", "episodes_queued", "events_queued", "server_ts_ms"}`.
 
 
 ---

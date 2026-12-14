@@ -1190,3 +1190,620 @@ def test_series_overflow_timestamp_returns_400_and_config_repr_redacts_secrets()
     asyncio.run(_run())
 
 
+# ---------------------------------------------------------------------------
+# 11. Issue #16: Fraud Enrichment, Surge SPC SSE, /api/control/fraud-wave & BPMN
+# ---------------------------------------------------------------------------
+
+
+def _make_card_testing_ladder(account_id: str, base_ts_ms: int, idx_offset: int = 0) -> list[TxnEvent]:
+    """Build 3 micro-probes (<=0.5% of 5000 CHF limit) + >10x cash-out jump."""
+    events: list[TxnEvent] = []
+    for i, amt in enumerate((2.50, 3.00, 2.75)):
+        events.append(
+            TxnEvent(
+                event_id=f"evt-ctl-{account_id}-{idx_offset + i:04d}",
+                ts_ms=base_ts_ms + i * 20_000,
+                event_type="cleared_txn",
+                scenario="baseline",
+                account_id=account_id,
+                txn_role="organic_spend",
+                mcc_group="40",
+                amount_chf=amt,
+                signed_chf=amt,
+                is_fx=False,
+                is_stress=False,
+                payload={
+                    "txn_type_code": "1030",
+                    "mcc": "5999",
+                    "merchant_city": "ZURICH",
+                    "merchant_country": "CHE",
+                    "card_present": False,
+                    "credit_limit_chf": 5000.0,
+                    "fixed_payment_code": "FULL",
+                },
+            )
+        )
+    # >100x jump within 5 minutes of micro-probes
+    events.append(
+        TxnEvent(
+            event_id=f"evt-ctl-{account_id}-{idx_offset + 99:04d}",
+            ts_ms=base_ts_ms + 90_000,
+            event_type="cleared_txn",
+            scenario="baseline",
+            account_id=account_id,
+            txn_role="organic_spend",
+            mcc_group="30",
+            amount_chf=650.0,
+            signed_chf=650.0,
+            is_fx=False,
+            is_stress=False,
+            payload={
+                "txn_type_code": "1030",
+                "mcc": "5732",
+                "merchant_city": "ZURICH",
+                "merchant_country": "CHE",
+                "card_present": True,
+                "terminal_id": "T1000001",
+                "credit_limit_chf": 5000.0,
+                "fixed_payment_code": "FULL",
+            },
+        )
+    )
+    return events
+
+
+def _make_impossible_travel(account_id: str, base_ts_ms: int, idx_offset: int = 0) -> list[TxnEvent]:
+    """Build two card-present swipes ZURICH -> NEW YORK 20 minutes apart (>900 km/h)."""
+    return [
+        TxnEvent(
+            event_id=f"evt-imp-{account_id}-{idx_offset:04d}",
+            ts_ms=base_ts_ms,
+            event_type="cleared_txn",
+            scenario="baseline",
+            account_id=account_id,
+            txn_role="organic_spend",
+            mcc_group="20",
+            amount_chf=45.0,
+            signed_chf=45.0,
+            is_fx=False,
+            is_stress=False,
+            payload={
+                "txn_type_code": "1030",
+                "mcc": "5812",
+                "merchant_city": "ZURICH",
+                "merchant_country": "CHE",
+                "card_present": True,
+                "terminal_id": "TZRH0001",
+                "credit_limit_chf": 6000.0,
+                "fixed_payment_code": "FULL",
+            },
+        ),
+        TxnEvent(
+            event_id=f"evt-imp-{account_id}-{idx_offset + 1:04d}",
+            ts_ms=base_ts_ms + 20 * 60_000,
+            event_type="cleared_txn",
+            scenario="baseline",
+            account_id=account_id,
+            txn_role="organic_spend",
+            mcc_group="30",
+            amount_chf=320.0,
+            signed_chf=320.0,
+            is_fx=True,
+            is_stress=False,
+            payload={
+                "txn_type_code": "1030",
+                "mcc": "5311",
+                "merchant_city": "NEW YORK",
+                "merchant_country": "USA",
+                "card_present": True,
+                "terminal_id": "TNYC0001",
+                "credit_limit_chf": 6000.0,
+                "fixed_payment_code": "FULL",
+            },
+        ),
+    ]
+
+
+def test_ingest_fraud_enrichment_persists_series_and_emits_alert() -> None:
+    async def _run() -> None:
+        async with _running_client() as (client, rt):
+            app = rt._test_app  # type: ignore[attr-defined]
+            ctl_events = _make_card_testing_ladder("ACC-000101", BASE_TS_MS + 10_000)
+            imp_events = _make_impossible_travel("ACC-000102", BASE_TS_MS + 10_000)
+            batch = [*ctl_events, *imp_events]
+
+            async with _open_asgi_sse(app, "/api/stream?dim=ALL") as (status, _hdrs, lines):
+                assert status == 200
+                hello = await _read_sse_events(lines, 1)
+                assert hello[0]["event"] == "hello"
+
+                resp = await client.post(
+                    "/api/ingest/events",
+                    headers={"X-Ingest-Token": INGEST_SECRET},
+                    json={"events": [e.to_dict() for e in batch]},
+                )
+                assert resp.status_code == 200
+                assert resp.json() == {
+                    "accepted": len(batch),
+                    "deduped": 0,
+                    "watermark_seq_id": len(batch),
+                }
+
+                # Collect SSE frames until we observe FRAUD_SIGNATURE alerts for both signatures
+                alert_frames: list[dict[str, Any]] = []
+                for _ in range(30):
+                    try:
+                        frames = await _read_sse_events(lines, 1, timeout_s=0.4)
+                    except TimeoutError:
+                        break
+                    if not frames:
+                        break
+                    frame = frames[0]
+                    if frame["event"] == "alert":
+                        alert_frames.append(frame["data"])
+                    if len(alert_frames) >= 2:
+                        break
+
+                fraud_sig_alerts = [a for a in alert_frames if a["alert_type"] == "FRAUD_SIGNATURE"]
+                assert len(fraud_sig_alerts) >= 2
+                for alert in fraud_sig_alerts:
+                    assert (
+                        alert["recommended_action"]
+                        == "Temporary Card Freeze + 3DS Step-Up & SMS Verification"
+                    )
+
+            # Persisted fraud events in store + /api/snapshot recent_fraud
+            persisted_fraud = rt.store.recent_fraud_events(limit=20)
+            assert len(persisted_fraud) >= 2
+            by_id = {ev.event_id: ev for _seq, ev in persisted_fraud}
+            ctl_jump = by_id[ctl_events[-1].event_id]
+            imp_second = by_id[imp_events[-1].event_id]
+            assert ctl_jump.is_fraud_suspect is True
+            assert ctl_jump.fraud_score >= 0.5
+            assert "CARD_TESTING_LADDER" in ctl_jump.fraud_signatures
+            assert imp_second.is_fraud_suspect is True
+            assert imp_second.fraud_score >= 0.5
+            assert "IMPOSSIBLE_TRAVEL" in imp_second.fraud_signatures
+
+            # /api/series reflects fraud_count & fraud_chf plus control-chart overlays
+            s_resp = await client.get(
+                f"/api/series?from={BASE_TS_MS}&to={BASE_TS_MS + 3_600_000}&bucket=1h&dim=ALL"
+            )
+            assert s_resp.status_code == 200
+            s_body = s_resp.json()
+            assert sum(p["fraud_count"] for p in s_body["points"]) >= 2
+            assert sum(p["fraud_chf"] for p in s_body["points"]) >= 970.0
+            assert isinstance(s_body["baseline_fraud_rate"], float)
+            assert isinstance(s_body["ucl_warn"], float)
+            assert isinstance(s_body["ucl_crit"], float)
+            assert s_body["ucl_warn"] <= s_body["ucl_crit"]
+
+            # Duplicate re-POST must not double-count fraud_count
+            dup_resp = await client.post(
+                "/api/ingest/events",
+                headers={"X-Ingest-Token": INGEST_SECRET},
+                json={"events": [e.to_dict() for e in batch]},
+            )
+            assert dup_resp.status_code == 200
+            assert dup_resp.json()["accepted"] == 0
+            assert dup_resp.json()["deduped"] == len(batch)
+            s_resp2 = await client.get(
+                f"/api/series?from={BASE_TS_MS}&to={BASE_TS_MS + 3_600_000}&bucket=1h&dim=ALL"
+            )
+            assert sum(p["fraud_count"] for p in s_resp2.json()["points"]) == sum(
+                p["fraud_count"] for p in s_body["points"]
+            )
+
+    asyncio.run(_run())
+
+
+def test_fraud_surge_sse_snapshot_series_and_baseline_seeding() -> None:
+    async def _run() -> None:
+        # Pre-seed store with 4 historical 1h buckets (4% endemic fraud rate) before startup
+        store = InMemoryEventStore()
+        hour_ms = 3_600_000
+        hist_start = BASE_TS_MS - 6 * hour_ms
+        hist_events: list[TxnEvent] = []
+        seq = 0
+        for h in range(4):
+            for k in range(25):
+                seq += 1
+                is_f = k == 0  # 1/25 = 4% endemic in historical buckets
+                hist_events.append(
+                    TxnEvent(
+                        event_id=f"hist-{seq:05d}",
+                        ts_ms=hist_start + h * hour_ms + k * 60_000,
+                        event_type="cleared_txn",
+                        scenario="baseline",
+                        account_id=f"ACC-H{k + 1:04d}",
+                        txn_role="organic_spend",
+                        mcc_group="10",
+                        amount_chf=80.0,
+                        signed_chf=80.0,
+                        is_fx=False,
+                        is_stress=False,
+                        payload={"mcc": "5411", "txn_type_code": "1030"},
+                        is_fraud_suspect=is_f,
+                        fraud_score=0.9 if is_f else 0.0,
+                        fraud_signatures=("VELOCITY_BURST",) if is_f else (),
+                    )
+                )
+        store.ingest_batch(hist_events, notify=False)
+
+        async with _running_client(
+            config=_make_config(sse_queue_size=256), store=store
+        ) as (client, rt):
+            app = rt._test_app  # type: ignore[attr-defined]
+
+            # Baseline must be calibrated from pre-seeded 1h rollups on startup (median = 0.04)
+            spc0 = rt.fraud_surge_monitor.spc_params()
+            assert abs(float(spc0["baseline_fraud_rate"]) - 0.04) < 1e-6
+
+            h0 = await client.get("/api/health")
+            assert h0.status_code == 200
+            assert h0.json()["fraud_surge_state"] == "NORMAL"
+
+            async with _open_asgi_sse(app, "/api/stream?dim=ALL") as (status, _hdrs, lines):
+                assert status == 200
+                assert (await _read_sse_events(lines, 1))[0]["event"] == "hello"
+
+                # Wave batch 1 -> NORMAL -> ELEVATED
+                t1 = BASE_TS_MS + 10_000
+                wave1: list[TxnEvent] = []
+                for idx in range(4):
+                    wave1.extend(
+                        _make_impossible_travel(f"ACC-W1-{idx:03d}", t1 + idx * 1000, idx * 10)
+                    )
+                r1 = await client.post(
+                    "/api/ingest/events",
+                    headers={"X-Ingest-Token": INGEST_SECRET},
+                    json={"events": [e.to_dict() for e in wave1]},
+                )
+                assert r1.status_code == 200
+
+                # Wave batch 2 -> ELEVATED -> SURGE
+                t2 = BASE_TS_MS + 30_000
+                wave2: list[TxnEvent] = []
+                for idx in range(6):
+                    wave2.extend(
+                        _make_impossible_travel(f"ACC-W2-{idx:03d}", t2 + idx * 1000, idx * 10)
+                    )
+                r2 = await client.post(
+                    "/api/ingest/events",
+                    headers={"X-Ingest-Token": INGEST_SECRET},
+                    json={"events": [e.to_dict() for e in wave2]},
+                )
+                assert r2.status_code == 200
+
+                surge_frames: list[dict[str, Any]] = []
+                surge_alerts: list[dict[str, Any]] = []
+                for _ in range(80):
+                    try:
+                        frames = await _read_sse_events(lines, 1, timeout_s=0.4)
+                    except TimeoutError:
+                        break
+                    if not frames:
+                        break
+                    frame = frames[0]
+                    if frame["event"] == "fraud_surge":
+                        surge_frames.append(frame["data"])
+                    elif frame["event"] == "alert" and frame["data"]["alert_type"] == "FRAUD_SURGE":
+                        surge_alerts.append(frame["data"])
+                    if any(s["state"] == "SURGE" for s in surge_frames) and any(
+                        a["severity"] == "CRITICAL" for a in surge_alerts
+                    ):
+                        break
+
+                states_seen = [s["state"] for s in surge_frames]
+                assert "ELEVATED" in states_seen
+                assert "SURGE" in states_seen
+                assert any(
+                    a["recommended_action"] == "SOC Fraud Wave Escalation & Rule Tightening"
+                    for a in surge_alerts
+                )
+
+                # Compact pointer NOTIFY without inline data must hydrate via store.latest_fraud_surge()
+                latest_saved = rt.store.latest_fraud_surge()
+                assert latest_saved is not None
+                rt.store.notify_channel(
+                    {"kind": "fraud_surge", "surge_id": latest_saved.surge_id},
+                    channel="hackathon_events",
+                )
+                hydrated_surge: dict[str, Any] | None = None
+                for _ in range(40):
+                    try:
+                        frames = await _read_sse_events(lines, 1, timeout_s=0.5)
+                    except TimeoutError:
+                        break
+                    if not frames:
+                        break
+                    frame = frames[0]
+                    if frame["event"] == "fraud_surge":
+                        hydrated_surge = frame["data"]
+                        break
+                assert hydrated_surge is not None
+                assert hydrated_surge["surge_id"] == latest_saved.surge_id
+                assert hydrated_surge["state"] == "SURGE"
+
+            # Health reflects SURGE
+            h1 = await client.get("/api/health")
+            assert h1.status_code == 200
+            assert h1.json()["fraud_surge_state"] == "SURGE"
+
+            # Snapshot exposes fraud_surge and recent_fraud
+            snap_resp = await client.get("/api/snapshot")
+            assert snap_resp.status_code == 200
+            sbody = snap_resp.json()
+            assert sbody["fraud_surge"] is not None
+            assert sbody["fraud_surge"]["state"] == "SURGE"
+            assert sbody["fraud_surge"]["dominant_signature"] == "IMPOSSIBLE_TRAVEL"
+            assert isinstance(sbody["recent_fraud"], list)
+            assert len(sbody["recent_fraud"]) >= 10
+            assert all(ev["is_fraud_suspect"] is True for ev in sbody["recent_fraud"])
+            assert all(len(ev["fraud_signatures"]) >= 1 for ev in sbody["recent_fraud"])
+
+            # /api/series includes ucl_warn / ucl_crit and bucket fraud_count/fraud_chf
+            ser_resp = await client.get(
+                f"/api/series?from={hist_start}&to={BASE_TS_MS + 3_600_000}&bucket=1h&dim=ALL"
+            )
+            assert ser_resp.status_code == 200
+            ser = ser_resp.json()
+            assert abs(ser["baseline_fraud_rate"] - 0.04) < 1e-6
+            assert ser["ucl_warn"] > ser["baseline_fraud_rate"]
+            assert ser["ucl_crit"] > ser["ucl_warn"]
+            assert sum(p["fraud_count"] for p in ser["points"]) >= 14
+
+    asyncio.run(_run())
+
+
+def test_control_fraud_wave_auth_validation_and_live_injection() -> None:
+    async def _run() -> None:
+        # 1) Fail-closed 403 when ADMIN_TOKEN is unset
+        cfg_no_admin = _make_config(admin_token="")
+        async with _running_client(config=cfg_no_admin) as (client, _rt):
+            r_unset = await client.post(
+                "/api/control/fraud-wave",
+                headers={"X-Admin-Token": "anything"},
+                json={"signature_mix": "mixed", "duration_s": 60, "intensity": 5.0},
+            )
+            assert r_unset.status_code == 403
+
+        # 2) Full auth, body cap, validation & live wave injection
+        async with _running_client() as (client, rt):
+            # Missing token -> 401
+            r_401 = await client.post("/api/control/fraud-wave", json={})
+            assert r_401.status_code == 401
+
+            # Invalid token -> 403
+            r_403 = await client.post(
+                "/api/control/fraud-wave",
+                headers={"X-Admin-Token": "wrong-token"},
+                json={},
+            )
+            assert r_403.status_code == 403
+
+            # Oversized body (> 1024 B) -> 413
+            oversized = json.dumps({"signature_mix": "mixed", "pad": "x" * 1100}).encode("utf-8")
+            assert len(oversized) > 1024
+            r_413 = await client.post(
+                "/api/control/fraud-wave",
+                headers={"X-Admin-Token": ADMIN_SECRET, "Content-Type": "application/json"},
+                content=oversized,
+            )
+            assert r_413.status_code == 413
+
+            # Invalid signature_mix / duration_s / intensity -> 400
+            bad_bodies: list[Any] = [
+                {"signature_mix": "INVALID_SIG"},
+                {"duration_s": 9},
+                {"duration_s": 301},
+                {"duration_s": True},
+                {"intensity": 1.4},
+                {"intensity": 10.1},
+                {"intensity": False},
+                ["not-a-dict"],
+            ]
+            for payload in bad_bodies:
+                r_bad = await client.post(
+                    "/api/control/fraud-wave",
+                    headers={"X-Admin-Token": ADMIN_SECRET},
+                    json=payload,
+                )
+                assert r_bad.status_code == 400, f"expected 400 for {payload!r}, got {r_bad.status_code}"
+
+            # Valid trigger -> 200 and queues live fraud wave episodes on generator
+            r_ok = await client.post(
+                "/api/control/fraud-wave",
+                headers={"X-Admin-Token": ADMIN_SECRET},
+                json={
+                    "signature_mix": "IMPOSSIBLE_TRAVEL",
+                    "duration_s": 60,
+                    "intensity": 6.5,
+                },
+            )
+            assert r_ok.status_code == 200
+            body = r_ok.json()
+            assert body["status"] == "ok"
+            assert body["signature_mix"] == "IMPOSSIBLE_TRAVEL"
+            assert body["duration_s"] == 60
+            assert body["intensity"] == 6.5
+            assert isinstance(body["active_until_ms"], int) and body["active_until_ms"] > 0
+
+            # Verify generator actually produces queued fraud events
+            emitted = rt.generator.next_batch(count=10, now_ms=body["active_until_ms"] - 10_000)
+            truth = rt.generator.last_truth_labels()
+            assert any(truth.get(ev.event_id, {}).get("is_fraud_truth") for ev in emitted)
+
+            # Empty body uses FraudWaveCommand defaults -> 200
+            r_def = await client.post(
+                "/api/control/fraud-wave",
+                headers={"X-Admin-Token": ADMIN_SECRET},
+                content=b"",
+            )
+            assert r_def.status_code == 200
+            dbody = r_def.json()
+            assert dbody["status"] == "ok"
+            assert dbody["signature_mix"] == "mixed"
+            assert dbody["duration_s"] == 90
+            assert dbody["intensity"] == 5.0
+
+    asyncio.run(_run())
+
+
+def test_fraud_surge_triggers_flowable_and_local_fallback_coalesced() -> None:
+    async def _run() -> None:
+        # Part A: Flowable configured -> NORMAL -> SURGE triggers start_process(trigger="fraud_surge")
+        flowable_starts: list[dict[str, Any]] = []
+
+        def _flowable_handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            if path.endswith("/service/management/engine"):
+                return httpx.Response(200, json={"name": "default"})
+            if path.endswith("/service/repository/deployments"):
+                return httpx.Response(201, json={"id": "dep-surge"})
+            if path.endswith("/service/runtime/process-instances"):
+                flowable_starts.append(json.loads(request.content))
+                return httpx.Response(201, json={"id": f"pi-surge-{len(flowable_starts)}"})
+            return httpx.Response(404)
+
+        mock_flowable = FlowableClient(
+            "http://flowable.local:8080/flowable-rest",
+            transport=httpx.MockTransport(_flowable_handler),
+        )
+
+        async with _running_client(flowable=mock_flowable) as (client, rt):
+            # While NORMAL, /internal/bpmn/validate_drift reports fraudSurge=False
+            v0 = await client.post(
+                "/internal/bpmn/validate_drift",
+                headers={"X-Internal-Bpmn-Token": BPMN_SECRET},
+                json={"processInstanceId": "pi-pre", "scenario": "baseline", "trigger": "timer"},
+            )
+            assert v0.status_code == 200
+            assert v0.json()["fraudSurge"] is False
+
+            # Batch 1 -> ELEVATED (must NOT trigger fraud_surge Flowable yet)
+            w1 = [
+                ev
+                for idx in range(4)
+                for ev in _make_impossible_travel(f"ACC-FL1-{idx:03d}", BASE_TS_MS + idx * 1000, idx * 10)
+            ]
+            assert (
+                await client.post(
+                    "/api/ingest/events",
+                    headers={"X-Ingest-Token": INGEST_SECRET},
+                    json={"events": [e.to_dict() for e in w1]},
+                )
+            ).status_code == 200
+            await asyncio.sleep(0.05)
+            assert rt.fraud_surge_monitor.state == "ELEVATED"
+            assert len(flowable_starts) == 0
+
+            # Batch 2 -> SURGE (MUST trigger Flowable start_process with trigger="fraud_surge")
+            w2 = [
+                ev
+                for idx in range(6)
+                for ev in _make_impossible_travel(
+                    f"ACC-FL2-{idx:03d}", BASE_TS_MS + 30_000 + idx * 1000, idx * 10
+                )
+            ]
+            assert (
+                await client.post(
+                    "/api/ingest/events",
+                    headers={"X-Ingest-Token": INGEST_SECRET},
+                    json={"events": [e.to_dict() for e in w2]},
+                )
+            ).status_code == 200
+
+            # Batch 3 rapid burst while already in SURGE -> must NOT storm Flowable
+            w3 = [
+                ev
+                for idx in range(4)
+                for ev in _make_impossible_travel(
+                    f"ACC-FL3-{idx:03d}", BASE_TS_MS + 45_000 + idx * 1000, idx * 10
+                )
+            ]
+            assert (
+                await client.post(
+                    "/api/ingest/events",
+                    headers={"X-Ingest-Token": INGEST_SECRET},
+                    json={"events": [e.to_dict() for e in w3]},
+                )
+            ).status_code == 200
+
+            for _ in range(40):
+                if flowable_starts:
+                    break
+                await asyncio.sleep(0.02)
+
+            assert rt.fraud_surge_monitor.state == "SURGE"
+            assert len(flowable_starts) == 1
+            vars_map = {v["name"]: v["value"] for v in flowable_starts[0]["variables"]}
+            assert vars_map["trigger"] == "fraud_surge"
+            assert vars_map["fraudSurge"] is True
+
+            # validate_drift callback reports fraudSurge=True during SURGE
+            v1 = await client.post(
+                "/internal/bpmn/validate_drift",
+                headers={"X-Internal-Bpmn-Token": BPMN_SECRET},
+                json={"processInstanceId": "pi-surge-1", "scenario": "baseline", "trigger": "fraud_surge"},
+            )
+            assert v1.status_code == 200
+            assert v1.json()["fraudSurge"] is True
+
+        await mock_flowable.aclose()
+
+        # Part B: Flowable disabled -> local in-process fallback routes alert branch on SURGE
+        async with _running_client(flowable=None) as (client, rt):
+            b1 = [
+                ev
+                for idx in range(4)
+                for ev in _make_impossible_travel(f"ACC-LC1-{idx:03d}", BASE_TS_MS + idx * 1000, idx * 10)
+            ]
+            b2 = [
+                ev
+                for idx in range(6)
+                for ev in _make_impossible_travel(
+                    f"ACC-LC2-{idx:03d}", BASE_TS_MS + 30_000 + idx * 1000, idx * 10
+                )
+            ]
+            await client.post(
+                "/api/ingest/events",
+                headers={"X-Ingest-Token": INGEST_SECRET},
+                json={"events": [e.to_dict() for e in b1]},
+            )
+            await client.post(
+                "/api/ingest/events",
+                headers={"X-Ingest-Token": INGEST_SECRET},
+                json={"events": [e.to_dict() for e in b2]},
+            )
+            for _ in range(50):
+                evts = rt.store.recent_bpmn_events(limit=20)
+                if any(e.task_id == "triage_alerts" and e.status == "COMPLETED" for e in evts):
+                    break
+                await asyncio.sleep(0.05)
+
+            evts = rt.store.recent_bpmn_events(limit=30)
+            assert any(
+                e.task_id == "gather_window"
+                and e.status == "STARTED"
+                and e.payload_summary.get("trigger") == "fraud_surge"
+                for e in evts
+            )
+            assert any(
+                e.task_id == "validate_and_drift"
+                and e.status == "COMPLETED"
+                and e.payload_summary.get("fraudSurge") is True
+                for e in evts
+            )
+            assert any(
+                e.task_id == "alert_or_drift_gate"
+                and e.status == "GATEWAY_TAKEN"
+                and e.branch == "alert"
+                for e in evts
+            )
+            assert any(e.task_id == "triage_alerts" and e.status == "COMPLETED" for e in evts)
+
+    asyncio.run(_run())
+
+
+

@@ -18,6 +18,7 @@ from hackathon.live_contracts import (
     ALLOWED_SCENARIOS,
     AlertCaseEvent,
     BpmnStateEvent,
+    FraudWaveCommand,
     IngestResult,
     PortfolioSnapshotEvent,
     TxnEvent,
@@ -31,6 +32,11 @@ from hackathon.server.sse import (
 )
 from hackathon.store import EventStore, InMemoryEventStore, PostgresStore
 from hackathon.stream.alerts import AlertDetector
+from hackathon.stream.fraud import (
+    FraudBatchResult,
+    FraudSignatureDetector,
+    FraudSurgeMonitor,
+)
 from hackathon.stream.generator import (
     DEFAULT_BACKFILL_ACCOUNTS,
     DEFAULT_BACKFILL_MONTHS,
@@ -52,6 +58,7 @@ from hackathon.workflow import (
 logger = logging.getLogger(__name__)
 
 _MAX_PENDING_RUN_STATES = 64
+_SEED_MAX_EPOCH_MS = 4_102_444_800_000
 
 
 def _env_str(env: Mapping[str, str], key: str, default: str = "") -> str:
@@ -169,6 +176,8 @@ class LiveRuntime:
         generator: LiveEventGenerator | None = None,
         scorer: TwoSpeedScorer | None = None,
         alert_detector: AlertDetector | None = None,
+        fraud_detector: FraudSignatureDetector | None = None,
+        fraud_surge_monitor: FraudSurgeMonitor | None = None,
         sse_hub: SseHub | None = None,
     ) -> None:
         self.config = config or ServerConfig()
@@ -206,12 +215,16 @@ class LiveRuntime:
         self.alert_detector = alert_detector or AlertDetector(
             cooldown_s=self.config.alert_cooldown_s
         )
+        self.fraud_detector = fraud_detector or FraudSignatureDetector()
+        self.fraud_surge_monitor = fraud_surge_monitor or FraudSurgeMonitor()
 
         self._lock = threading.RLock()
         self._scenario = self.generator.scenario
         self._pending_runs: dict[str, dict[str, Any]] = {}
         self._thread_stop = threading.Event()
         self._bg_tasks: list[asyncio.Task[None]] = []
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._surge_bpmn_inflight = False
         self._started = False
 
         self.bpmn_handlers = BpmnTaskHandlers(
@@ -307,11 +320,14 @@ class LiveRuntime:
         stmt_ok = snap.statement_math_ok_rate if snap is not None else 1.0
         threshold = self.alert_detector.jsd_threshold
         drift_spike = jsd_val > threshold
+        fraud_surge = self.fraud_surge_monitor.state == "SURGE"
         state = self._get_run_state(run_id)
         state["drift_spike"] = drift_spike
+        state["fraud_surge"] = fraud_surge
         state["jsd_val"] = jsd_val
         return {
             "driftSpike": drift_spike,
+            "fraudSurge": fraud_surge,
             "jsdValue": jsd_val,
             "jsdThreshold": threshold,
             "statementMathOkRate": stmt_ok,
@@ -330,6 +346,8 @@ class LiveRuntime:
         )
         assert refit is not None  # force=True always returns SlowRefitResult
         self.scorer.sync_account_states(self.store)
+        if refit.account_states:
+            self.fraud_detector.update_peer_context(refit.account_states)
         alerts = self.alert_detector.evaluate_refit(refit)
 
         state = self._get_run_state(run_id)
@@ -402,14 +420,190 @@ class LiveRuntime:
             "snapshotId": snap.snapshot_id if snap is not None else "",
         }
 
+    def seed_fraud_baseline(self, *, now_ms: int | None = None) -> tuple[float, float]:
+        """Calibrate FraudSurgeMonitor baseline mu_0/sigma_0 from historical 1h/1d rollups."""
+        eff_to = _SEED_MAX_EPOCH_MS if now_ms is None else max(1, int(now_ms))
+        buckets_1h = self.store.query_series(
+            0, eff_to, "1h", dim_key="ALL", max_points=500
+        ).points
+        valid_1h = [b for b in buckets_1h if b.n > 0]
+        if len(valid_1h) >= 3:
+            return self.fraud_surge_monitor.seed_baseline(valid_1h)
+
+        buckets_1d = self.store.query_series(
+            0, eff_to, "1d", dim_key="ALL", max_points=500
+        ).points
+        valid_1d = [b for b in buckets_1d if b.n > 0]
+        chosen = valid_1d if len(valid_1d) > len(valid_1h) else valid_1h
+        if chosen:
+            return self.fraud_surge_monitor.seed_baseline(chosen)
+        spc = self.fraud_surge_monitor.spc_params()
+        return float(spc["baseline_fraud_rate"]), float(spc["sigma_0"])
+
+    def _peer_context_for_batch(
+        self, events: Sequence[TxnEvent]
+    ) -> dict[str, dict[str, Any]] | None:
+        peer_ctx: dict[str, dict[str, Any]] = {}
+        for aid in {ev.account_id for ev in events}:
+            st = self.scorer.get_account_state(aid)
+            if st is not None and (
+                st.current_segment is not None
+                or st.spend_persona is not None
+                or st.trajectory_class is not None
+            ):
+                peer_ctx[aid] = {
+                    "customer_segment": st.current_segment,
+                    "spend_persona": st.spend_persona,
+                    "trajectory_class": st.trajectory_class,
+                }
+        return peer_ctx or None
+
+    def _on_surge_bpmn_done(self, task: asyncio.Task[None]) -> None:
+        try:
+            self._bg_tasks.remove(task)
+        except ValueError:
+            pass
+
+    async def _run_surge_bpmn(self, scenario: str) -> None:
+        try:
+            await self.trigger_bpmn(trigger="fraud_surge", scenario=scenario)
+        except Exception as exc:  # noqa: BLE001  # pragma: no cover
+            logger.warning("Fraud surge BPMN escalation failed: %s", exc)
+        finally:
+            with self._lock:
+                self._surge_bpmn_inflight = False
+
+    def _spawn_surge_bpmn_task(self, scenario: str) -> None:
+        if self._thread_stop.is_set():
+            with self._lock:
+                self._surge_bpmn_inflight = False
+            return
+        task = asyncio.create_task(
+            self._run_surge_bpmn(scenario),
+            name="fraud-surge-bpmn",
+        )
+        self._bg_tasks.append(task)
+        task.add_done_callback(self._on_surge_bpmn_done)
+
+    def _schedule_surge_bpmn(self) -> None:
+        """Trigger portfolioMonitor asynchronously on SURGE, coalesced per in-flight run."""
+        with self._lock:
+            if self._surge_bpmn_inflight or self._thread_stop.is_set():
+                return
+            loop = self._loop
+            scenario = self._scenario
+            if loop is None or loop.is_closed():
+                return
+            self._surge_bpmn_inflight = True
+        try:
+            loop.call_soon_threadsafe(self._spawn_surge_bpmn_task, scenario)
+        except RuntimeError:
+            with self._lock:
+                self._surge_bpmn_inflight = False
+
     def ingest_events(
         self, events: Sequence[TxnEvent], *, broadcast: bool = True
     ) -> IngestResult:
-        """Commit events to EventStore and update fast-path per-account counters."""
-        result = self.store.ingest_batch(events, notify=broadcast)
-        if result.inserted:
-            self.scorer.score_batch([ev for _, ev in result.inserted])
+        """Score fraud signatures, commit atomically, update fast scorer & surge SPC."""
+        if not events:
+            return self.store.ingest_batch(events, notify=broadcast)
+
+        peer_ctx = self._peer_context_for_batch(events)
+        fraud_batch = self.fraud_detector.score_batch(events, peer_context=peer_ctx)
+
+        result = self.store.ingest_batch(fraud_batch.events, notify=broadcast)
+        if not result.inserted:
+            return result
+
+        inserted_events = [ev for _, ev in result.inserted]
+        self.scorer.score_batch(inserted_events)
+
+        if not broadcast:
+            return result
+
+        now_ms = max(ev.ts_ms for ev in inserted_events)
+        with self._lock:
+            prev_state = self.fraud_surge_monitor.state
+            surge_event = self.fraud_surge_monitor.record_batch(inserted_events, now_ms=now_ms)
+            entered_surge = prev_state != "SURGE" and self.fraud_surge_monitor.state == "SURGE"
+
+        inserted_ids = {ev.event_id for ev in inserted_events}
+        if len(inserted_ids) == len(fraud_batch.events):
+            committed_batch = fraud_batch
+        else:
+            committed_dets = tuple(d for d in fraud_batch.detections if d.event_id in inserted_ids)
+            committed_flagged = tuple(ev for ev in inserted_events if ev.is_fraud_suspect)
+            committed_sigs: dict[str, int] = {}
+            for d in committed_dets:
+                for sig in d.signatures:
+                    committed_sigs[sig] = committed_sigs.get(sig, 0) + 1
+            committed_batch = FraudBatchResult(
+                events=tuple(inserted_events),
+                flagged_events=committed_flagged,
+                detections=committed_dets,
+                signature_counts=committed_sigs,
+                total_txns=len(inserted_events),
+                fraud_txns=len(committed_flagged),
+                fraud_chf=round(sum(ev.amount_chf for ev in committed_flagged), 2),
+                elapsed_ms=fraud_batch.elapsed_ms,
+            )
+
+        if surge_event is not None:
+            self.store.save_fraud_surge(surge_event)
+            self._notify_safe(
+                {"kind": "fraud_surge", "data": surge_event.to_dict()},
+                {"kind": "fraud_surge", "surge_id": surge_event.surge_id},
+            )
+
+        raw_fraud_alerts = self.alert_detector.evaluate_fraud(
+            batch_result=committed_batch if committed_batch.detections else None,
+            surge_event=surge_event,
+            now_ms=now_ms,
+        )
+        if raw_fraud_alerts:
+            triaged = triage_alert_cases(raw_fraud_alerts, now_ms=now_ms)
+            self.store.save_alerts(triaged)
+            for alert in triaged:
+                self._notify_safe(
+                    {"kind": "alert", "data": alert.to_dict()},
+                    {"kind": "alert", "case_id": alert.case_id},
+                )
+
+        if entered_surge:
+            self._schedule_surge_bpmn()
+
         return result
+
+    def trigger_fraud_wave(
+        self,
+        *,
+        signature_mix: str = "mixed",
+        duration_s: int = 90,
+        intensity: float = 5.0,
+        now_ms: int | None = None,
+    ) -> dict[str, Any]:
+        """Validate and trigger a live fraud wave on LiveEventGenerator."""
+        cmd = FraudWaveCommand(
+            signature_mix=signature_mix,
+            duration_s=duration_s,
+            intensity=intensity,
+        )
+        eff_now = int(time.time() * 1000) if now_ms is None else now_ms
+        info = self.generator.inject_fraud_wave(
+            signature_mix=cmd.signature_mix,
+            duration_s=cmd.duration_s,
+            intensity=cmd.intensity,
+            now_ms=eff_now,
+        )
+        return {
+            "wave_id": info["wave_id"],
+            "signature_mix": info["signature_mix"],
+            "duration_s": info["duration_s"],
+            "intensity": info["intensity"],
+            "active_until_ms": info["end_ts_ms"],
+            "episodes_queued": info["episodes_queued"],
+            "events_queued": info["events_queued"],
+        }
 
     def switch_scenario(self, scenario: str) -> str:
         """Validate and switch active scenario across generator and runtime."""
@@ -425,7 +619,11 @@ class LiveRuntime:
         self.bpmn_handlers.handle_gather(ctx)
         vd = self.bpmn_handlers.handle_validate_drift(ctx)
         rc = self.bpmn_handlers.handle_reclassify(ctx)
-        if bool(vd.get("driftSpike")) or int(rc.get("newAlertCount", 0)) > 0:
+        if (
+            bool(vd.get("driftSpike"))
+            or bool(vd.get("fraudSurge"))
+            or int(rc.get("newAlertCount", 0)) > 0
+        ):
             self.bpmn_handlers.handle_triage_alerts(ctx)
             return "alert"
         self.bpmn_handlers.handle_publish_snapshot(ctx)
@@ -447,6 +645,7 @@ class LiveRuntime:
                     internal_token=self.config.internal_bpmn_token,
                     trigger=trigger,
                     scenario=eff_scenario,
+                    variables={"fraudSurge": self.fraud_surge_monitor.state == "SURGE"},
                 )
                 return {
                     "run_id": run_id,
@@ -492,6 +691,7 @@ class LiveRuntime:
                         end_ts_ms=int(time.time() * 1000),
                     )
                 )
+                await anyio.to_thread.run_sync(self.seed_fraud_baseline)
 
             while not self._thread_stop.is_set():
                 now_ms = int(time.time() * 1000)
@@ -530,7 +730,9 @@ class LiveRuntime:
         if self._started:
             return
         self._thread_stop.clear()
+        self._loop = asyncio.get_running_loop()
         await anyio.to_thread.run_sync(self.store.init_schema)
+        await anyio.to_thread.run_sync(self.seed_fraud_baseline)
         await self.sse_hub.start()
 
         if self.flowable is not None:
@@ -564,4 +766,7 @@ class LiveRuntime:
             await self.flowable.aclose()
         if self._owns_store:
             await anyio.to_thread.run_sync(self.store.close)
+        with self._lock:
+            self._loop = None
+            self._surge_bpmn_inflight = False
         self._started = False
