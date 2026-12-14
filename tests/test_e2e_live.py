@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import csv
 import json
 import os
 import re
@@ -10,6 +11,7 @@ import socket
 import threading
 import time
 import uuid
+from collections import defaultdict
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -20,10 +22,21 @@ import psycopg
 import pytest
 import uvicorn
 
-from hackathon.live_contracts import TxnEvent
+from hackathon.contract import load_dataset
+from hackathon.contract.schema import TXN_ROLE_MAP, TXN_SEMANTIC_MAP
+from hackathon.live_contracts import ALLOWED_FRAUD_SIGNATURES, TxnEvent
+from hackathon.model import CustomerClassifier
 from hackathon.server import LiveRuntime, ServerConfig, create_app
 from hackathon.store import EventStore, InMemoryEventStore, PostgresStore
-from hackathon.stream.generator import LiveEventGenerator
+from hackathon.stream.fraud import FraudSignatureDetector
+from hackathon.stream.generator import (
+    MCC_TO_GROUP,
+    STRESS_MCCS,
+    STRESS_TXN_CODES,
+    LiveEventGenerator,
+    _parse_synth_ts_ms,
+)
+from hackathon.synth.generate import ECOM_MCCS, HARD_NEGATIVE_TYPES, generate_dataset
 from hackathon.workflow import FlowableClient
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -925,3 +938,853 @@ def test_e2e_real_flowable_and_postgres_control_plane_sse() -> None:
         thread.join(timeout=10.0)
         pg_store.close()
         _drop_pg_schema(schema)
+
+
+# ---------------------------------------------------------------------------
+# 4. Issue #18: Fraud-Wave Contract, Full Lifecycle E2E, PG17+Flowable & Blind Eval Bar
+# ---------------------------------------------------------------------------
+
+_NON_MERCHANT_CODES: frozenset[str] = frozenset({"1010", "1060", "1070", "1080", "1090", "1160"})
+_FORBIDDEN_FRAUD_TRUTH_COLS: frozenset[str] = frozenset(
+    {"is_fraud_truth", "fraud_signature_truth", "episode_id", "hard_negative_type"}
+)
+
+
+def _load_synth_csv_as_txn_events(
+    dataset_dir: Path,
+    scenario: str,
+    *,
+    scale: float = 1.0,
+) -> list[TxnEvent]:
+    """Convert canonical 7-table CSVs to chronological TxnEvents with zero truth access."""
+    acct_meta: dict[str, tuple[float, str]] = {}
+    with (dataset_dir / "accounts.csv").open(encoding="utf-8", newline="") as f:
+        for row in csv.DictReader(f):
+            acct_meta[row["account_id"]] = (
+                round(float(row["credit_limit_amt"]) * scale, 2),
+                row["fixed_payment_code"],
+            )
+
+    raw_rows: list[tuple[int, str, dict[str, str]]] = []
+    with (dataset_dir / "cleared_transactions.csv").open(encoding="utf-8", newline="") as f:
+        reader = csv.DictReader(f)
+        assert reader.fieldnames is not None
+        assert not (_FORBIDDEN_FRAUD_TRUTH_COLS & set(reader.fieldnames)), (
+            "Ground-truth fraud columns leaked into cleared_transactions.csv"
+        )
+        for row in reader:
+            ts_ms = _parse_synth_ts_ms(row["txn_date"], row.get("txn_time", ""))
+            raw_rows.append((ts_ms, row["transaction_id"], row))
+
+    raw_rows.sort(key=lambda item: (item[0], item[1]))
+    events: list[TxnEvent] = []
+    for ts_ms, tid, row in raw_rows:
+        code = row["txn_type_code"].strip()
+        mcc = row.get("mcc", "").strip()
+        dc_code = row.get("debit_credit_code", "DEBT").strip().upper()
+        amt = round(abs(float(row["posting_amount"])) * scale, 2)
+        signed = amt if dc_code == "DEBT" else -amt
+        txn_curr = row.get("txn_currency", "756").strip()
+        post_curr = row.get("posting_currency", "756").strip()
+        is_fx = bool(txn_curr and post_curr and txn_curr != post_curr)
+        is_stress = (code in STRESS_TXN_CODES) or (mcc in STRESS_MCCS)
+        aid = row["account_id"]
+        credit_limit, fixed_pay = acct_meta[aid]
+        terminal_id = row.get("terminal_id", "").strip()
+        card_present = (
+            bool(terminal_id)
+            and (mcc not in ECOM_MCCS)
+            and (code not in _NON_MERCHANT_CODES)
+        )
+        events.append(
+            TxnEvent(
+                event_id=tid,
+                ts_ms=ts_ms,
+                event_type="cleared_txn",
+                scenario=scenario,
+                account_id=aid,
+                txn_role=TXN_ROLE_MAP.get(code, "unknown"),
+                mcc_group=MCC_TO_GROUP.get(mcc, "UNKNOWN") if mcc else "UNKNOWN",
+                amount_chf=amt,
+                signed_chf=signed,
+                is_fx=is_fx,
+                is_stress=is_stress,
+                payload={
+                    "txn_type_code": code,
+                    "txn_semantic": TXN_SEMANTIC_MAP.get(code, "unknown"),
+                    "mcc": mcc,
+                    "txn_currency": txn_curr,
+                    "posting_currency": post_curr,
+                    "merchant_id": row.get("merchant_id", "").strip(),
+                    "merchant_name": row.get("merchant_name", ""),
+                    "merchant_city": row.get("merchant_city", ""),
+                    "merchant_country": row.get("merchant_country", ""),
+                    "terminal_id": terminal_id,
+                    "card_present": card_present,
+                    "debit_credit_code": dc_code,
+                    "dcc_flag": row.get("dcc_flag", "0") == "1",
+                    "credit_limit_chf": credit_limit,
+                    "fixed_payment_code": fixed_pay,
+                },
+            )
+        )
+    return events
+
+
+def _seed_endemic_baseline_history(
+    gen: LiveEventGenerator,
+    now_ms: int,
+    *,
+    months: int = 12,
+    accounts: int = 24,
+) -> list[TxnEvent]:
+    """Build multi-month backfill plus recent 1h/15m baseline history (~0.2% endemic fraud)."""
+    backfill_events = [
+        ev
+        for batch in gen.generate_backfill(
+            months=months,
+            accounts=accounts,
+            end_ts_ms=now_ms - 6 * 3_600_000,
+        )
+        for ev in batch
+    ]
+    # Populate 5 recent 1h buckets (~0.2% endemic fraud via 1 impossible-travel pair in 250 txns)
+    # plus 15m/5m points so all 5 zoom presets and 1h SPC baseline seeding are populated.
+    hour_ms = 3_600_000
+    recent_events: list[TxnEvent] = []
+    seq = 0
+    for h in range(5, 0, -1):
+        bucket_start = now_ms - h * hour_ms
+        for k in range(50):
+            seq += 1
+            acct_id = f"ACC-BASE-{k % 25 + 1:04d}"
+            recent_events.append(
+                TxnEvent(
+                    event_id=f"bf-endemic-h{h}-{seq:05d}",
+                    ts_ms=bucket_start + k * 60_000,
+                    event_type="cleared_txn",
+                    scenario="baseline",
+                    account_id=acct_id,
+                    txn_role="organic_spend",
+                    mcc_group="10",
+                    amount_chf=55.0 + float((k * 7) % 45),
+                    signed_chf=55.0 + float((k * 7) % 45),
+                    is_fx=False,
+                    is_stress=False,
+                    payload={
+                        "txn_type_code": "1030",
+                        "txn_semantic": "retail",
+                        "mcc": "5411",
+                        "txn_currency": "756",
+                        "posting_currency": "756",
+                        "merchant_id": f"800000000000{k:03d}",
+                        "merchant_city": "ZURICH",
+                        "merchant_country": "CHE",
+                        "terminal_id": f"TERM{k:04d}",
+                        "card_present": True,
+                        "credit_limit_chf": 6000.0,
+                        "fixed_payment_code": "FULL",
+                    },
+                )
+            )
+    # Inject 1 endemic fraud pair (~1/252 ≈ 0.4% -> ~0.2% median across 5 hourly buckets)
+    endemic_ts = now_ms - 3 * hour_ms + 120_000
+    recent_events.extend(
+        [
+            TxnEvent(
+                event_id="bf-endemic-fraud-1",
+                ts_ms=endemic_ts,
+                event_type="cleared_txn",
+                scenario="baseline",
+                account_id="ACC-ENDEMIC-001",
+                txn_role="organic_spend",
+                mcc_group="20",
+                amount_chf=62.0,
+                signed_chf=62.0,
+                is_fx=False,
+                is_stress=False,
+                payload={
+                    "txn_type_code": "1030",
+                    "txn_semantic": "retail",
+                    "mcc": "5812",
+                    "txn_currency": "756",
+                    "posting_currency": "756",
+                    "merchant_id": "810000000000001",
+                    "merchant_city": "ZURICH",
+                    "merchant_country": "CHE",
+                    "terminal_id": "TERMEND1",
+                    "card_present": True,
+                    "credit_limit_chf": 6000.0,
+                    "fixed_payment_code": "FULL",
+                },
+            ),
+            TxnEvent(
+                event_id="bf-endemic-fraud-2",
+                ts_ms=endemic_ts + 1_200_000,
+                event_type="cleared_txn",
+                scenario="baseline",
+                account_id="ACC-ENDEMIC-001",
+                txn_role="organic_spend",
+                mcc_group="51",
+                amount_chf=240.0,
+                signed_chf=240.0,
+                is_fx=True,
+                is_stress=False,
+                payload={
+                    "txn_type_code": "1030",
+                    "txn_semantic": "retail",
+                    "mcc": "7011",
+                    "txn_currency": "840",
+                    "posting_currency": "756",
+                    "merchant_id": "810000000000002",
+                    "merchant_city": "NEW YORK",
+                    "merchant_country": "USA",
+                    "terminal_id": "TERMEND2",
+                    "card_present": True,
+                    "credit_limit_chf": 6000.0,
+                    "fixed_payment_code": "FULL",
+                },
+            ),
+        ]
+    )
+    # Add recent 15m and 3m benign baseline ticks so 10s & 5m presets have baseline coverage
+    for offset_ms in (12 * 60_000, 4 * 60_000):
+        recent_events.extend(gen.next_batch(count=4, now_ms=now_ms - offset_ms))
+
+    all_events = backfill_events + recent_events
+    all_events.sort(key=lambda ev: (ev.ts_ms, ev.event_id))
+    return all_events
+
+
+def test_ci_contract_validates_fraud_wave_scenario() -> None:
+    """ci/contract.sh ci-heavy must validate fraud-wave alongside all 5 existing scenarios."""
+    contract = (REPO_ROOT / "ci" / "contract.sh").read_text(encoding="utf-8")
+    for sc in (
+        "baseline",
+        "recession-stress",
+        "affluent-fx-skew",
+        "prod-dirty-noise",
+        "abrupt-drift",
+        "fraud-wave",
+    ):
+        assert sc in contract, f"ci/contract.sh missing scenario {sc!r}"
+    assert "statement_math_ok_rate == 1.0" in contract
+    # Ensure both the bash generator loop and the Python load_dataset validation include fraud-wave
+    assert contract.count("fraud-wave") >= 2, (
+        "ci/contract.sh must both generate and validate fraud-wave in ci-heavy"
+    )
+
+
+def test_e2e_fraud_wave_lifecycle_spc_sse_zoom_and_recovery(e2e_store: EventStore) -> None:
+    """Full fraud-wave E2E (InMemory in ci-light AND PG17 in ci-heavy):
+    Baseline backfill (~0.2% endemic) -> Seed mu_0 -> POST /api/control/fraud-wave ->
+    Live 7-Signature Detection -> EWMA+CUSUM NORMAL->ELEVATED->SURGE ->
+    SSE fraud_surge + FRAUD_SIGNATURE + FRAUD_SURGE alerts ->
+    /api/series fraud_count/fraud_chf + ucl_warn/ucl_crit across all 5 zoom presets ->
+    Wave expires -> Recovery to NORMAL.
+    """
+
+    async def _run() -> None:
+        now_ms = int(time.time() * 1000)
+        cfg = ServerConfig(
+            ingest_token=INGEST_SECRET,
+            admin_token=ADMIN_SECRET,
+            internal_bpmn_token=BPMN_SECRET,
+            sse_queue_size=1024,
+            demo_generator_enabled=False,
+            monitor_interval_s=0.0,
+            retention_interval_s=0.0,
+            scorer_debounce_s=0.0,
+            scorer_window_ms=86_400_000,
+            alert_cooldown_s=300.0,
+        )
+        gen = LiveEventGenerator(
+            seed=2026,
+            scenario="baseline",
+            rate_per_sec=4.0,
+            accounts=120,
+            start_ts_ms=now_ms - 15 * 60_000,
+        )
+        rt = LiveRuntime(config=cfg, store=e2e_store, generator=gen)
+        app = create_app(rt)
+
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                # 1. Baseline backfill (~0.2% endemic fraud) with broadcast=false
+                baseline_events = _seed_endemic_baseline_history(
+                    gen, now_ms, months=12, accounts=24
+                )
+                for i in range(0, len(baseline_events), 2000):
+                    chunk = [ev.to_dict() for ev in baseline_events[i : i + 2000]]
+                    r_bf = await client.post(
+                        "/api/ingest/events?broadcast=false",
+                        headers={"X-Ingest-Token": INGEST_SECRET},
+                        json={"events": chunk},
+                    )
+                    assert r_bf.status_code == 200, r_bf.text
+                    assert r_bf.json()["accepted"] == len(chunk)
+
+                # 2. Seed surge baseline mu_0 from historical rollups
+                mu0, sigma0 = rt.seed_fraud_baseline(now_ms=now_ms)
+                assert 0.0 <= mu0 <= 0.02
+                assert sigma0 > 0.0
+                spc0 = rt.fraud_surge_monitor.spc_params()
+                assert float(spc0["ucl_warn"]) > float(spc0["baseline_fraud_rate"])
+                assert float(spc0["ucl_crit"]) > float(spc0["ucl_warn"])
+
+                h_init = await client.get("/api/health")
+                assert h_init.status_code == 200
+                assert h_init.json()["fraud_surge_state"] == "NORMAL"
+
+                # 3. Open live SSE stream, trigger POST /api/control/fraud-wave, ingest wave batches
+                async with _open_asgi_sse(app, "/api/stream?dim=ALL") as (status, hdrs, lines):
+                    assert status == 200
+                    assert hdrs.get("x-accel-buffering") == "no"
+                    hello = await _read_sse_frame(lines)
+                    assert hello["event"] == "hello"
+
+                    r_wave = await client.post(
+                        "/api/control/fraud-wave",
+                        headers={"X-Admin-Token": ADMIN_SECRET},
+                        json={
+                            "signature_mix": "mixed",
+                            "duration_s": 30,
+                            "intensity": 8.0,
+                        },
+                    )
+                    assert r_wave.status_code == 200, r_wave.text
+                    wave_info = r_wave.json()
+                    assert wave_info["status"] == "ok"
+                    assert wave_info["signature_mix"] == "mixed"
+                    assert wave_info["episodes_queued"] >= 7
+                    active_until_ms = int(wave_info["active_until_ms"])
+                    wave_start_ms = active_until_ms - 30_000
+
+                    # Drain wave ticks across the 30s active window in multiple live batches
+                    last_wave_ts = wave_start_ms
+                    for step in range(12):
+                        batch_ts = wave_start_ms + step * 2_500
+                        batch = gen.next_batch(count=14, now_ms=batch_ts)
+                        last_wave_ts = max(last_wave_ts, batch[-1].ts_ms)
+                        r_ing = await client.post(
+                            "/api/ingest/events?broadcast=true",
+                            headers={"X-Ingest-Token": INGEST_SECRET},
+                            json={"events": [ev.to_dict() for ev in batch]},
+                        )
+                        assert r_ing.status_code == 200, r_ing.text
+
+                    # Collect SSE frames until SURGE, FRAUD_SIGNATURE, and CRITICAL FRAUD_SURGE arrive
+                    def _wave_sse_ready(frames: list[dict[str, Any]]) -> bool:
+                        surge_states = {
+                            f["data"]["state"]
+                            for f in frames
+                            if f["event"] == "fraud_surge"
+                        }
+                        has_sig_alert = any(
+                            f["event"] == "alert"
+                            and f["data"].get("alert_type") == "FRAUD_SIGNATURE"
+                            for f in frames
+                        )
+                        has_crit_surge_alert = any(
+                            f["event"] == "alert"
+                            and f["data"].get("alert_type") == "FRAUD_SURGE"
+                            and f["data"].get("severity") == "CRITICAL"
+                            for f in frames
+                        )
+                        return (
+                            {"ELEVATED", "SURGE"} <= surge_states
+                            and has_sig_alert
+                            and has_crit_surge_alert
+                        )
+
+                    wave_frames = await _collect_until(lines, _wave_sse_ready, timeout=15.0)
+                    surge_events = [f["data"] for f in wave_frames if f["event"] == "fraud_surge"]
+                    surge_states_seq = [s["state"] for s in surge_events]
+                    assert "ELEVATED" in surge_states_seq
+                    assert "SURGE" in surge_states_seq
+                    assert surge_states_seq.index("ELEVATED") < surge_states_seq.index("SURGE")
+
+                    alert_events = [f["data"] for f in wave_frames if f["event"] == "alert"]
+                    fraud_sig_alerts = [
+                        a for a in alert_events if a["alert_type"] == "FRAUD_SIGNATURE"
+                    ]
+                    fraud_surge_alerts = [
+                        a for a in alert_events if a["alert_type"] == "FRAUD_SURGE"
+                    ]
+                    assert len(fraud_sig_alerts) >= 1
+                    assert any(
+                        a["severity"] == "CRITICAL"
+                        and a["recommended_action"]
+                        == "SOC Fraud Wave Escalation & Rule Tightening"
+                        for a in fraud_surge_alerts
+                    )
+
+                    # Verify health & snapshot during active SURGE
+                    h_surge = await client.get("/api/health")
+                    assert h_surge.status_code == 200
+                    assert h_surge.json()["fraud_surge_state"] == "SURGE"
+
+                    snap_resp = await client.get("/api/snapshot?fraud_limit=100")
+                    assert snap_resp.status_code == 200
+                    snap_body = snap_resp.json()
+                    assert snap_body["fraud_surge"] is not None
+                    assert snap_body["fraud_surge"]["state"] == "SURGE"
+                    recent_fraud = snap_body["recent_fraud"]
+                    assert len(recent_fraud) >= 3
+                    detected_sigs = {
+                        sig for ev in recent_fraud for sig in ev["fraud_signatures"]
+                    }
+                    assert detected_sigs <= set(ALLOWED_FRAUD_SIGNATURES)
+                    assert len(detected_sigs) >= 2, (
+                        f"Expected multi-signature live detection, got {detected_sigs}"
+                    )
+
+                    # 4. Verify /api/series fraud_count, fraud_chf & UCL overlays across all 5 zoom presets
+                    query_to = last_wave_ts + 1_000
+                    presets = [
+                        (60_000, "1s"),
+                        (15 * 60_000, "10s"),
+                        (6 * 3_600_000, "5m"),
+                        (7 * 86_400_000, "1h"),
+                        (365 * 86_400_000, "1d"),
+                    ]
+                    for span_ms, expected_res in presets:
+                        r_ser = await client.get(
+                            "/api/series",
+                            params={
+                                "from": query_to - span_ms,
+                                "to": query_to,
+                                "bucket": "auto",
+                                "dim": "ALL",
+                                "max_points": 500,
+                            },
+                        )
+                        assert r_ser.status_code == 200, r_ser.text
+                        ser = r_ser.json()
+                        assert ser["resolution"] == expected_res
+                        assert 1 <= len(ser["points"]) <= 500
+                        assert ser["baseline_fraud_rate"] is not None
+                        assert ser["ucl_warn"] is not None
+                        assert ser["ucl_crit"] is not None
+                        assert ser["ucl_crit"] > ser["ucl_warn"] > ser["baseline_fraud_rate"]
+                        total_fc = sum(int(p["fraud_count"]) for p in ser["points"])
+                        total_fchf = sum(float(p["fraud_chf"]) for p in ser["points"])
+                        assert total_fc > 0, f"Preset {expected_res} missing fraud_count"
+                        assert total_fchf > 0.0, f"Preset {expected_res} missing fraud_chf"
+
+                    # 5. Wave expires -> advance past wave + 10m detector / 5m SPC windows & recover to NORMAL
+                    recovery_base_ms = max(active_until_ms, last_wave_ts) + 610_000
+                    for calm_idx in range(6):
+                        calm_ts = recovery_base_ms + calm_idx * 20_000
+                        calm_batch = gen.next_batch(count=12, now_ms=calm_ts)
+                        r_calm = await client.post(
+                            "/api/ingest/events?broadcast=true",
+                            headers={"X-Ingest-Token": INGEST_SECRET},
+                            json={"events": [ev.to_dict() for ev in calm_batch]},
+                        )
+                        assert r_calm.status_code == 200, r_calm.text
+                        if rt.fraud_surge_monitor.state == "NORMAL":
+                            break
+                    assert rt.fraud_surge_monitor.state == "NORMAL"
+
+                    rec_frames = await _collect_until(
+                        lines,
+                        lambda fs: any(
+                            f["event"] == "fraud_surge" and f["data"]["state"] == "NORMAL"
+                            for f in fs
+                        ),
+                        timeout=15.0,
+                    )
+                    assert any(
+                        f["event"] == "fraud_surge" and f["data"]["state"] == "NORMAL"
+                        for f in rec_frames
+                    )
+
+                    h_rec = await client.get("/api/health")
+                    assert h_rec.status_code == 200
+                    assert h_rec.json()["fraud_surge_state"] == "NORMAL"
+
+    asyncio.run(_run())
+
+
+@pytest.mark.skipif(
+    not (DATABASE_URL and FLOWABLE_URL),
+    reason="DATABASE_URL and FLOWABLE_URL must both be set for real Flowable + PG17 fraud E2E test",
+)
+def test_e2e_real_flowable_and_postgres_fraud_surge_escalation() -> None:
+    """Real PG17 + Real Flowable 7.1.0 fraud-surge E2E (mandatory non-skip in ci-heavy):
+    fraudSurge=True -> Flowable portfolioMonitor -> /internal/bpmn/validate_drift ->
+    alert_or_drift_gate (flow_alert) -> /internal/bpmn/triage_alerts -> endAlert,
+    assigning 'SOC Fraud Wave Escalation & Rule Tightening' and streaming bpmn_state + fraud_surge over PG SSE.
+    """
+    flowable_user = os.environ.get("FLOWABLE_USER", "rest-admin")
+    flowable_pass = os.environ.get("FLOWABLE_PASSWORD") or os.environ.get("FLOWABLE_PASS", "test")
+    callback_host = os.environ.get("FLOWABLE_CALLBACK_HOST", "host.docker.internal")
+
+    with psycopg.connect(DATABASE_URL) as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM information_schema.tables "
+            "WHERE table_schema = 'flowable' AND table_name LIKE 'act_%'"
+        ).fetchone()
+        assert row is not None and int(row[0]) > 0, (
+            "Expected Flowable ACT_* tables isolated in PostgreSQL schema 'flowable'"
+        )
+
+    schema = f"test_e2e_fraud_flw_{uuid.uuid4().hex[:12]}"
+    pg_store = PostgresStore(DATABASE_URL, schema=schema)
+    pg_store.init_schema()
+    port = _free_tcp_port()
+
+    now_ms = int(time.time() * 1000)
+    gen = LiveEventGenerator(
+        seed=2026,
+        scenario="baseline",
+        rate_per_sec=4.0,
+        accounts=120,
+        start_ts_ms=now_ms - 15 * 60_000,
+    )
+    cfg = ServerConfig(
+        database_url=DATABASE_URL,
+        flowable_url=FLOWABLE_URL,
+        flowable_user=flowable_user,
+        flowable_password=flowable_pass,
+        api_internal_url=f"http://{callback_host}:{port}",
+        ingest_token=INGEST_SECRET,
+        admin_token=ADMIN_SECRET,
+        internal_bpmn_token=BPMN_SECRET,
+        demo_generator_enabled=False,
+        monitor_interval_s=0.0,
+        retention_interval_s=0.0,
+        scorer_debounce_s=0.0,
+        scorer_window_ms=86_400_000,
+        alert_cooldown_s=300.0,
+    )
+    rt = LiveRuntime(config=cfg, store=pg_store, generator=gen)
+    app = create_app(rt)
+
+    uv_config = uvicorn.Config(app, host="0.0.0.0", port=port, log_level="warning")
+    server = uvicorn.Server(uv_config)
+    server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+
+    async def _exercise() -> None:
+        base_url = f"http://127.0.0.1:{port}"
+        async with httpx.AsyncClient(base_url=base_url, timeout=30.0) as client:
+            for _ in range(60):
+                try:
+                    hr = await client.get("/api/health")
+                    if hr.status_code == 200:
+                        health_body = hr.json()
+                        assert health_body["db"] == "ok"
+                        assert health_body["flowable"] == "ok"
+                        assert health_body["fraud_surge_state"] == "NORMAL"
+                        break
+                except httpx.HTTPError:
+                    pass
+                await asyncio.sleep(0.2)
+            else:
+                raise AssertionError("Local uvicorn server did not become healthy in time")
+
+            # Seed baseline history into PG17 and calibrate Surge SPC mu_0
+            seed_events = _seed_endemic_baseline_history(gen, now_ms, months=2, accounts=20)
+            for i in range(0, len(seed_events), 2000):
+                r_ing = await client.post(
+                    "/api/ingest/events?broadcast=false",
+                    headers={"X-Ingest-Token": INGEST_SECRET},
+                    json={"events": [ev.to_dict() for ev in seed_events[i : i + 2000]]},
+                )
+                assert r_ing.status_code == 200, r_ing.text
+            rt.seed_fraud_baseline(now_ms=now_ms)
+
+            # Observe real PG17 LISTEN/NOTIFY SSE frames (fraud_surge + alert + bpmn_state)
+            collected: list[dict[str, Any]] = []
+            sse_ready = asyncio.Event()
+            sse_done = asyncio.Event()
+
+            def _is_complete() -> bool:
+                has_surge = any(
+                    f["event"] == "fraud_surge" and f["data"].get("state") == "SURGE"
+                    for f in collected
+                )
+                has_soc_alert = any(
+                    f["event"] == "alert"
+                    and f["data"].get("alert_type") == "FRAUD_SURGE"
+                    and f["data"].get("severity") == "CRITICAL"
+                    and f["data"].get("recommended_action")
+                    == "SOC Fraud Wave Escalation & Rule Tightening"
+                    for f in collected
+                )
+                has_triage_done = any(
+                    f["event"] == "bpmn_state"
+                    and f["data"].get("task_id") == "triage_alerts"
+                    and f["data"].get("status") == "COMPLETED"
+                    for f in collected
+                )
+                return has_surge and has_soc_alert and has_triage_done
+
+            async def _sse_reader() -> None:
+                async with client.stream("GET", "/api/stream?dim=ALL", timeout=40.0) as resp:
+                    assert resp.status_code == 200
+                    ev_name = "message"
+                    data_buf: list[str] = []
+                    async for raw_line in resp.aiter_lines():
+                        if raw_line == "":
+                            if data_buf:
+                                frame = {
+                                    "event": ev_name,
+                                    "data": json.loads("\n".join(data_buf)),
+                                }
+                                collected.append(frame)
+                                if ev_name == "hello":
+                                    sse_ready.set()
+                                if _is_complete():
+                                    sse_done.set()
+                                    return
+                                data_buf.clear()
+                            ev_name = "message"
+                            continue
+                        if raw_line.startswith(":"):
+                            continue
+                        if raw_line.startswith("event:"):
+                            ev_name = raw_line[len("event:") :].strip()
+                        elif raw_line.startswith("data:"):
+                            data_buf.append(raw_line[len("data:") :].strip())
+
+            reader_task = asyncio.create_task(_sse_reader())
+            try:
+                await asyncio.wait_for(sse_ready.wait(), timeout=10.0)
+
+                # Trigger live fraud wave via admin endpoint & ingest wave batches to hit SURGE
+                r_wave = await client.post(
+                    "/api/control/fraud-wave",
+                    headers={"X-Admin-Token": ADMIN_SECRET},
+                    json={"signature_mix": "mixed", "duration_s": 30, "intensity": 8.0},
+                )
+                assert r_wave.status_code == 200, r_wave.text
+                active_until_ms = int(r_wave.json()["active_until_ms"])
+                wave_start_ms = active_until_ms - 30_000
+
+                for step in range(10):
+                    batch = gen.next_batch(count=14, now_ms=wave_start_ms + step * 2_500)
+                    r_b = await client.post(
+                        "/api/ingest/events?broadcast=true",
+                        headers={"X-Ingest-Token": INGEST_SECRET},
+                        json={"events": [ev.to_dict() for ev in batch]},
+                    )
+                    assert r_b.status_code == 200, r_b.text
+                    if rt.fraud_surge_monitor.state == "SURGE":
+                        break
+
+                assert rt.fraud_surge_monitor.state == "SURGE"
+                await asyncio.wait_for(sse_done.wait(), timeout=25.0)
+            finally:
+                reader_task.cancel()
+                try:
+                    await reader_task
+                except asyncio.CancelledError:
+                    pass
+
+            # Verify SSE frames delivered via PG17 LISTEN/NOTIFY
+            bpmn_frames = [f["data"] for f in collected if f["event"] == "bpmn_state"]
+            surge_frames = [f["data"] for f in collected if f["event"] == "fraud_surge"]
+            alert_frames = [f["data"] for f in collected if f["event"] == "alert"]
+
+            assert any(s["state"] == "SURGE" for s in surge_frames)
+            assert any(
+                a["alert_type"] == "FRAUD_SURGE"
+                and a["recommended_action"] == "SOC Fraud Wave Escalation & Rule Tightening"
+                for a in alert_frames
+            )
+            assert any(
+                b["task_id"] == "validate_and_drift"
+                and b["status"] == "COMPLETED"
+                and b["payload_summary"].get("fraudSurge") is True
+                for b in bpmn_frames
+            )
+            assert any(
+                b["task_id"] == "alert_or_drift_gate"
+                and b["status"] == "GATEWAY_TAKEN"
+                and b["branch"] == "alert"
+                for b in bpmn_frames
+            )
+
+            triage_completed = [
+                b
+                for b in bpmn_frames
+                if b["task_id"] == "triage_alerts" and b["status"] == "COMPLETED"
+            ]
+            assert triage_completed, f"Missing triage_alerts COMPLETED in {bpmn_frames!r}"
+            run_id = str(triage_completed[-1]["run_id"])
+            assert run_id and not run_id.startswith("local-"), (
+                f"Expected real Flowable processInstanceId, got fallback run_id={run_id!r}"
+            )
+
+            # Verify real Flowable 7.1.0 historic trace took flow_alert -> triage_alerts -> endAlert
+            async with FlowableClient(
+                FLOWABLE_URL, username=flowable_user, password=flowable_pass
+            ) as flw:
+                trace = await flw.get_process_trace(run_id)
+                activity_ids = [item["activity_id"] for item in trace]
+                for expected_id in (
+                    "startMonitor",
+                    "gather_window",
+                    "validate_and_drift",
+                    "reclassify_portfolio",
+                    "alert_or_drift_gate",
+                    "triage_alerts",
+                    "endAlert",
+                ):
+                    assert expected_id in activity_ids, (
+                        f"Missing {expected_id} in real Flowable fraud-surge trace: {activity_ids}"
+                    )
+                assert "publish_snapshot" not in activity_ids
+                assert "endNormal" not in activity_ids
+
+    try:
+        asyncio.run(_exercise())
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10.0)
+        pg_store.close()
+        _drop_pg_schema(schema)
+
+
+def test_blind_fraud_eval_bar(tmp_path: Path) -> None:
+    """Blind fraud evaluation bar on synth/generate.py datasets with strictly isolated truth CSVs:
+    - Signature episode recall >= 0.85
+    - Hard-negative false-positive rate <= 0.02
+    - 1.8x CHF scale-invariance agreement >= 0.98
+    """
+    fw_dir = tmp_path / "fraud_wave"
+    fw_truth = tmp_path / "fraud_wave_truth.csv"
+    fw_fraud_truth = tmp_path / "fraud_wave_fraud_truth.csv"
+
+    bl_dir = tmp_path / "baseline_endemic"
+    bl_truth = tmp_path / "baseline_truth.csv"
+    bl_fraud_truth = tmp_path / "baseline_fraud_truth.csv"
+
+    generate_dataset(
+        customers_n=250,
+        months=4,
+        end_ym="2026-11",
+        seed=2026,
+        out_dir=fw_dir,
+        scenario="fraud-wave",
+        truth_out=fw_truth,
+        fraud_truth_out=fw_fraud_truth,
+    )
+    generate_dataset(
+        customers_n=250,
+        months=4,
+        end_ym="2026-11",
+        seed=2026,
+        out_dir=bl_dir,
+        scenario="baseline",
+        truth_out=bl_truth,
+        fraud_truth_out=bl_fraud_truth,
+        endemic_fraud=True,
+    )
+
+    # 1. Blind peer-group context via CustomerClassifier (ZERO truth access)
+    fw_bundle = load_dataset(fw_dir)
+    assert fw_bundle.diagnostics.statement_math_ok_rate == pytest.approx(1.0, abs=1e-6)
+    fw_preds = CustomerClassifier(seed=2026).fit_predict(fw_bundle).predictions
+    fw_peer_ctx = {
+        str(aid): {
+            "customer_segment": row["customer_segment"],
+            "spend_persona": row["spend_persona"],
+            "trajectory_class": row["trajectory_class"],
+        }
+        for aid, row in fw_preds.iterrows()
+    }
+
+    bl_bundle = load_dataset(bl_dir)
+    assert bl_bundle.diagnostics.statement_math_ok_rate == pytest.approx(1.0, abs=1e-6)
+    bl_preds = CustomerClassifier(seed=2026).fit_predict(bl_bundle).predictions
+    bl_peer_ctx = {
+        str(aid): {
+            "customer_segment": row["customer_segment"],
+            "spend_persona": row["spend_persona"],
+            "trajectory_class": row["trajectory_class"],
+        }
+        for aid, row in bl_preds.iterrows()
+    }
+
+    # 2. Run FraudSignatureDetector completely blind on 1.0x and 1.8x CHF-rescaled fraud-wave
+    fw_events_1x = _load_synth_csv_as_txn_events(fw_dir, "fraud-wave", scale=1.0)
+    fw_events_18x = _load_synth_csv_as_txn_events(fw_dir, "fraud-wave", scale=1.8)
+    fw_res_1x = FraudSignatureDetector().score_batch(fw_events_1x, peer_context=fw_peer_ctx)
+    fw_res_18x = FraudSignatureDetector().score_batch(fw_events_18x, peer_context=fw_peer_ctx)
+
+    # 3. Run FraudSignatureDetector completely blind on hard-negative endemic baseline
+    bl_events = _load_synth_csv_as_txn_events(bl_dir, "baseline", scale=1.0)
+    bl_res = FraudSignatureDetector().score_batch(bl_events, peer_context=bl_peer_ctx)
+
+    # 4. Score against isolated truth CSVs AFTER blind inference is complete
+    scored_fw_by_id = {ev.event_id: ev for ev in fw_res_1x.events}
+    fraud_episodes: dict[str, list[str]] = defaultdict(list)
+    episode_sig: dict[str, str] = {}
+    with fw_fraud_truth.open(encoding="utf-8", newline="") as f:
+        for row in csv.DictReader(f):
+            if row["is_fraud_truth"] == "1":
+                ep_id = row["episode_id"]
+                fraud_episodes[ep_id].append(row["transaction_id"])
+                episode_sig[ep_id] = row["fraud_signature_truth"]
+
+    assert set(episode_sig.values()) == set(ALLOWED_FRAUD_SIGNATURES), (
+        f"Expected all 7 signatures in blind eval, missing {set(ALLOWED_FRAUD_SIGNATURES) - set(episode_sig.values())}"
+    )
+    caught_episodes = sum(
+        1
+        for tids in fraud_episodes.values()
+        if any(scored_fw_by_id[tid].is_fraud_suspect for tid in tids)
+    )
+    episode_recall = caught_episodes / len(fraud_episodes)
+    assert episode_recall >= 0.85, (
+        f"Blind fraud signature episode recall {episode_recall:.4f} "
+        f"({caught_episodes}/{len(fraud_episodes)}) below bar 0.85"
+    )
+
+    # Hard-negative FPR (and overall benign FPR) on endemic baseline
+    scored_bl_by_id = {ev.event_id: ev for ev in bl_res.events}
+    hn_total = 0
+    hn_fp = 0
+    hn_seen: set[str] = set()
+    benign_total = 0
+    benign_fp = 0
+    with bl_fraud_truth.open(encoding="utf-8", newline="") as f:
+        for row in csv.DictReader(f):
+            if row["is_fraud_truth"] == "0":
+                ev = scored_bl_by_id[row["transaction_id"]]
+                benign_total += 1
+                if ev.is_fraud_suspect:
+                    benign_fp += 1
+                hn_type = row.get("hard_negative_type", "").strip()
+                if hn_type:
+                    hn_seen.add(hn_type)
+                    hn_total += 1
+                    if ev.is_fraud_suspect:
+                        hn_fp += 1
+
+    assert set(HARD_NEGATIVE_TYPES) <= hn_seen, (
+        f"Missing hard-negative types in baseline: {set(HARD_NEGATIVE_TYPES) - hn_seen}"
+    )
+    hn_fpr = hn_fp / hn_total
+    benign_fpr = benign_fp / benign_total
+    assert hn_fpr <= 0.02, f"Hard-negative FPR {hn_fpr:.4f} ({hn_fp}/{hn_total}) exceeds 0.02"
+    assert benign_fpr <= 0.02, (
+        f"Benign baseline FPR {benign_fpr:.4f} ({benign_fp}/{benign_total}) exceeds 0.02"
+    )
+
+    # 1.8x CHF scale-invariance agreement >= 0.98
+    matches = sum(
+        1
+        for a, b in zip(fw_res_1x.events, fw_res_18x.events, strict=True)
+        if a.is_fraud_suspect == b.is_fraud_suspect and a.fraud_signatures == b.fraud_signatures
+    )
+    scale_agreement = matches / len(fw_res_1x.events)
+    assert scale_agreement >= 0.98, (
+        f"1.8x CHF scale-invariance agreement {scale_agreement:.4f} below bar 0.98"
+    )
