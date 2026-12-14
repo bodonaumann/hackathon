@@ -1,6 +1,127 @@
 name: hackathon
 
 services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    command:
+      - postgres
+      - -c
+      - shared_buffers=128MB
+      - -c
+      - work_mem=8MB
+      - -c
+      - max_connections=60
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-hackathon}
+      POSTGRES_USER: ${POSTGRES_USER:-hackathon}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
+    volumes:
+      - ./postgres-init:/docker-entrypoint-initdb.d:ro
+      - hackathon_pgdata:/var/lib/postgresql/data
+    shm_size: 128m
+    mem_limit: 512m
+    cpus: "1.0"
+    pids_limit: 128
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-hackathon} -d ${POSTGRES_DB:-hackathon}"]
+      interval: 10s
+      timeout: 5s
+      start_period: 10s
+      retries: 5
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - hackathon_internal
+
+  flowable:
+    image: flowable/flowable-rest:7.1.0
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      SPRING_DATASOURCE_DRIVER_CLASS_NAME: org.postgresql.Driver
+      SPRING_DATASOURCE_URL: jdbc:postgresql://db:5432/${POSTGRES_DB:-hackathon}?currentSchema=flowable
+      SPRING_DATASOURCE_USERNAME: ${POSTGRES_USER:-hackathon}
+      SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
+      SPRING_DATASOURCE_HIKARI_MINIMUM_IDLE: "2"
+      SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE: "15"
+      FLOWABLE_REST_APP_ADMIN_USER_ID: ${FLOWABLE_USER:-rest-admin}
+      FLOWABLE_REST_APP_ADMIN_PASSWORD: ${FLOWABLE_PASSWORD:?FLOWABLE_PASSWORD must be set}
+      FLOWABLE_REST_APP_CREATE_DEMO_DEFINITIONS: "false"
+      JAVA_OPTS: "-Xms256m -Xmx512m"
+    mem_limit: 768m
+    cpus: "1.0"
+    pids_limit: 128
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - "wget -qO- --header=\"Authorization: Basic $$(printf '%s:%s' \"$$FLOWABLE_REST_APP_ADMIN_USER_ID\" \"$$FLOWABLE_REST_APP_ADMIN_PASSWORD\" | base64 | tr -d '\\n')\" http://127.0.0.1:8080/flowable-rest/actuator/health >/dev/null || exit 1"
+      interval: 15s
+      timeout: 5s
+      start_period: 45s
+      retries: 5
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - hackathon_internal
+
+  api:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.api
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    cpus: "1.0"
+    pids_limit: 64
+    tmpfs:
+      - /tmp:size=32m,noexec,nosuid,nodev
+    depends_on:
+      db:
+        condition: service_healthy
+      flowable:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-hackathon}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@db:5432/${POSTGRES_DB:-hackathon}
+      FLOWABLE_URL: http://flowable:8080/flowable-rest
+      FLOWABLE_USER: ${FLOWABLE_USER:-rest-admin}
+      FLOWABLE_PASSWORD: ${FLOWABLE_PASSWORD:?FLOWABLE_PASSWORD must be set}
+      API_INTERNAL_URL: http://api:8000
+      INGEST_TOKEN: ${INGEST_TOKEN:?INGEST_TOKEN must be set}
+      INTERNAL_BPMN_TOKEN: ${INTERNAL_BPMN_TOKEN:?INTERNAL_BPMN_TOKEN must be set}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-}
+      DEMO_GENERATOR_ENABLED: ${DEMO_GENERATOR_ENABLED:-true}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - hackathon_internal
+
   web:
     image: nginxinc/nginx-unprivileged:1.27-alpine
     restart: unless-stopped
@@ -12,6 +133,9 @@ services:
     mem_limit: 128m
     cpus: "0.5"
     pids_limit: 64
+    depends_on:
+      api:
+        condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz >/dev/null || exit 1"]
       interval: 15s
@@ -33,6 +157,7 @@ services:
       - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
     networks:
       - docker_discovery
+      - hackathon_internal
     labels:
       - "traefik.enable=true"
       - "traefik.docker.network=docker_discovery"
@@ -40,7 +165,13 @@ services:
       - "traefik.http.routers.hackathon.rule=Host(`hackathon.naumann.cloud`)"
       - "traefik.http.routers.hackathon.tls.certresolver=mytlschallenge"
       - "traefik.http.services.hackathon.loadbalancer.server.port=8080"
+      - "traefik.http.services.hackathon.loadbalancer.responseforwarding.flushinterval=100ms"
+
+volumes:
+  hackathon_pgdata:
 
 networks:
   docker_discovery:
     external: true
+  hackathon_internal:
+    internal: true

@@ -1,0 +1,38 @@
+# Multi-stage hardened non-root API image for hackathon live server.
+FROM python:3.12-slim AS builder
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    UV_COMPILE_BYTECODE=0 \
+    UV_LINK_MODE=copy
+
+WORKDIR /app
+
+RUN pip install --no-cache-dir uv
+
+COPY pyproject.toml uv.lock README.md ./
+RUN uv sync --frozen --no-dev --no-install-project
+
+
+FROM python:3.12-slim AS runtime
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PATH="/app/.venv/bin:${PATH}" \
+    PYTHONPATH="/app/src" \
+    HOME="/tmp"
+
+RUN groupadd --gid 10001 app \
+    && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin app
+
+WORKDIR /app
+
+COPY --from=builder --chown=10001:10001 /app/.venv /app/.venv
+COPY --chown=10001:10001 src/hackathon /app/src/hackathon
+COPY --chown=10001:10001 workflows/portfolio_monitor.bpmn20.xml /app/workflows/portfolio_monitor.bpmn20.xml
+
+USER 10001:10001
+
+EXPOSE 8000
+
+CMD ["uvicorn", "hackathon.server.app:build_app_from_env", "--factory", "--host", "0.0.0.0", "--port", "8000"]
