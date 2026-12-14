@@ -13,15 +13,19 @@ from hackathon.live_contracts import (
     ALLOWED_BPMN_STATUSES,
     ALLOWED_CHANNELS,
     ALLOWED_CONTROL_ACTIONS,
+    ALLOWED_FRAUD_SIGNATURES,
     ALLOWED_RESOLUTIONS,
     ALLOWED_SCENARIOS,
     ALLOWED_SEVERITIES,
+    ALLOWED_SURGE_STATES,
     BUCKET_MS_MAP,
     GOLDEN_FIXTURES,
     MAX_SERIES_POINTS,
     AlertCaseEvent,
     BpmnStateEvent,
     ControlCommand,
+    FraudSurgeEvent,
+    FraudWaveCommand,
     IngestResult,
     PortfolioSnapshotEvent,
     SeriesBucket,
@@ -39,6 +43,8 @@ MODEL_CLASSES: dict[str, type[Any]] = {
     "BpmnStateEvent": BpmnStateEvent,
     "ControlCommand": ControlCommand,
     "IngestResult": IngestResult,
+    "FraudSurgeEvent": FraudSurgeEvent,
+    "FraudWaveCommand": FraudWaveCommand,
 }
 
 
@@ -49,6 +55,7 @@ def test_canonical_constants() -> None:
         "affluent-fx-skew",
         "prod-dirty-noise",
         "abrupt-drift",
+        "fraud-wave",
     )
     assert ALLOWED_RESOLUTIONS == ("1s", "10s", "1m", "5m", "1h", "1d", "cycle")
     assert BUCKET_MS_MAP == {
@@ -67,11 +74,23 @@ def test_canonical_constants() -> None:
         "EMERGING_STRESS",
         "SILENT_ATTRITION",
         "DRIFT_SPIKE",
+        "FRAUD_SIGNATURE",
+        "FRAUD_SURGE",
     )
     assert ALLOWED_SEVERITIES == ("LOW", "MEDIUM", "HIGH", "CRITICAL")
     assert ALLOWED_BPMN_STATUSES == ("STARTED", "COMPLETED", "GATEWAY_TAKEN", "FAILED")
-    assert ALLOWED_CONTROL_ACTIONS == ("switch_scenario", "trigger_bpmn")
+    assert ALLOWED_CONTROL_ACTIONS == ("switch_scenario", "trigger_bpmn", "trigger_fraud_wave")
     assert ALLOWED_CHANNELS == ("hackathon_events",)
+    assert ALLOWED_FRAUD_SIGNATURES == (
+        "CARD_TESTING_LADDER",
+        "VELOCITY_BURST",
+        "IMPOSSIBLE_TRAVEL",
+        "DORMANT_ATO",
+        "PEER_CHANNEL_BREAK",
+        "BIN_MERCHANT_WAVE",
+        "SPLIT_TICKET_STRUCTURING",
+    )
+    assert ALLOWED_SURGE_STATES == ("NORMAL", "ELEVATED", "SURGE")
 
 
 @pytest.mark.parametrize(
@@ -262,3 +281,232 @@ def test_ingest_result_validation() -> None:
         IngestResult(accepted=0, deduped=-1, watermark_seq_id=0)
     with pytest.raises(ValueError):
         IngestResult(accepted=0, deduped=0, watermark_seq_id=-1)
+
+
+def test_legacy_txn_event_and_series_bucket_backward_compat() -> None:
+    legacy_txn = {
+        "event_id": "evt-legacy-1",
+        "ts_ms": 1_781_524_800_000,
+        "event_type": "cleared_txn",
+        "scenario": "baseline",
+        "account_id": "ACC-000001",
+        "txn_role": "organic_spend",
+        "mcc_group": "10",
+        "amount_chf": 42.0,
+        "signed_chf": 42.0,
+        "is_fx": False,
+        "is_stress": False,
+        "payload": {"merchant_name": "Coop"},
+    }
+    ev = TxnEvent.from_dict(legacy_txn)
+    assert ev.is_fraud_suspect is False
+    assert ev.fraud_score == 0.0
+    assert ev.fraud_signatures == ()
+
+    legacy_bucket = {
+        "t": 1_781_524_800_000,
+        "n": 2,
+        "spend": 100.0,
+        "spend_sq": 5_000.0,
+        "rev": 0.0,
+        "fx": 0,
+        "stress": 0,
+        "min": 50.0,
+        "max": 50.0,
+    }
+    b = SeriesBucket.from_dict(legacy_bucket)
+    assert b.fraud_count == 0
+    assert b.fraud_chf == 0.0
+
+    legacy_resp = {
+        "resolution": "10s",
+        "bucket_ms": 10_000,
+        "watermark_seq_id": 5,
+        "truncated": False,
+        "points": [legacy_bucket],
+    }
+    resp = SeriesResponse.from_dict(legacy_resp)
+    assert resp.baseline_fraud_rate is None
+    assert resp.ucl_warn is None
+    assert resp.ucl_crit is None
+
+
+def test_txn_event_fraud_fields_roundtrip_and_validation() -> None:
+    fraud_dict = {
+        **GOLDEN_FIXTURES["TxnEvent"],
+        "scenario": "fraud-wave",
+        "is_fraud_suspect": True,
+        "fraud_score": 0.91,
+        "fraud_signatures": ["CARD_TESTING_LADDER", "VELOCITY_BURST"],
+    }
+    ev = TxnEvent.from_dict(fraud_dict)
+    assert ev.is_fraud_suspect is True
+    assert ev.fraud_score == pytest.approx(0.91)
+    assert ev.fraud_signatures == ("CARD_TESTING_LADDER", "VELOCITY_BURST")
+    d = ev.to_dict()
+    assert d["is_fraud_suspect"] is True
+    assert d["fraud_score"] == pytest.approx(0.91)
+    assert d["fraud_signatures"] == ["CARD_TESTING_LADDER", "VELOCITY_BURST"]
+    d["fraud_signatures"].append("IMPOSSIBLE_TRAVEL")
+    assert ev.fraud_signatures == ("CARD_TESTING_LADDER", "VELOCITY_BURST")
+
+    for bad_patch in [
+        {"is_fraud_suspect": "yes"},
+        {"fraud_score": -0.01},
+        {"fraud_score": 1.01},
+        {"fraud_score": math.nan},
+        {"fraud_score": math.inf},
+        {"fraud_score": True},
+        {"fraud_signatures": ["NOT_A_REAL_SIGNATURE"]},
+        {"fraud_signatures": "CARD_TESTING_LADDER"},
+        {"fraud_signatures": [123]},
+    ]:
+        with pytest.raises((ValueError, TypeError)):
+            TxnEvent.from_dict({**fraud_dict, **bad_patch})
+
+
+def test_series_bucket_and_response_fraud_validation() -> None:
+    b = SeriesBucket.from_dict(
+        {**GOLDEN_FIXTURES["SeriesBucket"], "fraud_count": 2, "fraud_chf": 180.5}
+    )
+    assert b.fraud_count == 2
+    assert b.fraud_chf == pytest.approx(180.5)
+    assert b.to_dict()["fraud_count"] == 2
+    assert b.to_dict()["fraud_chf"] == pytest.approx(180.5)
+
+    for bad_patch in [
+        {"fraud_count": -1},
+        {"fraud_count": True},
+        {"fraud_chf": -0.1},
+        {"fraud_chf": math.nan},
+    ]:
+        with pytest.raises((ValueError, TypeError)):
+            SeriesBucket.from_dict({**GOLDEN_FIXTURES["SeriesBucket"], **bad_patch})
+
+    resp = SeriesResponse.from_dict(
+        {
+            **GOLDEN_FIXTURES["SeriesResponse"],
+            "baseline_fraud_rate": 0.008,
+            "ucl_warn": 0.025,
+            "ucl_crit": 0.04,
+        }
+    )
+    assert resp.baseline_fraud_rate == pytest.approx(0.008)
+    assert resp.ucl_warn == pytest.approx(0.025)
+    assert resp.ucl_crit == pytest.approx(0.04)
+    rd = resp.to_dict()
+    assert rd["baseline_fraud_rate"] == pytest.approx(0.008)
+    assert rd["ucl_warn"] == pytest.approx(0.025)
+    assert rd["ucl_crit"] == pytest.approx(0.04)
+
+    for bad_patch in [
+        {"baseline_fraud_rate": -0.01},
+        {"baseline_fraud_rate": 1.05},
+        {"ucl_warn": -0.01},
+        {"ucl_crit": math.nan},
+        {"ucl_warn": 0.05, "ucl_crit": 0.02},
+    ]:
+        with pytest.raises((ValueError, TypeError)):
+            SeriesResponse.from_dict({**GOLDEN_FIXTURES["SeriesResponse"], **bad_patch})
+
+
+def test_fraud_surge_event_golden_roundtrip_and_validation() -> None:
+    assert "FraudSurgeEvent" in GOLDEN_FIXTURES
+    fixture = GOLDEN_FIXTURES["FraudSurgeEvent"]
+
+    obj = FraudSurgeEvent.from_dict(fixture)
+    assert isinstance(obj, FraudSurgeEvent)
+    assert obj.to_dict() == fixture
+    assert not hasattr(obj, "__dict__")
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        obj.state = "NORMAL"  # type: ignore[misc]
+
+    # Defensive copy on signature_counts
+    d = obj.to_dict()
+    d["signature_counts"]["VELOCITY_BURST"] = 999
+    assert obj.signature_counts.get("VELOCITY_BURST") != 999
+
+    # NORMAL state with empty dominant_signature & empty signature_counts allowed
+    normal = FraudSurgeEvent.from_dict(
+        {
+            **fixture,
+            "state": "NORMAL",
+            "window_fraud_txns": 0,
+            "window_fraud_chf": 0.0,
+            "signature_counts": {},
+            "dominant_signature": "",
+        }
+    )
+    assert normal.state == "NORMAL"
+    assert normal.dominant_signature == ""
+
+    for bad_patch in [
+        {"surge_id": ""},
+        {"ts_ms": -1},
+        {"state": "PANIC"},
+        {"current_fraud_rate": -0.01},
+        {"current_fraud_rate": 1.1},
+        {"baseline_fraud_rate": -0.01},
+        {"baseline_fraud_rate": 1.1},
+        {"rate_ratio": -0.1},
+        {"ewma_rate": -0.01},
+        {"ewma_rate": 1.2},
+        {"ucl_warn": -0.1},
+        {"ucl_crit": -0.1},
+        {"ucl_warn": 0.1, "ucl_crit": 0.05},
+        {"cusum_stat": -0.1},
+        {"cusum_threshold": -0.1},
+        {"window_txns": -1},
+        {"window_fraud_txns": -1},
+        {"window_txns": 10, "window_fraud_txns": 11},
+        {"window_fraud_chf": -1.0},
+        {"signature_counts": {"BOGUS_SIG": 1}},
+        {"signature_counts": {"VELOCITY_BURST": -1}},
+        {"dominant_signature": "BOGUS_SIG"},
+    ]:
+        with pytest.raises((ValueError, TypeError)):
+            FraudSurgeEvent.from_dict({**fixture, **bad_patch})
+
+
+def test_fraud_wave_command_golden_roundtrip_and_validation() -> None:
+    assert "FraudWaveCommand" in GOLDEN_FIXTURES
+    fixture = GOLDEN_FIXTURES["FraudWaveCommand"]
+
+    obj = FraudWaveCommand.from_dict(fixture)
+    assert isinstance(obj, FraudWaveCommand)
+    assert obj.to_dict() == fixture
+    assert not hasattr(obj, "__dict__")
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        obj.duration_s = 120  # type: ignore[misc]
+
+    # Defaults when omitted
+    default_cmd = FraudWaveCommand.from_dict({})
+    assert default_cmd.signature_mix == "mixed"
+    assert default_cmd.duration_s == 90
+    assert default_cmd.intensity == pytest.approx(5.0)
+
+    # Boundary values valid
+    lo = FraudWaveCommand(signature_mix="CARD_TESTING_LADDER", duration_s=10, intensity=1.5)
+    hi = FraudWaveCommand(signature_mix="SPLIT_TICKET_STRUCTURING", duration_s=300, intensity=10.0)
+    assert lo.duration_s == 10 and lo.intensity == pytest.approx(1.5)
+    assert hi.duration_s == 300 and hi.intensity == pytest.approx(10.0)
+
+    # ControlCommand supports trigger_fraud_wave and fraud-wave scenario
+    ctrl = ControlCommand.from_dict({"action": "trigger_fraud_wave", "params": fixture})
+    assert ctrl.action == "trigger_fraud_wave"
+    ctrl_sc = ControlCommand.from_dict({"action": "switch_scenario", "scenario": "fraud-wave"})
+    assert ctrl_sc.scenario == "fraud-wave"
+
+    for bad_patch in [
+        {"signature_mix": "INVALID_MIX"},
+        {"signature_mix": ""},
+        {"duration_s": 9},
+        {"duration_s": 301},
+        {"duration_s": True},
+        {"intensity": 1.49},
+        {"intensity": 10.01},
+        {"intensity": math.nan},
+        {"intensity": False},
+    ]:
+        with pytest.raises((ValueError, TypeError)):
+            FraudWaveCommand.from_dict({**fixture, **bad_patch})

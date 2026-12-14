@@ -15,6 +15,7 @@ from hackathon.live_contracts import (
     BUCKET_MS_MAP,
     AlertCaseEvent,
     BpmnStateEvent,
+    FraudSurgeEvent,
     IngestResult,
     PortfolioSnapshotEvent,
     SeriesBucket,
@@ -53,6 +54,7 @@ class InMemoryEventStore:
         self._alerts: dict[str, AlertCaseEvent] = {}
         self._next_bpmn_id = 1
         self._bpmn_events: list[tuple[int, BpmnStateEvent]] = []
+        self._fraud_surges: dict[str, FraudSurgeEvent] = {}
         self._account_states: dict[str, dict[str, Any]] = {}
         self._listeners: dict[
             str, list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any] | None]]]
@@ -262,6 +264,26 @@ class InMemoryEventStore:
                 self._bpmn_events, key=lambda pair: (pair[1].ts_ms, pair[0]), reverse=True
             )
             return [ev for _, ev in ordered[:limit]]
+
+    def save_fraud_surge(self, event: FraudSurgeEvent) -> None:
+        with self._lock:
+            self._fraud_surges[event.surge_id] = event
+
+    def latest_fraud_surge(self) -> FraudSurgeEvent | None:
+        with self._lock:
+            if not self._fraud_surges:
+                return None
+            return max(self._fraud_surges.values(), key=lambda e: (e.ts_ms, e.surge_id))
+
+    def recent_fraud_events(self, limit: int = 50) -> list[tuple[int, TxnEvent]]:
+        if limit <= 0:
+            return []
+        with self._lock:
+            matched = [
+                (seq, ev) for seq, ev in self._events_by_seq.items() if ev.is_fraud_suspect
+            ]
+            matched.sort(key=lambda pair: (pair[1].ts_ms, pair[0]), reverse=True)
+            return matched[:limit]
 
     def upsert_account_states(self, states: Sequence[dict[str, Any]]) -> None:
         with self._lock:

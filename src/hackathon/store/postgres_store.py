@@ -18,6 +18,7 @@ from hackathon.live_contracts import (
     BUCKET_MS_MAP,
     AlertCaseEvent,
     BpmnStateEvent,
+    FraudSurgeEvent,
     IngestResult,
     PortfolioSnapshotEvent,
     SeriesBucket,
@@ -44,9 +45,10 @@ _PRUNE_BATCH_SIZE = 5_000
 _INSERT_RAW_SQL = """
 INSERT INTO raw_events (
     event_id, ts_ms, event_type, scenario, account_id, txn_role, mcc_group,
-    amount_chf, signed_chf, is_fx, is_stress, payload
+    amount_chf, signed_chf, is_fx, is_stress, payload,
+    is_fraud_suspect, fraud_score, fraud_signatures
 )
-VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
 ON CONFLICT (event_id) DO NOTHING
 RETURNING seq_id, event_id
 """
@@ -54,9 +56,9 @@ RETURNING seq_id, event_id
 _UPSERT_CYCLE_SQL = """
 INSERT INTO rollup_cycle (
     cycle_ym, dim_key, txn_count, spend_sum, spend_sq_sum, reversal_sum,
-    fx_count, stress_count, min_amt, max_amt
+    fx_count, stress_count, min_amt, max_amt, fraud_count, fraud_chf
 )
-VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
 ON CONFLICT (cycle_ym, dim_key) DO UPDATE SET
     txn_count = rollup_cycle.txn_count + EXCLUDED.txn_count,
     spend_sum = rollup_cycle.spend_sum + EXCLUDED.spend_sum,
@@ -65,7 +67,9 @@ ON CONFLICT (cycle_ym, dim_key) DO UPDATE SET
     fx_count = rollup_cycle.fx_count + EXCLUDED.fx_count,
     stress_count = rollup_cycle.stress_count + EXCLUDED.stress_count,
     min_amt = LEAST(rollup_cycle.min_amt, EXCLUDED.min_amt),
-    max_amt = GREATEST(rollup_cycle.max_amt, EXCLUDED.max_amt)
+    max_amt = GREATEST(rollup_cycle.max_amt, EXCLUDED.max_amt),
+    fraud_count = rollup_cycle.fraud_count + EXCLUDED.fraud_count,
+    fraud_chf = rollup_cycle.fraud_chf + EXCLUDED.fraud_chf
 """
 
 _PRUNE_TARGETS: tuple[tuple[str, str], ...] = (
@@ -82,9 +86,9 @@ def _fixed_upsert_sql(table_name: str) -> sql.Composed:
         """
         INSERT INTO {tbl} (
             bucket_ms, dim_key, txn_count, spend_sum, spend_sq_sum, reversal_sum,
-            fx_count, stress_count, min_amt, max_amt
+            fx_count, stress_count, min_amt, max_amt, fraud_count, fraud_chf
         )
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         ON CONFLICT (bucket_ms, dim_key) DO UPDATE SET
             txn_count = {tbl}.txn_count + EXCLUDED.txn_count,
             spend_sum = {tbl}.spend_sum + EXCLUDED.spend_sum,
@@ -93,7 +97,9 @@ def _fixed_upsert_sql(table_name: str) -> sql.Composed:
             fx_count = {tbl}.fx_count + EXCLUDED.fx_count,
             stress_count = {tbl}.stress_count + EXCLUDED.stress_count,
             min_amt = LEAST({tbl}.min_amt, EXCLUDED.min_amt),
-            max_amt = GREATEST({tbl}.max_amt, EXCLUDED.max_amt)
+            max_amt = GREATEST({tbl}.max_amt, EXCLUDED.max_amt),
+            fraud_count = {tbl}.fraud_count + EXCLUDED.fraud_count,
+            fraud_chf = {tbl}.fraud_chf + EXCLUDED.fraud_chf
         """
     ).format(tbl=tbl)
 
@@ -153,9 +159,24 @@ class PostgresStore:
                         signed_chf DOUBLE PRECISION NOT NULL,
                         is_fx BOOLEAN NOT NULL,
                         is_stress BOOLEAN NOT NULL,
-                        payload JSONB NOT NULL
+                        payload JSONB NOT NULL,
+                        is_fraud_suspect BOOLEAN NOT NULL DEFAULT FALSE,
+                        fraud_score DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+                        fraud_signatures JSONB NOT NULL DEFAULT '[]'::jsonb
                     )
                     """
+            )
+            conn.execute(
+                "ALTER TABLE raw_events "
+                "ADD COLUMN IF NOT EXISTS is_fraud_suspect BOOLEAN NOT NULL DEFAULT FALSE"
+            )
+            conn.execute(
+                "ALTER TABLE raw_events "
+                "ADD COLUMN IF NOT EXISTS fraud_score DOUBLE PRECISION NOT NULL DEFAULT 0.0"
+            )
+            conn.execute(
+                "ALTER TABLE raw_events "
+                "ADD COLUMN IF NOT EXISTS fraud_signatures JSONB NOT NULL DEFAULT '[]'::jsonb"
             )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_raw_ts_brin "
@@ -164,8 +185,13 @@ class PostgresStore:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_raw_acct_ts ON raw_events (account_id, ts_ms)"
             )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_raw_fraud_ts "
+                "ON raw_events (ts_ms DESC, seq_id DESC) WHERE is_fraud_suspect"
+            )
 
             for tbl in FIXED_ROLLUP_TABLES.values():
+                tbl_id = sql.Identifier(tbl)
                 conn.execute(
                     sql.SQL(
                         """
@@ -180,17 +206,31 @@ class PostgresStore:
                                 stress_count BIGINT NOT NULL,
                                 min_amt DOUBLE PRECISION NOT NULL,
                                 max_amt DOUBLE PRECISION NOT NULL,
+                                fraud_count BIGINT NOT NULL DEFAULT 0,
+                                fraud_chf DOUBLE PRECISION NOT NULL DEFAULT 0.0,
                                 PRIMARY KEY (bucket_ms, dim_key)
                             )
                             """
-                    ).format(tbl=sql.Identifier(tbl))
+                    ).format(tbl=tbl_id)
+                )
+                conn.execute(
+                    sql.SQL(
+                        "ALTER TABLE {tbl} "
+                        "ADD COLUMN IF NOT EXISTS fraud_count BIGINT NOT NULL DEFAULT 0"
+                    ).format(tbl=tbl_id)
+                )
+                conn.execute(
+                    sql.SQL(
+                        "ALTER TABLE {tbl} "
+                        "ADD COLUMN IF NOT EXISTS fraud_chf DOUBLE PRECISION NOT NULL DEFAULT 0.0"
+                    ).format(tbl=tbl_id)
                 )
                 conn.execute(
                     sql.SQL(
                         "CREATE INDEX IF NOT EXISTS {idx} ON {tbl} (dim_key, bucket_ms)"
                     ).format(
                         idx=sql.Identifier(f"idx_{tbl}_dim"),
-                        tbl=sql.Identifier(tbl),
+                        tbl=tbl_id,
                     )
                 )
 
@@ -207,9 +247,19 @@ class PostgresStore:
                         stress_count BIGINT NOT NULL,
                         min_amt DOUBLE PRECISION NOT NULL,
                         max_amt DOUBLE PRECISION NOT NULL,
+                        fraud_count BIGINT NOT NULL DEFAULT 0,
+                        fraud_chf DOUBLE PRECISION NOT NULL DEFAULT 0.0,
                         PRIMARY KEY (cycle_ym, dim_key)
                     )
                     """
+            )
+            conn.execute(
+                "ALTER TABLE rollup_cycle "
+                "ADD COLUMN IF NOT EXISTS fraud_count BIGINT NOT NULL DEFAULT 0"
+            )
+            conn.execute(
+                "ALTER TABLE rollup_cycle "
+                "ADD COLUMN IF NOT EXISTS fraud_chf DOUBLE PRECISION NOT NULL DEFAULT 0.0"
             )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_rollup_cycle_dim "
@@ -289,6 +339,21 @@ class PostgresStore:
                 "CREATE INDEX IF NOT EXISTS idx_bpmn_ts ON bpmn_runs (ts_ms DESC, id DESC)"
             )
 
+            conn.execute(
+                """
+                    CREATE TABLE IF NOT EXISTS fraud_surge_events (
+                        surge_id TEXT PRIMARY KEY,
+                        ts_ms BIGINT NOT NULL,
+                        state TEXT NOT NULL,
+                        payload JSONB NOT NULL
+                    )
+                    """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_fraud_surge_ts "
+                "ON fraud_surge_events (ts_ms DESC, surge_id DESC)"
+            )
+
     def _ingest_on_conn(
         self,
         conn: psycopg.Connection[Any],
@@ -322,6 +387,9 @@ class PostgresStore:
                     ev.is_fx,
                     ev.is_stress,
                     Jsonb(ev.payload),
+                    ev.is_fraud_suspect,
+                    ev.fraud_score,
+                    Jsonb(list(ev.fraud_signatures)),
                 )
                 for ev in unique_events
             ]
@@ -357,6 +425,8 @@ class PostgresStore:
                             acc.stress,
                             acc.min_amt,
                             acc.max_amt,
+                            acc.fraud_count,
+                            acc.fraud_chf,
                         )
                         for (bucket_ms, dim_key), acc in sorted(delta_map.items())
                     ]
@@ -375,6 +445,8 @@ class PostgresStore:
                             acc.stress,
                             acc.min_amt,
                             acc.max_amt,
+                            acc.fraud_count,
+                            acc.fraud_chf,
                         )
                         for (ym, dim_key), acc in sorted(cycle_deltas.items())
                     ]
@@ -438,7 +510,9 @@ class PostgresStore:
                                    SUM(fx_count)::BIGINT,
                                    SUM(stress_count)::BIGINT,
                                    MIN(min_amt),
-                                   MAX(max_amt)
+                                   MAX(max_amt),
+                                   SUM(fraud_count)::BIGINT,
+                                   SUM(fraud_chf)
                             FROM rollup_1m
                             WHERE dim_key = %s AND bucket_ms >= %s AND bucket_ms < %s
                             GROUP BY bucket_t
@@ -456,7 +530,8 @@ class PostgresStore:
                         sql.SQL(
                             """
                                 SELECT bucket_ms, txn_count, spend_sum, spend_sq_sum,
-                                       reversal_sum, fx_count, stress_count, min_amt, max_amt
+                                       reversal_sum, fx_count, stress_count, min_amt, max_amt,
+                                       fraud_count, fraud_chf
                                 FROM {tbl}
                                 WHERE dim_key = %s AND bucket_ms >= %s AND bucket_ms <= %s
                                 ORDER BY bucket_ms DESC
@@ -471,7 +546,8 @@ class PostgresStore:
                     raw_rows = cur.execute(
                         """
                             SELECT cycle_ym, txn_count, spend_sum, spend_sq_sum,
-                                   reversal_sum, fx_count, stress_count, min_amt, max_amt
+                                   reversal_sum, fx_count, stress_count, min_amt, max_amt,
+                                   fraud_count, fraud_chf
                             FROM rollup_cycle
                             WHERE dim_key = %s AND cycle_ym >= %s AND cycle_ym <= %s
                             ORDER BY cycle_ym DESC
@@ -497,6 +573,8 @@ class PostgresStore:
                 stress=int(r[6]),
                 min=float(r[7]),
                 max=float(r[8]),
+                fraud_count=int(r[9]),
+                fraud_chf=float(r[10]),
             )
             for r in rows
         ]
@@ -529,7 +607,9 @@ class PostgresStore:
                    COALESCE(SUM(CASE WHEN is_fx THEN 1 ELSE 0 END), 0)::BIGINT,
                    COALESCE(SUM(CASE WHEN is_stress THEN 1 ELSE 0 END), 0)::BIGINT,
                    MIN(amount_chf),
-                   MAX(amount_chf)
+                   MAX(amount_chf),
+                   COALESCE(SUM(CASE WHEN is_fraud_suspect THEN 1 ELSE 0 END), 0)::BIGINT,
+                   COALESCE(SUM(CASE WHEN is_fraud_suspect THEN amount_chf ELSE 0.0 END), 0.0)
             FROM raw_events
         """
         group_suffix = " GROUP BY bucket_t ORDER BY bucket_t DESC LIMIT %s"
@@ -564,7 +644,8 @@ class PostgresStore:
             rows = conn.execute(
                 """
                 SELECT seq_id, event_id, ts_ms, event_type, scenario, account_id,
-                       txn_role, mcc_group, amount_chf, signed_chf, is_fx, is_stress, payload
+                       txn_role, mcc_group, amount_chf, signed_chf, is_fx, is_stress, payload,
+                       is_fraud_suspect, fraud_score, fraud_signatures
                 FROM raw_events
                 WHERE seq_id > %s
                 ORDER BY seq_id ASC
@@ -581,7 +662,8 @@ class PostgresStore:
             rows = conn.execute(
                 """
                 SELECT event_id, ts_ms, event_type, scenario, account_id,
-                       txn_role, mcc_group, amount_chf, signed_chf, is_fx, is_stress, payload
+                       txn_role, mcc_group, amount_chf, signed_chf, is_fx, is_stress, payload,
+                       is_fraud_suspect, fraud_score, fraud_signatures
                 FROM raw_events
                 WHERE ts_ms >= %s AND ts_ms <= %s
                 ORDER BY ts_ms ASC, seq_id ASC
@@ -775,6 +857,52 @@ class PostgresStore:
             for r in rows
         ]
 
+    def save_fraud_surge(self, event: FraudSurgeEvent) -> None:
+        with self._pool.connection() as conn, conn.transaction():
+            conn.execute(
+                """
+                INSERT INTO fraud_surge_events (surge_id, ts_ms, state, payload)
+                VALUES (%s, %s, %s, %s)
+                ON CONFLICT (surge_id) DO UPDATE SET
+                    ts_ms = EXCLUDED.ts_ms,
+                    state = EXCLUDED.state,
+                    payload = EXCLUDED.payload
+                """,
+                (event.surge_id, event.ts_ms, event.state, Jsonb(event.to_dict())),
+            )
+
+    def latest_fraud_surge(self) -> FraudSurgeEvent | None:
+        with self._pool.connection() as conn:
+            row = conn.execute(
+                """
+                SELECT payload
+                FROM fraud_surge_events
+                ORDER BY ts_ms DESC, surge_id DESC
+                LIMIT 1
+                """
+            ).fetchone()
+        if row is None:
+            return None
+        return FraudSurgeEvent.from_dict(dict(row[0]))
+
+    def recent_fraud_events(self, limit: int = 50) -> list[tuple[int, TxnEvent]]:
+        if limit <= 0:
+            return []
+        with self._pool.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT seq_id, event_id, ts_ms, event_type, scenario, account_id,
+                       txn_role, mcc_group, amount_chf, signed_chf, is_fx, is_stress, payload,
+                       is_fraud_suspect, fraud_score, fraud_signatures
+                FROM raw_events
+                WHERE is_fraud_suspect = TRUE
+                ORDER BY ts_ms DESC, seq_id DESC
+                LIMIT %s
+                """,
+                (limit,),
+            ).fetchall()
+        return [(int(r[0]), _row_to_txn_event(r[1:])) for r in rows]
+
     def upsert_account_states(self, states: Sequence[dict[str, Any]]) -> None:
         if not states:
             return
@@ -883,6 +1011,7 @@ class PostgresStore:
 
 
 def _row_to_txn_event(row: tuple[Any, ...]) -> TxnEvent:
+    raw_sigs = row[14] if len(row) > 14 and row[14] is not None else ()
     return TxnEvent(
         event_id=str(row[0]),
         ts_ms=int(row[1]),
@@ -896,4 +1025,7 @@ def _row_to_txn_event(row: tuple[Any, ...]) -> TxnEvent:
         is_fx=bool(row[9]),
         is_stress=bool(row[10]),
         payload=dict(row[11]),
+        is_fraud_suspect=bool(row[12]) if len(row) > 12 else False,
+        fraud_score=float(row[13]) if len(row) > 13 else 0.0,
+        fraud_signatures=tuple(str(s) for s in raw_sigs),
     )

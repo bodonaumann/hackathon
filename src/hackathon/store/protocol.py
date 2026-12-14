@@ -15,6 +15,7 @@ from hackathon.live_contracts import (
     MAX_SERIES_POINTS,
     AlertCaseEvent,
     BpmnStateEvent,
+    FraudSurgeEvent,
     IngestResult,
     PortfolioSnapshotEvent,
     SeriesBucket,
@@ -55,6 +56,8 @@ class MutableRollup:
     stress: int
     min_amt: float
     max_amt: float
+    fraud_count: int = 0
+    fraud_chf: float = 0.0
 
     @classmethod
     def from_event(cls, ev: TxnEvent) -> MutableRollup:
@@ -69,6 +72,8 @@ class MutableRollup:
             stress=1 if ev.is_stress else 0,
             min_amt=ev.amount_chf,
             max_amt=ev.amount_chf,
+            fraud_count=1 if ev.is_fraud_suspect else 0,
+            fraud_chf=ev.amount_chf if ev.is_fraud_suspect else 0.0,
         )
 
     def add_event(self, ev: TxnEvent) -> None:
@@ -82,6 +87,9 @@ class MutableRollup:
         self.stress += 1 if ev.is_stress else 0
         self.min_amt = min(self.min_amt, ev.amount_chf)
         self.max_amt = max(self.max_amt, ev.amount_chf)
+        if ev.is_fraud_suspect:
+            self.fraud_count += 1
+            self.fraud_chf += ev.amount_chf
 
     def merge(self, other: MutableRollup) -> None:
         self.n += other.n
@@ -92,6 +100,8 @@ class MutableRollup:
         self.stress += other.stress
         self.min_amt = min(self.min_amt, other.min_amt)
         self.max_amt = max(self.max_amt, other.max_amt)
+        self.fraud_count += other.fraud_count
+        self.fraud_chf += other.fraud_chf
 
     def copy(self) -> MutableRollup:
         return MutableRollup(
@@ -103,6 +113,8 @@ class MutableRollup:
             stress=self.stress,
             min_amt=self.min_amt,
             max_amt=self.max_amt,
+            fraud_count=self.fraud_count,
+            fraud_chf=self.fraud_chf,
         )
 
     def to_bucket(self, t: int) -> SeriesBucket:
@@ -116,6 +128,8 @@ class MutableRollup:
             stress=self.stress,
             min=self.min_amt,
             max=self.max_amt,
+            fraud_count=self.fraud_count,
+            fraud_chf=self.fraud_chf,
         )
 
 
@@ -213,6 +227,9 @@ class EventStore(Protocol):
     def recent_alerts(self, limit: int = 50) -> list[AlertCaseEvent]: ...
     def save_bpmn_event(self, event: BpmnStateEvent) -> None: ...
     def recent_bpmn_events(self, limit: int = 50) -> list[BpmnStateEvent]: ...
+    def save_fraud_surge(self, event: FraudSurgeEvent) -> None: ...
+    def latest_fraud_surge(self) -> FraudSurgeEvent | None: ...
+    def recent_fraud_events(self, limit: int = 50) -> list[tuple[int, TxnEvent]]: ...
     def upsert_account_states(self, states: Sequence[dict[str, Any]]) -> None: ...
     def list_account_states(self, limit: int = 500) -> list[dict[str, Any]]: ...
     def prune_retention(self, now_ms: int) -> dict[str, int]: ...

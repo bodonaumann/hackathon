@@ -16,6 +16,7 @@ import pytest
 from hackathon.live_contracts import (
     AlertCaseEvent,
     BpmnStateEvent,
+    FraudSurgeEvent,
     PortfolioSnapshotEvent,
     TxnEvent,
 )
@@ -41,6 +42,9 @@ def _make_event(
     amount_chf: float = 50.0,
     is_fx: bool = False,
     is_stress: bool = False,
+    is_fraud_suspect: bool = False,
+    fraud_score: float = 0.0,
+    fraud_signatures: tuple[str, ...] = (),
 ) -> TxnEvent:
     signed = (
         -amount_chf if txn_role in ("spend_reversal", "payment", "payment_reversal") else amount_chf
@@ -58,6 +62,9 @@ def _make_event(
         is_fx=is_fx,
         is_stress=is_stress,
         payload={"seq_hint": idx, "merchant": f"M-{idx}"},
+        is_fraud_suspect=is_fraud_suspect,
+        fraud_score=fraud_score,
+        fraud_signatures=fraud_signatures,
     )
 
 
@@ -620,3 +627,287 @@ def test_pg_sql_metacharacters_safely_bound(pg_store: PostgresStore) -> None:
     assert sr_bad.points == []
     assert pg_store.current_watermark() == res.watermark_seq_id
     assert len(pg_store.fetch_events_after(0)) == 1
+
+
+def test_fraud_rollups_dedup_and_surge_state_parity(store: EventStore) -> None:
+    assert store.latest_fraud_surge() is None
+    assert store.recent_fraud_events(limit=10) == []
+
+    base = _ts_ms(2026, 6, 15, 11, 0, 0)
+    ev1 = _make_event(
+        1,
+        base + 1_000,
+        event_id="fraud-1",
+        scenario="fraud-wave",
+        mcc_group="40",
+        amount_chf=120.0,
+        is_fraud_suspect=True,
+        fraud_score=0.92,
+        fraud_signatures=("CARD_TESTING_LADDER", "VELOCITY_BURST"),
+    )
+    ev2 = _make_event(
+        2,
+        base + 65_000,
+        event_id="clean-2",
+        scenario="fraud-wave",
+        mcc_group="10",
+        amount_chf=45.0,
+    )
+    ev3 = _make_event(
+        3,
+        base + 305_000,
+        event_id="fraud-3",
+        scenario="fraud-wave",
+        mcc_group="40",
+        amount_chf=280.5,
+        is_fx=True,
+        is_fraud_suspect=True,
+        fraud_score=0.88,
+        fraud_signatures=("IMPOSSIBLE_TRAVEL",),
+    )
+
+    # First batch + duplicate retry must never double-count fraud
+    r1 = store.ingest_batch([ev1, ev1, ev2], notify=False)
+    assert r1.accepted == 2
+    assert r1.deduped == 1
+    r2 = store.ingest_batch([ev1, ev3], notify=False)
+    assert r2.accepted == 1
+    assert r2.deduped == 1
+
+    # Verify fraud_count & fraud_chf across all 7 resolutions
+    for res in ("1s", "10s", "1m", "5m", "1h", "1d", "cycle"):
+        sr = store.query_series(base, base + 600_000, res)
+        assert sum(p.n for p in sr.points) == 3
+        assert sum(p.fraud_count for p in sr.points) == 2
+        assert sum(p.fraud_chf for p in sr.points) == pytest.approx(400.5)
+
+        sr_mcc = store.query_series(base, base + 600_000, res, dim_key="mcc:40")
+        assert sum(p.fraud_count for p in sr_mcc.points) == 2
+        assert sum(p.fraud_chf for p in sr_mcc.points) == pytest.approx(400.5)
+
+        sr_clean = store.query_series(base, base + 600_000, res, dim_key="mcc:10")
+        assert sum(p.fraud_count for p in sr_clean.points) == 0
+        assert sum(p.fraud_chf for p in sr_clean.points) == pytest.approx(0.0)
+
+    # Verify exact 5m re-bucketing of fraud_count / fraud_chf
+    s5m = store.query_series(base, base + 600_000, "5m")
+    assert [p.t for p in s5m.points] == [base, base + 300_000]
+    assert s5m.points[0].fraud_count == 1
+    assert s5m.points[0].fraud_chf == pytest.approx(120.0)
+    assert s5m.points[1].fraud_count == 1
+    assert s5m.points[1].fraud_chf == pytest.approx(280.5)
+
+    # Verify recent_fraud_events returns only fraud events, newest first, preserving all fraud fields
+    recent = store.recent_fraud_events(limit=10)
+    assert [ev.event_id for _, ev in recent] == ["fraud-3", "fraud-1"]
+    assert recent[0][1].is_fraud_suspect is True
+    assert recent[0][1].fraud_score == pytest.approx(0.88)
+    assert recent[0][1].fraud_signatures == ("IMPOSSIBLE_TRAVEL",)
+    assert recent[1][1].fraud_signatures == ("CARD_TESTING_LADDER", "VELOCITY_BURST")
+    assert len(store.recent_fraud_events(limit=1)) == 1
+    assert store.recent_fraud_events(limit=0) == []
+
+    # Verify fetch_events_after & fetch_events_window preserve fraud fields verbatim
+    fetched = store.fetch_events_window(base, base + 600_000)
+    by_id = {e.event_id: e for e in fetched}
+    assert by_id["fraud-1"] == ev1
+    assert by_id["clean-2"] == ev2
+    assert by_id["fraud-3"] == ev3
+
+    # Verify save_fraud_surge / latest_fraud_surge parity + idempotent upsert
+    surge1 = FraudSurgeEvent(
+        surge_id="surge-1",
+        ts_ms=base + 10_000,
+        state="ELEVATED",
+        current_fraud_rate=0.04,
+        baseline_fraud_rate=0.01,
+        rate_ratio=4.0,
+        ewma_rate=0.032,
+        ucl_warn=0.025,
+        ucl_crit=0.05,
+        cusum_stat=2.1,
+        cusum_threshold=4.0,
+        window_txns=100,
+        window_fraud_txns=4,
+        window_fraud_chf=520.0,
+        signature_counts={"VELOCITY_BURST": 3, "CARD_TESTING_LADDER": 1},
+        dominant_signature="VELOCITY_BURST",
+    )
+    surge2 = FraudSurgeEvent(
+        surge_id="surge-2",
+        ts_ms=base + 20_000,
+        state="SURGE",
+        current_fraud_rate=0.09,
+        baseline_fraud_rate=0.01,
+        rate_ratio=9.0,
+        ewma_rate=0.075,
+        ucl_warn=0.025,
+        ucl_crit=0.05,
+        cusum_stat=5.4,
+        cusum_threshold=4.0,
+        window_txns=120,
+        window_fraud_txns=11,
+        window_fraud_chf=1980.0,
+        signature_counts={"CARD_TESTING_LADDER": 7, "IMPOSSIBLE_TRAVEL": 4},
+        dominant_signature="CARD_TESTING_LADDER",
+    )
+    store.save_fraud_surge(surge1)
+    assert store.latest_fraud_surge() == surge1
+    store.save_fraud_surge(surge2)
+    assert store.latest_fraud_surge() == surge2
+
+
+def test_pg_live_schema_migration_preserves_legacy_data() -> None:
+    if not DATABASE_URL:
+        pytest.skip("DATABASE_URL not set; skipping PostgreSQL 17 migration test")
+    schema = f"test_mig_{uuid.uuid4().hex[:12]}"
+    t0 = _ts_ms(2026, 6, 15, 9, 0, 0)
+    b10 = (t0 // 10_000) * 10_000
+    b1m = (t0 // 60_000) * 60_000
+    b1h = (t0 // 3_600_000) * 3_600_000
+    b1d = (t0 // 86_400_000) * 86_400_000
+
+    try:
+        # Provision legacy PG17 schema WITHOUT fraud columns or fraud_surge_events table
+        with psycopg.connect(DATABASE_URL, autocommit=False) as conn:
+            conn.execute(f"CREATE SCHEMA {schema}")
+            conn.execute(f"SET LOCAL search_path TO {schema}, public")
+            conn.execute(
+                """
+                CREATE TABLE raw_events (
+                    seq_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                    event_id TEXT NOT NULL UNIQUE,
+                    ts_ms BIGINT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    scenario TEXT NOT NULL,
+                    account_id TEXT NOT NULL,
+                    txn_role TEXT NOT NULL,
+                    mcc_group TEXT NOT NULL,
+                    amount_chf DOUBLE PRECISION NOT NULL,
+                    signed_chf DOUBLE PRECISION NOT NULL,
+                    is_fx BOOLEAN NOT NULL,
+                    is_stress BOOLEAN NOT NULL,
+                    payload JSONB NOT NULL
+                )
+                """
+            )
+            for tbl in ("rollup_10s", "rollup_1m", "rollup_1h", "rollup_1d"):
+                conn.execute(
+                    f"""
+                    CREATE TABLE {tbl} (
+                        bucket_ms BIGINT NOT NULL,
+                        dim_key TEXT NOT NULL,
+                        txn_count BIGINT NOT NULL,
+                        spend_sum DOUBLE PRECISION NOT NULL,
+                        spend_sq_sum DOUBLE PRECISION NOT NULL,
+                        reversal_sum DOUBLE PRECISION NOT NULL,
+                        fx_count BIGINT NOT NULL,
+                        stress_count BIGINT NOT NULL,
+                        min_amt DOUBLE PRECISION NOT NULL,
+                        max_amt DOUBLE PRECISION NOT NULL,
+                        PRIMARY KEY (bucket_ms, dim_key)
+                    )
+                    """
+                )
+            conn.execute(
+                """
+                CREATE TABLE rollup_cycle (
+                    cycle_ym TEXT NOT NULL,
+                    dim_key TEXT NOT NULL,
+                    txn_count BIGINT NOT NULL,
+                    spend_sum DOUBLE PRECISION NOT NULL,
+                    spend_sq_sum DOUBLE PRECISION NOT NULL,
+                    reversal_sum DOUBLE PRECISION NOT NULL,
+                    fx_count BIGINT NOT NULL,
+                    stress_count BIGINT NOT NULL,
+                    min_amt DOUBLE PRECISION NOT NULL,
+                    max_amt DOUBLE PRECISION NOT NULL,
+                    PRIMARY KEY (cycle_ym, dim_key)
+                )
+                """
+            )
+            # Insert pre-migration legacy data
+            conn.execute(
+                """
+                INSERT INTO raw_events (
+                    event_id, ts_ms, event_type, scenario, account_id, txn_role,
+                    mcc_group, amount_chf, signed_chf, is_fx, is_stress, payload
+                )
+                VALUES (%s, %s, 'cleared_txn', 'baseline', 'ACC-LEG', 'organic_spend',
+                        '10', 75.0, 75.0, FALSE, FALSE, '{}'::jsonb)
+                """,
+                ("legacy-evt-1", t0),
+            )
+            for tbl, b_t in (
+                ("rollup_10s", b10),
+                ("rollup_1m", b1m),
+                ("rollup_1h", b1h),
+                ("rollup_1d", b1d),
+            ):
+                conn.execute(
+                    f"""
+                    INSERT INTO {tbl} (
+                        bucket_ms, dim_key, txn_count, spend_sum, spend_sq_sum,
+                        reversal_sum, fx_count, stress_count, min_amt, max_amt
+                    )
+                    VALUES (%s, 'ALL', 1, 75.0, 5625.0, 0.0, 0, 0, 75.0, 75.0)
+                    """,
+                    (b_t,),
+                )
+            conn.execute(
+                """
+                INSERT INTO rollup_cycle (
+                    cycle_ym, dim_key, txn_count, spend_sum, spend_sq_sum,
+                    reversal_sum, fx_count, stress_count, min_amt, max_amt
+                )
+                VALUES ('2026-06', 'ALL', 1, 75.0, 5625.0, 0.0, 0, 0, 75.0, 75.0)
+                """
+            )
+            conn.commit()
+
+        # Run live upgrade via init_schema() twice (idempotency + zero data loss)
+        store = PostgresStore(DATABASE_URL, schema=schema)
+        try:
+            store.init_schema()
+            store.init_schema()
+
+            # Legacy row preserved with zero fraud defaults
+            legacy_events = store.fetch_events_window(t0 - 1_000, t0 + 1_000)
+            assert len(legacy_events) == 1
+            assert legacy_events[0].event_id == "legacy-evt-1"
+            assert legacy_events[0].is_fraud_suspect is False
+            assert legacy_events[0].fraud_score == 0.0
+            assert legacy_events[0].fraud_signatures == ()
+
+            for res in ("1s", "10s", "1m", "5m", "1h", "1d", "cycle"):
+                sr = store.query_series(t0 - 1_000, t0 + 60_000, res)
+                assert sum(p.n for p in sr.points) == 1
+                assert sum(p.spend for p in sr.points) == pytest.approx(75.0)
+                assert sum(p.fraud_count for p in sr.points) == 0
+                assert sum(p.fraud_chf for p in sr.points) == pytest.approx(0.0)
+
+            # New fraud event ingests cleanly atop migrated tables
+            new_fraud = _make_event(
+                2,
+                t0 + 2_000,
+                event_id="post-mig-fraud",
+                scenario="fraud-wave",
+                amount_chf=200.0,
+                is_fraud_suspect=True,
+                fraud_score=0.95,
+                fraud_signatures=("DORMANT_ATO",),
+            )
+            res_ing = store.ingest_batch([new_fraud], notify=False)
+            assert res_ing.accepted == 1
+            for res in ("1s", "10s", "1m", "5m", "1h", "1d", "cycle"):
+                sr = store.query_series(t0 - 1_000, t0 + 60_000, res)
+                assert sum(p.n for p in sr.points) == 2
+                assert sum(p.fraud_count for p in sr.points) == 1
+                assert sum(p.fraud_chf for p in sr.points) == pytest.approx(200.0)
+
+            recent = store.recent_fraud_events(limit=5)
+            assert [ev.event_id for _, ev in recent] == ["post-mig-fraud"]
+        finally:
+            store.close()
+    finally:
+        _drop_pg_schema(schema)
