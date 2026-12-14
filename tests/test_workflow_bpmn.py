@@ -317,11 +317,12 @@ def test_flowable_client_health_deploy_start_and_trace() -> None:
     }
     assert vars_by_name["customFlag"] == {"name": "customFlag", "type": "boolean", "value": True}
 
-    # Verify trace query params
+    # Verify trace query params (explicit size>=100 avoids Flowable's default 10-row page cap)
     assert seen[3]["query"] == {
         "processInstanceId": "proc-inst-42",
         "sort": "startTime",
         "order": "asc",
+        "size": "100",
     }
 
 

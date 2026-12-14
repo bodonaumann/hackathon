@@ -181,10 +181,14 @@ class FlowableClient:
             raise FlowableError("Flowable start_process response missing valid processInstanceId")
         return run_id
 
-    async def get_process_trace(self, process_instance_id: str) -> list[dict[str, Any]]:
+    async def get_process_trace(
+        self, process_instance_id: str, *, size: int = 100
+    ) -> list[dict[str, Any]]:
         """Query ordered historic activity instances for a completed or active run."""
         if not isinstance(process_instance_id, str) or not process_instance_id.strip():
             raise ValueError("process_instance_id must be a non-empty string")
+        if isinstance(size, bool) or not isinstance(size, int) or size < 1:
+            raise ValueError("size must be a positive integer")
 
         resp = await self._request(
             "GET",
@@ -193,6 +197,7 @@ class FlowableClient:
                 "processInstanceId": process_instance_id,
                 "sort": "startTime",
                 "order": "asc",
+                "size": str(size),
             },
         )
         body = resp.json()
