@@ -304,6 +304,123 @@ def test_sig5_peer_channel_break() -> None:
     assert any("PEER_CHANNEL_BREAK" in d for d in res.detections[-1].drivers)
 
 
+def test_sig5_peer_channel_break_without_peer_context() -> None:
+    """Fallback domestic-everyday inference must fire PEER_CHANNEL_BREAK when peer_context is omitted."""
+    det = FraudSignatureDetector()
+    _seed_baseline_portfolio(det)
+
+    day_ms = 86_400_000
+    base = [
+        _txn(i, account_id="ACC-PCB-NOCTX", ts_ms=_T0 + i * day_ms, amount_chf=50.0, mcc="5411", mcc_group="10")
+        for i in range(6)
+    ]
+    det.score_batch(base)
+
+    liq = [
+        _txn(
+            10,
+            account_id="ACC-PCB-NOCTX",
+            ts_ms=_T0 + 6 * day_ms + 300_000,
+            amount_chf=250.0,
+            mcc="7995",
+            mcc_group="96",
+            txn_type_code="1040",
+            txn_semantic="gambling",
+            is_stress=True,
+        ),
+        _txn(
+            11,
+            account_id="ACC-PCB-NOCTX",
+            ts_ms=_T0 + 6 * day_ms + 900_000,
+            amount_chf=300.0,
+            mcc="6011",
+            mcc_group="70",
+            txn_type_code="1140",
+            txn_semantic="cash_advance",
+            merchant_city="LONDON",
+            merchant_country="GBR",
+            is_fx=True,
+            is_stress=True,
+        ),
+    ]
+    res = det.score_batch(liq)
+    assert not res.events[0].is_fraud_suspect
+    assert res.events[1].is_fraud_suspect is True
+    assert "PEER_CHANNEL_BREAK" in res.events[1].fraud_signatures
+
+
+def test_out_of_order_timestamps_impossible_travel_and_card_testing() -> None:
+    """Out-of-order late arrivals must not falsely trigger IMPOSSIBLE_TRAVEL or CARD_TESTING_LADDER."""
+    det = FraudSignatureDetector()
+    _seed_baseline_portfolio(det)
+
+    # Benign 9h flight arriving out of order (NEW YORK at T0+9h ingested before ZURICH at T0)
+    res_benign_ooo = det.score_batch(
+        [
+            _txn(
+                1,
+                account_id="ACC-OOO-FLIGHT",
+                ts_ms=_T0 + 9 * 3_600_000,
+                amount_chf=180.0,
+                merchant_city="NEW YORK",
+                merchant_country="USA",
+                is_fx=True,
+                card_present=True,
+            ),
+            _txn(
+                2,
+                account_id="ACC-OOO-FLIGHT",
+                ts_ms=_T0,
+                amount_chf=90.0,
+                merchant_city="ZURICH",
+                merchant_country="CHE",
+                card_present=True,
+            ),
+        ]
+    )
+    assert res_benign_ooo.fraud_txns == 0
+
+    # Genuine impossible travel arriving out of order (45m apart) MUST still trigger
+    res_bad_ooo = det.score_batch(
+        [
+            _txn(
+                3,
+                account_id="ACC-OOO-BAD",
+                ts_ms=_T0 + 45 * 60_000,
+                amount_chf=180.0,
+                merchant_city="NEW YORK",
+                merchant_country="USA",
+                is_fx=True,
+                card_present=True,
+            ),
+            _txn(
+                4,
+                account_id="ACC-OOO-BAD",
+                ts_ms=_T0,
+                amount_chf=90.0,
+                merchant_city="ZURICH",
+                merchant_country="CHE",
+                card_present=True,
+            ),
+        ]
+    )
+    assert res_bad_ooo.events[1].is_fraud_suspect is True
+    assert "IMPOSSIBLE_TRAVEL" in res_bad_ooo.events[1].fraud_signatures
+
+    # Earlier large purchase arriving out of order AFTER 3 later probes MUST NOT trigger CARD_TESTING_LADDER
+    res_ct_ooo = det.score_batch(
+        [
+            _txn(10, account_id="ACC-OOO-CT", ts_ms=_T0 + 1_800_000, amount_chf=2.0, mcc="5999", mcc_group="40"),
+            _txn(11, account_id="ACC-OOO-CT", ts_ms=_T0 + 1_920_000, amount_chf=2.2, mcc="5999", mcc_group="40"),
+            _txn(12, account_id="ACC-OOO-CT", ts_ms=_T0 + 2_040_000, amount_chf=2.5, mcc="5999", mcc_group="40"),
+            # Large txn occurred 2h EARLIER than the probes (negative delta)
+            _txn(13, account_id="ACC-OOO-CT", ts_ms=_T0 - 5_400_000, amount_chf=600.0, mcc="5732", mcc_group="30"),
+        ]
+    )
+    assert not res_ct_ooo.events[3].is_fraud_suspect
+    assert "CARD_TESTING_LADDER" not in res_ct_ooo.events[3].fraud_signatures
+
+
 def test_sig6_bin_merchant_wave() -> None:
     det = FraudSignatureDetector()
     _seed_baseline_portfolio(det)

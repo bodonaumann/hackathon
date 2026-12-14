@@ -200,6 +200,7 @@ class _AccountFraudState:
     ewma_amount: float = 0.0
     ewma_gap_ms: float = 0.0
     pre_risk_ewma: float = 0.0
+    pre_risk_everyday_only: bool = False
     first_risk_ts_ms: int | None = None
     wakeup_ts_ms: int | None = None
     credit_limit_chf: float = 0.0
@@ -479,10 +480,15 @@ class FraudSignatureDetector:
 
         # --- Monitor 1: CARD_TESTING_LADDER ---
         if probe_cap > 0.0 and amt > probe_cap and st.history:
-            probes_30m = [p for p in st.history if (ts_ms - p.ts_ms) <= _THIRTY_MIN_MS and p.is_probe]
+            probes_30m = sorted(
+                (p for p in st.history if 0 <= (ts_ms - p.ts_ms) <= _THIRTY_MIN_MS and p.is_probe),
+                key=lambda p: p.ts_ms,
+            )
             best_cluster: list[_TxnPoint] = []
             for i in range(len(probes_30m)):
-                cluster = [p for p in probes_30m[i:] if (p.ts_ms - probes_30m[i].ts_ms) <= _TEN_MIN_MS]
+                cluster = [
+                    p for p in probes_30m[i:] if 0 <= (p.ts_ms - probes_30m[i].ts_ms) <= _TEN_MIN_MS
+                ]
                 if len(cluster) >= 3 and len(cluster) > len(best_cluster):
                     best_cluster = cluster
             if len(best_cluster) >= 3:
@@ -534,27 +540,29 @@ class FraudSignatureDetector:
         if card_present and city in CITY_COORDS:
             c_lat, c_lon = CITY_COORDS[city]
             worst_speed = 0.0
-            worst_info: tuple[str, float, float] | None = None
+            worst_info: tuple[str, str, float, float] | None = None
             for p in reversed(st.history):
-                if (ts_ms - p.ts_ms) > _ONE_DAY_MS:
-                    break
+                dt_ms = abs(ts_ms - p.ts_ms)
+                if dt_ms > _ONE_DAY_MS:
+                    continue
                 if not p.card_present or not p.merchant_city or p.merchant_city == city:
                     continue
                 if p.merchant_city not in CITY_COORDS:
                     continue
                 p_lat, p_lon = CITY_COORDS[p.merchant_city]
                 dist_km = haversine_km(p_lat, p_lon, c_lat, c_lon)
-                delta_h = max((ts_ms - p.ts_ms) / 3_600_000.0, 1e-6)
+                delta_h = max(dt_ms / 3_600_000.0, 1e-6)
                 speed_kmh = dist_km / delta_h
                 if speed_kmh > MAX_PLAUSIBLE_TRAVEL_KMH and speed_kmh > worst_speed:
                     worst_speed = speed_kmh
-                    worst_info = (p.merchant_city, dist_km, delta_h)
+                    src_city, dst_city = (city, p.merchant_city) if ts_ms < p.ts_ms else (p.merchant_city, city)
+                    worst_info = (src_city, dst_city, dist_km, delta_h)
             if worst_info is not None:
-                prev_city, dist_km, delta_h = worst_info
+                src_city, dst_city, dist_km, delta_h = worst_info
                 e3 = min(1.0, 0.85 + 0.15 * min(1.0, (worst_speed - MAX_PLAUSIBLE_TRAVEL_KMH) / 1800.0))
                 evidence["IMPOSSIBLE_TRAVEL"] = e3
                 drivers["IMPOSSIBLE_TRAVEL"] = (
-                    f"IMPOSSIBLE_TRAVEL: {prev_city}->{city} "
+                    f"IMPOSSIBLE_TRAVEL: {src_city}->{dst_city} "
                     f"({dist_km:.0f}km in {delta_h:.2f}h = {worst_speed:.0f}km/h > {MAX_PLAUSIBLE_TRAVEL_KMH:.0f}km/h)"
                 )
 
@@ -580,10 +588,13 @@ class FraudSignatureDetector:
                 )
 
         # --- Monitor 5: PEER_CHANNEL_BREAK ---
+        everyday_prior = (
+            st.pre_risk_everyday_only if st.first_risk_ts_ms is not None else st.everyday_only
+        )
         is_domestic_peer = (
             persona == "EVERYDAY_DOMESTIC"
             or (persona is None and seg == "DINING_EVERYDAY")
-            or (persona is None and seg is None and st.txn_count >= 3 and st.everyday_only)
+            or (persona is None and seg is None and st.txn_count >= 3 and everyday_prior)
         )
         if is_domestic_peer and is_high_risk and st.txn_count >= 1 and st.ewma_amount > 0.0:
             # Verify account had zero prior FX/gambling/cash before the current 24h break window.
@@ -683,6 +694,7 @@ class FraudSignatureDetector:
         # --- Update bounded per-account & portfolio state AFTER scoring ---
         if is_high_risk and st.first_risk_ts_ms is None:
             st.first_risk_ts_ms = ts_ms
+            st.pre_risk_everyday_only = st.everyday_only
             if st.ewma_amount > 0.0:
                 st.pre_risk_ewma = st.ewma_amount
 
