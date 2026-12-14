@@ -327,6 +327,9 @@ def test_postgres_init_sql_and_dockerfile_api_hardening() -> None:
     assert "uvicorn" in dockerfile
     assert "hackathon.server.app:build_app_from_env" in dockerfile
     assert "--factory" in dockerfile
+    # Cap BLAS/OpenMP thread pools so pids_limit=64 does not abort OpenBLAS on high-core hosts
+    assert "OPENBLAS_NUM_THREADS=1" in dockerfile
+    assert "OMP_NUM_THREADS=1" in dockerfile
 
 
 # ---------------------------------------------------------------------------
