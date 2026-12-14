@@ -42,6 +42,26 @@ uv run ruff check src tests
   uv run python -m hackathon.eval.benchmark
   ```
 
+## Live Dashboard & Screenshots
+
+Live public demo: **https://hackathon.naumann.cloud**
+
+### Overview — Seed Swiss Dataset (KPIs, Cross-Dataset Shift Strip, 3-Axis Profiles, PCA Map & Contract Alluvial)
+![Dashboard Overview](docs/screenshots/dashboard-overview.png)
+
+### Cross-Dataset Comparison — Real UCI + Sparkov vs Seed Swiss (`Δpp`, JSD & Zero Hallucinated FX)
+![UCI + Sparkov Comparison](docs/screenshots/dashboard-uci-compare.png)
+
+### Matrix, Customer Profile Cards & L2-Balanced Adaptive Feature Weighting
+![Analytics, Profiles & Adaptive Weights](docs/screenshots/dashboard-analytics-benchmark.png)
+
+### Blind 5-World Stress-Test Benchmark & Interactive Account Explorer
+![5-World Benchmark & Account Explorer](docs/screenshots/dashboard-benchmark-explorer.png)
+
+### Executive Light Mode (Print / PDF Ready) & Mobile Responsive View
+![Light Mode](docs/screenshots/dashboard-light-mode.png)
+![Mobile View](docs/screenshots/dashboard-mobile.png)
+
 ## Documentation Contract
 
 - `SPEC.md` — WHAT the system does (data contract, 3-axis taxonomy, adaptive weighting, eval bars).
