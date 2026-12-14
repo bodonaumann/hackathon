@@ -46,19 +46,19 @@ uv run ruff check src tests
 
 Live public demo: **https://hackathon.naumann.cloud**
 
-### Overview — Seed Swiss Dataset (KPIs, Cross-Dataset Shift Strip, 3-Axis Profiles, PCA Map & Contract Alluvial)
+### 1 · Plain-English Overview — Seed Swiss Dataset
 ![Dashboard Overview](docs/screenshots/dashboard-overview.png)
 
-### Cross-Dataset Comparison — Real UCI + Sparkov vs Seed Swiss (`Δpp`, JSD & Zero Hallucinated FX)
+### Cross-Dataset Comparison — Real UCI + Sparkov vs Seed Swiss
 ![UCI + Sparkov Comparison](docs/screenshots/dashboard-uci-compare.png)
 
-### Matrix, Customer Profile Cards & L2-Balanced Adaptive Feature Weighting
-![Analytics, Profiles & Adaptive Weights](docs/screenshots/dashboard-analytics-benchmark.png)
+### 2 · Customer Lookup, Recommended Actions & Plain-English Explanations
+![Customer Lookup & Actions](docs/screenshots/dashboard-customers.png)
 
-### Blind 5-World Stress-Test Benchmark & Interactive Account Explorer
-![5-World Benchmark & Account Explorer](docs/screenshots/dashboard-benchmark-explorer.png)
+### 3 · Technical Proof — 2D Cluster Map, Adaptive Weights & 5-World Benchmark
+![Technical Proof & Benchmark](docs/screenshots/dashboard-technical.png)
 
-### Executive Light Mode (Print / PDF Ready) & Mobile Responsive View
+### Light Mode (Print / PDF Report) & Mobile View
 ![Light Mode](docs/screenshots/dashboard-light-mode.png)
 ![Mobile View](docs/screenshots/dashboard-mobile.png)
 

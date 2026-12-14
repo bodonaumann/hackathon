@@ -41,6 +41,12 @@ def test_render_dashboard_html_embeds_profiles_pca_weights_and_accounts(tmp_path
     assert "feature_weights" in html
     assert "TRANSACTOR" in html
     assert "EVERYDAY_DOMESTIC" in html
+    # Progressive disclosure tabs & plain-English self-explanatory UX (Issue #1)
+    assert "tab-overview" in html
+    assert "tab-customers" in html
+    assert "tab-technical" in html
+    assert "heroTakeaway" in html
+    assert "why" in html  # plain-English per-account explanation
     # Must be self-contained (zero external CDN script/stylesheet links)
     assert "https://cdn." not in html
     assert "unpkg.com" not in html
