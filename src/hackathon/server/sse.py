@@ -32,7 +32,7 @@ SSE_HEADERS: dict[str, str] = {
 }
 
 _DIM_VAL_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-_BROADCAST_KINDS: frozenset[str] = frozenset({"model_snapshot", "alert", "bpmn_state"})
+_BROADCAST_KINDS: frozenset[str] = frozenset({"model_snapshot", "alert", "bpmn_state", "fraud_surge"})
 
 _QueueItem = tuple[int | None, str, dict[str, Any]] | None
 
@@ -261,6 +261,9 @@ class SseHub:
                     if e.run_id == run_id and (not task_id or e.task_id == task_id):
                         return e.to_dict()
             return evts[0].to_dict() if evts else None
+        if kind == "fraud_surge":
+            surge = await anyio.to_thread.run_sync(self._store.latest_fraud_surge)
+            return surge.to_dict() if surge is not None else None
         return None
 
     async def _handle_notification(self, payload: Mapping[str, Any]) -> None:
