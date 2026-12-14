@@ -234,6 +234,7 @@ class _LiveAccount:
     spend_persona: str
     trajectory_class: str
     acct_amt_mult: float
+    home_city: str
 
 
 @dataclass(slots=True)
@@ -318,7 +319,7 @@ class LiveEventGenerator:
         self._scenario_wave_until_ms: int | None = None
         self._truth_labels: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._acct_organic_amts: dict[str, list[float]] = {}
-        self._last_swiss_cp_ms: dict[str, int] = {}
+        self._last_cp_by_acct: dict[str, tuple[int, str, str]] = {}
         self._parking_emitted = 0
 
         if scenario == "fraud-wave":
@@ -734,6 +735,7 @@ class LiveEventGenerator:
                     "1030",
                     "4111",
                     max(1.0, amt),
+                    merchant_city=acct.home_city,
                     terminal_id=_live_terminal_id(rng),
                     card_present=True,
                 )
@@ -747,6 +749,7 @@ class LiveEventGenerator:
                 "1030",
                 "4899",
                 rng.choice((19.90, 29.90)),
+                merchant_city=acct.home_city,
                 merchant_name="STREAMFLIX.EXAMPLE",
                 merchant_id="880000000004899",
                 terminal_id="",
@@ -762,6 +765,7 @@ class LiveEventGenerator:
                 "1030",
                 "8099",
                 amt,
+                merchant_city=acct.home_city,
                 merchant_name="MED PRAXIS",
                 terminal_id=_live_terminal_id(rng),
                 card_present=True,
@@ -842,6 +846,7 @@ class LiveEventGenerator:
                     spend_persona=per,
                     trajectory_class=trj,
                     acct_amt_mult=pool_rng.uniform(0.75, 1.35),
+                    home_city=pool_rng.choice(SWISS_CITIES),
                 )
             )
         return pool
@@ -885,6 +890,24 @@ class LiveEventGenerator:
         signed_chf = plan.amt_chf if plan.dc_code == "DEBT" else -plan.amt_chf
         event_id = f"live-{self._seed}-{scenario}-{self._start_ts_ms}-{self._seq:08d}"
 
+        card_present = plan.card_present
+        terminal_id = plan.terminal_id
+        if (not plan.is_fraud_truth) and card_present:
+            prev_cp = self._last_cp_by_acct.get(plan.account.account_id)
+            if (
+                prev_cp is not None
+                and prev_cp[1] != plan.merchant_city
+                and (ts_ms - prev_cp[0]) <= _BENIGN_TRAVEL_MIN_GAP_MS
+            ):
+                card_present = False
+                terminal_id = ""
+        if card_present:
+            self._last_cp_by_acct[plan.account.account_id] = (
+                ts_ms,
+                plan.merchant_city,
+                plan.merchant_country,
+            )
+
         payload: dict[str, Any] = {
             "txn_type_code": plan.code,
             "txn_semantic": txn_semantic,
@@ -895,8 +918,8 @@ class LiveEventGenerator:
             "merchant_name": plan.merchant_name,
             "merchant_city": plan.merchant_city,
             "merchant_country": plan.merchant_country,
-            "terminal_id": plan.terminal_id,
-            "card_present": plan.card_present,
+            "terminal_id": terminal_id,
+            "card_present": card_present,
             "debit_credit_code": plan.dc_code,
             "dcc_flag": plan.dcc_flag,
             "credit_limit_chf": plan.account.credit_limit_chf,
@@ -971,9 +994,12 @@ class LiveEventGenerator:
         # Benign travel landing after >8h gap since prior Swiss card-present swipe
         for acct in self._pool:
             if acct.spend_persona in {"AFFLUENT_TRAVEL_FX", "COMMERCIAL_BUSINESS"}:
-                prev_ch_ts = self._last_swiss_cp_ms.get(acct.account_id)
-                if prev_ch_ts is not None and (ts_ms - prev_ch_ts) > _BENIGN_TRAVEL_MIN_GAP_MS:
-                    del self._last_swiss_cp_ms[acct.account_id]
+                prev_cp = self._last_cp_by_acct.get(acct.account_id)
+                if (
+                    prev_cp is not None
+                    and prev_cp[2] == "CHE"
+                    and (ts_ms - prev_cp[0]) > _BENIGN_TRAVEL_MIN_GAP_MS
+                ):
                     self._episode_seq += 1
                     self._plan_seq += 1
                     ep_id = f"hn-trav-{self._episode_seq:05d}"
@@ -1002,12 +1028,14 @@ class LiveEventGenerator:
                     )
                     return self._emit_planned_event_locked(plan, ts_ms)
 
-        if self._fraud_rng.random() < 0.008:
-            hn_kind = (
-                "BENIGN_PARKING_MICRO"
-                if self._parking_emitted == 0 or self._fraud_rng.random() < 0.65
-                else self._fraud_rng.choice(("BENIGN_RECURRING_SUB", "BENIGN_WHALE_SINGLE"))
-            )
+        if self._fraud_rng.random() < 0.012:
+            hn_roll = self._fraud_rng.random()
+            if self._parking_emitted == 0 or hn_roll < 0.65:
+                hn_kind = "BENIGN_PARKING_MICRO"
+            elif hn_roll < 0.90:
+                hn_kind = "BENIGN_RECURRING_SUB"
+            else:
+                hn_kind = "BENIGN_WHALE_SINGLE"
             if hn_kind == "BENIGN_PARKING_MICRO":
                 self._parking_emitted += 1
             self._enqueue_episode_locked(
@@ -1109,10 +1137,10 @@ class LiveEventGenerator:
                 else:
                     code = "1030"
 
-        # FX & merchant metadata
+        # FX & merchant metadata (use stable home Swiss city for domestic CP consistency)
         txn_currency = "756"
         merchant_country = "CHE"
-        merchant_city = rng.choice(SWISS_CITIES)
+        merchant_city = acct.home_city
         dcc_flag = False
         if code == "1030" and rng.random() < base_fx_prob:
             txn_currency, merchant_country, merchant_city, _fx_rate = rng.choice(FOREIGN_DESTS)
@@ -1129,17 +1157,25 @@ class LiveEventGenerator:
         else:
             merchant_name = rng.choice(MERCHANTS_BY_MCC.get(mcc, ("MERCHANT EXAMPLE",)))
             merchant_id = _live_merchant_id(rng)
-            # Prevent accidental false impossible-travel in organic traffic (<8h after Swiss CP)
-            recent_ch = self._last_swiss_cp_ms.get(acct.account_id)
-            is_recent_ch = recent_ch is not None and (ts_ms - recent_ch) <= _BENIGN_TRAVEL_MIN_GAP_MS
-            if mcc in ECOM_MCCS or (txn_currency != "756" and is_recent_ch):
+            # Keep organic foreign FX & e-com card-not-present; avoid CP collisions within 8h
+            # of a prior card-present swipe in a different city (e.g. BENIGN_TRAVEL_GAP in NYC).
+            prev_cp = self._last_cp_by_acct.get(acct.account_id)
+            in_other_city_window = (
+                prev_cp is not None
+                and prev_cp[1] != merchant_city
+                and (ts_ms - prev_cp[0]) <= _BENIGN_TRAVEL_MIN_GAP_MS
+            )
+            if mcc in ECOM_MCCS or txn_currency != "756" or in_other_city_window:
                 terminal_id = ""
                 card_present = False
             else:
                 terminal_id = _live_terminal_id(rng)
                 card_present = True
-                if merchant_country == "CHE" and code == "1030":
-                    self._last_swiss_cp_ms[acct.account_id] = ts_ms
+                self._last_cp_by_acct[acct.account_id] = (
+                    ts_ms,
+                    merchant_city,
+                    merchant_country,
+                )
 
         if code == "1030":
             hist = self._acct_organic_amts.setdefault(acct.account_id, [])

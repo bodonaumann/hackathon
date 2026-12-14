@@ -652,3 +652,60 @@ def test_synth_cli_fraud_wave_and_endemic_flags(tmp_path: Path) -> None:
             "--fraud-truth-out", str(out_dir / "bad_truth.csv"),
         ])
 
+
+def _benign_impossible_travel_collisions(
+    events: list[TxnEvent], labels: dict[str, dict[str, Any]]
+) -> list[tuple[str, str, str, float, float]]:
+    """Return any benign card-present event exceeding 900 km/h vs the account's prior CP event."""
+    last_cp: dict[str, TxnEvent] = {}
+    collisions: list[tuple[str, str, str, float, float]] = []
+    for ev in events:
+        if not ev.payload.get("card_present"):
+            continue
+        assert ev.payload.get("terminal_id"), f"card_present=True missing terminal_id on {ev.event_id}"
+        if not labels[ev.event_id]["is_fraud_truth"]:
+            prev = last_cp.get(ev.account_id)
+            if prev is not None:
+                c0 = prev.payload["merchant_city"]
+                c1 = ev.payload["merchant_city"]
+                if c0 and c1 and c0 != c1:
+                    gap_s = (ev.ts_ms - prev.ts_ms) / 1000.0
+                    if gap_s > 0:
+                        dist_km = _haversine_km(c0, c1)
+                        speed_kmh = dist_km / (gap_s / 3600.0)
+                        if speed_kmh > 900.0:
+                            collisions.append((ev.account_id, c0, c1, gap_s, speed_kmh))
+        last_cp[ev.account_id] = ev
+    return collisions
+
+
+def test_zero_accidental_impossible_travel_collisions_in_benign_live_traffic() -> None:
+    # 1. Baseline morning + >8h gap (triggers BENIGN_TRAVEL_GAP) + evening traffic
+    gen = LiveEventGenerator(
+        seed=88, scenario="baseline", rate_per_sec=10.0, accounts=40, start_ts_ms=START_TS_MS
+    )
+    morning = gen.next_batch(600)
+    evening = gen.next_batch(400, now_ms=morning[-1].ts_ms + 9 * 3600 * 1000)
+    all_base = morning + evening
+    labels = gen.last_truth_labels()
+    travel_evs = [
+        e for e in evening if labels[e.event_id]["hard_negative_type"] == "BENIGN_TRAVEL_GAP"
+    ]
+    assert travel_evs
+    assert all(e.payload["card_present"] is True and e.payload["terminal_id"] for e in travel_evs)
+    base_collisions = _benign_impossible_travel_collisions(all_base, labels)
+    assert not base_collisions, (
+        f"Accidental benign IMPOSSIBLE_TRAVEL collisions in baseline: {base_collisions[:5]}"
+    )
+
+    # 2. High-FX (affluent-fx-skew), high-1140/1040 (recession-stress), and fraud-wave streams
+    for sc in ("affluent-fx-skew", "recession-stress", "fraud-wave"):
+        g = LiveEventGenerator(
+            seed=77, scenario=sc, rate_per_sec=10.0, accounts=40, start_ts_ms=START_TS_MS
+        )
+        evs = g.next_batch(600)
+        lbls = g.last_truth_labels()
+        cols = _benign_impossible_travel_collisions(evs, lbls)
+        assert not cols, f"Accidental benign IMPOSSIBLE_TRAVEL collisions in {sc}: {cols[:5]}"
+
+
