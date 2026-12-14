@@ -70,8 +70,28 @@ def test_live_tab_hidden_by_default_and_tabs_1_to_3_intact(rendered_html: str) -
     assert 'class="tab-btn"' in tag
     assert 'data-tab="live"' in tag
     assert re.search(r"\bhidden\b", tag) is not None, "#tab-live must have hidden attribute"
-    assert "4 · Live Monitor" in rendered_html
+    assert "Live Monitor" in rendered_html
     assert 'id="panel-live"' in rendered_html
+
+    # Live Monitor tab MUST appear first (before Overview, Customer Lookup, Technical Proof)
+    pos_live = rendered_html.index('id="tab-live"')
+    pos_overview = rendered_html.index('id="tab-overview"')
+    pos_customers = rendered_html.index('id="tab-customers"')
+    pos_technical = rendered_html.index('id="tab-technical"')
+    assert pos_live < pos_overview < pos_customers < pos_technical
+
+
+def test_tabs_reachable_via_url_and_live_default_when_online(rendered_html: str) -> None:
+    # URL hash + query routing & Back/Forward listeners
+    assert "readTabFromUrl" in rendered_html
+    assert "hashchange" in rendered_html
+    assert "popstate" in rendered_html
+    assert "URLSearchParams" in rendered_html
+    assert "history.pushState" in rendered_html
+    assert "history.replaceState" in rendered_html
+    # Online boot defaults to live view unless another tab was explicitly requested via URL/click
+    assert 'setTab("live"' in rendered_html
+    assert "__requestedInitialTab" in rendered_html
 
 
 def test_build_multi_dataset_dashboard_embeds_hidden_live_tab(tmp_path: Path) -> None:

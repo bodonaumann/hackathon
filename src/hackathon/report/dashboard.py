@@ -821,10 +821,10 @@ __LIVE_CSS__
 
 <div class="subbar">
   <div class="tabs" role="tablist">
-    <button class="tab-btn active" id="tab-overview" data-tab="overview">1 · Overview</button>
-    <button class="tab-btn" id="tab-customers" data-tab="customers">2 · Customer Lookup</button>
-    <button class="tab-btn" id="tab-technical" data-tab="technical">3 · Technical Proof</button>
     __LIVE_TAB_BTN__
+    <button class="tab-btn active" id="tab-overview" data-tab="overview">Overview</button>
+    <button class="tab-btn" id="tab-customers" data-tab="customers">Customer Lookup</button>
+    <button class="tab-btn" id="tab-technical" data-tab="technical">Technical Proof</button>
   </div>
   <div class="ds-selector">
     <label for="dsSelect">Dataset:</label>
@@ -1148,13 +1148,52 @@ function calcJSD(pMap, qMap, keys) {
   return Math.max(0, Math.min(1, jsd));
 }
 
-function setTab(name) {
-  activeTab = name;
-  document.querySelectorAll(".tab-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === name));
-  document.querySelectorAll(".tab-panel").forEach(p => p.classList.toggle("active", p.id === "panel-" + name));
-  if (name === "technical") requestAnimationFrame(renderPCA);
-  if (typeof window.__onLiveTabToggle === "function") window.__onLiveTabToggle(name === "live");
+const VALID_TABS = ["live", "overview", "customers", "technical"];
+
+function readTabFromUrl() {
+  try {
+    const hash = (location.hash || "").replace(/^#\/?/, "").trim().toLowerCase();
+    if (VALID_TABS.includes(hash)) return hash;
+    const qp = new URLSearchParams(location.search).get("tab");
+    const qNorm = qp ? qp.trim().toLowerCase() : "";
+    if (VALID_TABS.includes(qNorm)) return qNorm;
+  } catch (_) {}
+  return null;
 }
+
+function syncTabUrl(name, replace = false) {
+  try {
+    const targetHash = "#" + name;
+    const params = new URLSearchParams(location.search);
+    const hadTabParam = params.has("tab");
+    if (hadTabParam) params.delete("tab");
+    const qs = params.toString();
+    const nextUrl = location.pathname + (qs ? "?" + qs : "") + targetHash;
+    if (location.hash !== targetHash || hadTabParam) {
+      if (replace && history.replaceState) history.replaceState(null, "", nextUrl);
+      else if (history.pushState) history.pushState(null, "", nextUrl);
+      else location.hash = targetHash;
+    }
+  } catch (_) {}
+}
+
+function setTab(name, { updateUrl = true, replaceUrl = false, fromUser = false } = {}) {
+  let target = VALID_TABS.includes(name) ? name : "overview";
+  const liveBtn = document.getElementById("tab-live");
+  if (target === "live" && (!liveBtn || liveBtn.hidden)) target = "overview";
+  if (fromUser) window.__userPickedTab = true;
+  activeTab = target;
+  document.querySelectorAll(".tab-btn").forEach(b => {
+    const on = b.dataset.tab === target;
+    b.classList.toggle("active", on);
+    b.setAttribute("aria-selected", on ? "true" : "false");
+  });
+  document.querySelectorAll(".tab-panel").forEach(p => p.classList.toggle("active", p.id === "panel-" + target));
+  if (updateUrl) syncTabUrl(target, replaceUrl);
+  if (target === "technical") requestAnimationFrame(renderPCA);
+  if (typeof window.__onLiveTabToggle === "function") window.__onLiveTabToggle(target === "live");
+}
+window.setTab = setTab;
 
 function switchDataset(name) {
   currentDs = name;
@@ -1210,9 +1249,21 @@ function syncPresetButtons() {
 }
 
 function initControls() {
+  window.__userPickedTab = false;
+  window.__requestedInitialTab = readTabFromUrl();
   document.querySelectorAll(".tab-btn").forEach(b => {
-    b.onclick = () => setTab(b.dataset.tab);
+    b.onclick = () => setTab(b.dataset.tab, { updateUrl: true, fromUser: true });
   });
+  const onUrlNav = () => {
+    const liveBtn = document.getElementById("tab-live");
+    const fallback = (liveBtn && !liveBtn.hidden) ? "live" : "overview";
+    setTab(readTabFromUrl() || fallback, { updateUrl: false });
+  };
+  window.addEventListener("hashchange", onUrlNav);
+  window.addEventListener("popstate", onUrlNav);
+  if (window.__requestedInitialTab && window.__requestedInitialTab !== "live") {
+    setTab(window.__requestedInitialTab, { updateUrl: true, replaceUrl: true });
+  }
 
   const dsSel = document.getElementById("dsSelect");
   dsSel.innerHTML = DATA.datasetOrder.map(n => `<option value="${esc(n)}">${esc(n)}</option>`).join("");

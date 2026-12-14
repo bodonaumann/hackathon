@@ -170,10 +170,10 @@ def render_live_css() -> str:
 
 
 def render_live_tab_button() -> str:
-    """Return feature-gated Tab 4 button (hidden by default for offline zero-break fallback)."""
+    """Return feature-gated Live Monitor tab button (first in tablist, hidden offline)."""
     return (
         '<button class="tab-btn" id="tab-live" data-tab="live" hidden>'
-        '4 · Live Monitor <span class="live-dot offline" id="liveTabDot" aria-hidden="true"></span>'
+        'Live Monitor <span class="live-dot offline" id="liveTabDot" aria-hidden="true"></span>'
         "</button>"
     )
 
@@ -1535,6 +1535,10 @@ def render_live_js() -> str:
     const panel = $("panel-live");
     if (panel) panel.classList.add("live-enabled");
     bindLiveInteractions();
+    const reqTab = window.__requestedInitialTab;
+    if (!window.__userPickedTab && (!reqTab || reqTab === "live")) {
+      setTab("live", { updateUrl: true, replaceUrl: true });
+    }
   }
 
   window.__onLiveTabToggle = function onLiveTabToggle(isLive) {
