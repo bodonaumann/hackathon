@@ -1,0 +1,1550 @@
+"""Zero-dependency Live Monitor UI (Tab 4): semantic zoom canvas, SSE handoff & BPMN trace.
+
+# ponytail: Single-series HiDPI Canvas + 600-point ring buffer + 16-entry LRU targets one
+# active dim (`ALL`) at 60fps with zero dependencies; multi-dim overlay comparison upgrades
+# cleanly by keying `liveRing` and `historyCache` by `dim` without changing the wire contract.
+"""
+
+from __future__ import annotations
+
+import html as html_lib
+import json
+
+from hackathon.live_contracts import ALLOWED_SCENARIOS
+
+BPMN_NODE_IDS: tuple[str, ...] = (
+    "startMonitor",
+    "gather_window",
+    "validate_and_drift",
+    "reclassify_portfolio",
+    "alert_or_drift_gate",
+    "publish_snapshot",
+    "triage_alerts",
+    "endNormal",
+    "endAlert",
+)
+
+LIVE_STATES: tuple[str, ...] = (
+    "OFFLINE",
+    "LIVE_ATTACHED",
+    "HISTORICAL_DETACHED",
+    "RECONNECTING",
+)
+
+# Operational UI constants documented in SPEC.md [LIVE-UI-1].
+MIN_SPAN_MS: int = 10_000
+MAX_SPAN_MS: int = 365 * 86_400_000
+LIVE_EDGE_MAX_SPAN_MS: int = 120_000
+LIVE_EDGE_MAX_LAG_MS: int = 3_000
+SERIES_DEBOUNCE_MS: int = 120
+BOOT_PROBE_TIMEOUT_MS: int = 1_500
+RING_BUFFER_MAX: int = 600
+TICKER_MAX_ROWS: int = 30
+HISTORY_LRU_MAX: int = 16
+
+
+def render_live_css() -> str:
+    """Return inline CSS styles for Tab 4 (Live Monitor), BPMN SVG, and print rules."""
+    return r"""
+/* ==================== TAB 4: LIVE MONITOR ==================== */
+.live-dot {
+  display: inline-block; width: 7px; height: 7px; border-radius: 50%;
+  background: var(--ok); margin-left: 6px; vertical-align: middle;
+  box-shadow: 0 0 0 2px var(--ok-bg);
+}
+.live-dot.reconnecting { background: var(--warn); }
+.live-dot.detached { background: var(--accent); }
+.live-dot.offline { background: var(--muted); }
+
+.live-head-bar {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: 10px; margin-bottom: 14px;
+}
+.live-head-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.live-state-pill {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 4px 11px; border-radius: 999px; font-size: 11.5px; font-weight: 700;
+  background: var(--surface2); border: 1px solid var(--border); color: var(--muted);
+}
+.live-state-pill[data-state="LIVE_ATTACHED"] {
+  background: var(--ok-bg); border-color: var(--ok-border); color: var(--ok);
+}
+.live-state-pill[data-state="HISTORICAL_DETACHED"] {
+  background: rgba(56,189,248,.14); border-color: var(--accent); color: var(--accent);
+}
+.live-state-pill[data-state="RECONNECTING"] {
+  background: rgba(251,191,36,.14); border-color: var(--warn); color: var(--warn);
+}
+
+.live-lock-btn {
+  background: var(--surface2); color: var(--muted); border: 1px solid var(--border);
+  padding: 5px 10px; border-radius: 8px; font-size: 12px; font-weight: 600; cursor: pointer;
+}
+.live-lock-btn:hover { color: var(--text); border-color: var(--accent); }
+
+.presenter-bar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  background: var(--surface); border: 1px solid var(--border); border-left: 3px solid var(--warn);
+  border-radius: 10px; padding: 10px 14px; margin-bottom: 16px; font-size: 12px;
+}
+.presenter-bar[hidden] { display: none; }
+.presenter-bar input, .presenter-bar select {
+  background: var(--surface2); color: var(--text); border: 1px solid var(--border);
+  padding: 5px 9px; border-radius: 7px; font-size: 12px;
+}
+.presenter-status { font-size: 11.5px; color: var(--muted); margin-left: auto; }
+
+.live-kpi-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 12px; margin-bottom: 18px;
+}
+.live-kpi-grid .kpi { padding: 12px 14px; }
+.live-kpi-grid .kpi .val { font-size: 20px; }
+
+.live-toolbar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+  justify-content: space-between; margin-bottom: 10px;
+}
+.live-presets { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.live-slider-wrap {
+  display: flex; align-items: center; gap: 8px; flex: 1; min-width: 210px; max-width: 380px;
+}
+.live-slider-wrap label { font-size: 11.5px; font-weight: 600; color: var(--muted); white-space: nowrap; }
+#liveZoomSlider { flex: 1; accent-color: var(--accent); cursor: pointer; }
+.live-jump-btn { border-color: var(--ok-border); color: var(--ok); }
+.live-jump-btn.has-unseen { background: var(--ok-bg); font-weight: 700; }
+
+.live-canvas-wrap { position: relative; width: 100%; }
+#liveCanvas {
+  width: 100%; height: 320px; background: var(--canvas-bg);
+  border: 1px solid var(--border); border-radius: 10px;
+  display: block; cursor: grab; touch-action: none;
+}
+#liveCanvas.dragging { cursor: grabbing; }
+
+.bpmn-svg { width: 100%; max-width: 860px; height: auto; display: block; margin: 0 auto 10px; }
+.bpmn-node rect, .bpmn-node circle, .bpmn-node polygon {
+  fill: var(--surface2); stroke: var(--border); stroke-width: 1.8; transition: fill .2s, stroke .2s;
+}
+.bpmn-node text { fill: var(--text); font-size: 11px; font-weight: 600; pointer-events: none; }
+.bpmn-node.bpmn-started rect, .bpmn-node.bpmn-started circle, .bpmn-node.bpmn-started polygon {
+  fill: rgba(56,189,248,.18); stroke: var(--accent); stroke-width: 2.6;
+}
+.bpmn-node.bpmn-completed rect, .bpmn-node.bpmn-completed circle, .bpmn-node.bpmn-completed polygon {
+  fill: var(--ok-bg); stroke: var(--ok); stroke-width: 2.2;
+}
+.bpmn-node.bpmn-gateway rect, .bpmn-node.bpmn-gateway circle, .bpmn-node.bpmn-gateway polygon {
+  fill: rgba(251,191,36,.18); stroke: var(--warn); stroke-width: 2.5;
+}
+.bpmn-node.bpmn-failed rect, .bpmn-node.bpmn-failed circle, .bpmn-node.bpmn-failed polygon {
+  fill: rgba(248,113,113,.2); stroke: var(--danger); stroke-width: 2.6;
+}
+.bpmn-edge { fill: none; stroke: var(--border); stroke-width: 1.6; transition: stroke .2s, stroke-width .2s; }
+.bpmn-edge.bpmn-edge-active { stroke: var(--ok); stroke-width: 2.6; }
+.bpmn-edge.bpmn-edge-alert { stroke: var(--danger); stroke-width: 2.6; }
+.bpmn-edge-label { fill: var(--muted); font-size: 10px; font-weight: 600; }
+
+.live-feed-box {
+  max-height: 230px; overflow-y: auto; border: 1px solid var(--border);
+  border-radius: 8px; background: var(--stat-bg); padding: 6px;
+}
+.live-feed-row {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 8px;
+  padding: 5px 7px; border-bottom: 1px solid var(--border); font-size: 11.5px;
+}
+.live-feed-row:last-child { border-bottom: none; }
+.live-feed-row .meta { color: var(--muted); font-size: 11px; white-space: nowrap; }
+.live-alert-row {
+  padding: 7px 9px; border-bottom: 1px solid var(--border); font-size: 12px;
+}
+.live-alert-row:last-child { border-bottom: none; }
+.live-alert-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 2px; }
+.live-alert-sub { font-size: 11px; color: var(--muted); }
+.live-empty { padding: 14px; text-align: center; color: var(--muted); font-size: 12px; }
+
+@media print {
+  #panel-live:not(.live-enabled) { display: none !important; }
+  .live-toolbar, .presenter-bar, #liveLockBtn, #jumpToLiveBtn, #liveTickerCard, #liveTip { display: none !important; }
+}
+"""
+
+
+def render_live_tab_button() -> str:
+    """Return feature-gated Tab 4 button (hidden by default for offline zero-break fallback)."""
+    return (
+        '<button class="tab-btn" id="tab-live" data-tab="live" hidden>'
+        '4 · Live Monitor <span class="live-dot offline" id="liveTabDot" aria-hidden="true"></span>'
+        "</button>"
+    )
+
+
+def render_live_panel_html() -> str:
+    """Return Tab 4 HTML panel with semantic zoom canvas, Flowable BPMN SVG, and ticker."""
+    scenario_opts = "".join(
+        f'<option value="{html_lib.escape(sc)}">{html_lib.escape(sc)}</option>'
+        for sc in ALLOWED_SCENARIOS
+    )
+    return f"""
+  <!-- ==================== TAB 4: LIVE MONITOR (FEATURE-GATED) ==================== -->
+  <div class="tab-panel" id="panel-live">
+    <div class="live-head-bar">
+      <div class="live-head-meta">
+        <span class="live-state-pill" id="liveStatePill" data-state="OFFLINE">OFFLINE</span>
+        <span class="shift-tag mono" id="liveWatermarkTag">watermark: 0</span>
+        <span class="shift-tag" id="liveScenarioTag">scenario: baseline</span>
+      </div>
+      <button class="live-lock-btn" id="liveLockBtn" type="button" aria-expanded="false" title="Presenter Controls">&#128274; Presenter</button>
+    </div>
+
+    <div class="presenter-bar" id="presenterBar" hidden>
+      <label for="liveAdminToken">Admin Token:</label>
+      <input id="liveAdminToken" type="password" autocomplete="off" placeholder="sessionStorage only" />
+      <button class="btn-outline" id="liveSaveTokenBtn" type="button">Unlock</button>
+      <button class="btn-outline" id="liveClearTokenBtn" type="button">Lock</button>
+      <label for="liveScenarioSelect">Scenario:</label>
+      <select id="liveScenarioSelect">{scenario_opts}</select>
+      <button class="btn-outline" id="liveSwitchScenarioBtn" type="button">Switch Scenario</button>
+      <button class="btn-outline" id="liveTriggerBpmnBtn" type="button">Trigger BPMN</button>
+      <span class="presenter-status" id="liveControlStatus"></span>
+    </div>
+
+    <section class="live-kpi-grid" id="liveKpiGrid">
+      <div class="kpi">
+        <div class="label">Active Scenario</div>
+        <div class="val" id="liveKpiScenario">baseline</div>
+        <div class="sub" id="liveKpiClock">clock synced: —</div>
+      </div>
+      <div class="kpi">
+        <div class="label">Rate &amp; Spend</div>
+        <div class="val" id="liveKpiRate">0 txn/s</div>
+        <div class="sub" id="liveKpiVolume">CHF 0 in window</div>
+      </div>
+      <div class="kpi">
+        <div class="label">JSD Drift vs Baseline</div>
+        <div class="val" id="liveKpiJsd">0.000</div>
+        <div class="sub" id="liveKpiMath">statement math: —</div>
+      </div>
+      <div class="kpi warn">
+        <div class="label">Hidden Risk Accounts</div>
+        <div class="val" id="liveKpiHidden">0</div>
+        <div class="sub">Full-Pay contract + stressed pay</div>
+      </div>
+      <div class="kpi danger">
+        <div class="label">Emerging Stress</div>
+        <div class="val" id="liveKpiStress">0</div>
+        <div class="sub" id="liveKpiAlerts">0 active alerts</div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2>Continuous Semantic Zoom Timeline</h2>
+          <div class="hint">Wheel / pinch to zoom (10s &harr; 12m), drag to pan &middot; Zooming into the live edge (&le;2m) auto-attaches SSE</div>
+        </div>
+        <span class="shift-tag mono" id="liveWindowLabel">60s &middot; 1s</span>
+      </div>
+      <div class="live-toolbar">
+        <div class="live-presets" id="livePresetGroup">
+          <button class="preset-btn active" type="button" data-live-preset="60000" data-live-edge="1">LIVE 60s</button>
+          <button class="preset-btn" type="button" data-live-preset="900000">15m</button>
+          <button class="preset-btn" type="button" data-live-preset="21600000">6h</button>
+          <button class="preset-btn" type="button" data-live-preset="604800000">7d</button>
+          <button class="preset-btn" type="button" data-live-preset="31536000000">12m</button>
+        </div>
+        <div class="live-slider-wrap">
+          <label for="liveZoomSlider">Scale</label>
+          <input type="range" id="liveZoomSlider" min="0" max="1000" value="175" aria-label="Continuous log-scale time window zoom" />
+        </div>
+        <button class="btn-outline live-jump-btn" id="jumpToLiveBtn" type="button">Jump to Live</button>
+      </div>
+      <div class="live-canvas-wrap">
+        <canvas id="liveCanvas"></canvas>
+        <div class="tooltip" id="liveTip"></div>
+      </div>
+      <div class="legend" id="liveSegmentLegend"></div>
+    </section>
+
+    <section class="grid-2">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Flowable BPMN 2.0 Control Plane (portfolioMonitor)</h2>
+            <div class="hint" id="bpmnRunMeta">Waiting for BPMN control-plane events...</div>
+          </div>
+          <span class="shift-tag mono" id="bpmnBranchTag">branch: —</span>
+        </div>
+        <svg id="bpmnSvg" class="bpmn-svg" viewBox="0 0 860 220" role="img" aria-label="Flowable BPMN portfolioMonitor process trace">
+          <defs>
+            <marker id="bpmnArrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--muted)" />
+            </marker>
+          </defs>
+          <!-- Sequence flows matching workflows/portfolio_monitor.bpmn20.xml -->
+          <path id="flow_start_gather" class="bpmn-edge" d="M 54 110 L 86 110" marker-end="url(#bpmnArrow)" />
+          <path id="flow_gather_validate" class="bpmn-edge" d="M 204 110 L 234 110" marker-end="url(#bpmnArrow)" />
+          <path id="flow_validate_reclassify" class="bpmn-edge" d="M 358 110 L 388 110" marker-end="url(#bpmnArrow)" />
+          <path id="flow_reclassify_gate" class="bpmn-edge" d="M 512 110 L 538 110" marker-end="url(#bpmnArrow)" />
+          <path id="flow_normal" class="bpmn-edge" d="M 564 86 L 564 53 L 634 53" marker-end="url(#bpmnArrow)" />
+          <path id="flow_alert" class="bpmn-edge" d="M 564 134 L 564 167 L 634 167" marker-end="url(#bpmnArrow)" />
+          <path id="flow_publish_end" class="bpmn-edge" d="M 758 53 L 792 53" marker-end="url(#bpmnArrow)" />
+          <path id="flow_triage_end" class="bpmn-edge" d="M 758 167 L 792 167" marker-end="url(#bpmnArrow)" />
+          <text x="572" y="45" class="bpmn-edge-label">Normal</text>
+          <text x="572" y="182" class="bpmn-edge-label">Alert / Drift</text>
+
+          <!-- Exact BPMN 2.0 nodes -->
+          <g id="startMonitor" class="bpmn-node">
+            <circle cx="38" cy="110" r="16" />
+            <text x="38" y="140" text-anchor="middle">Start</text>
+          </g>
+          <g id="gather_window" class="bpmn-node">
+            <rect x="88" y="82" width="116" height="56" rx="8" />
+            <text x="146" y="106" text-anchor="middle">Gather</text>
+            <text x="146" y="122" text-anchor="middle">Window</text>
+          </g>
+          <g id="validate_and_drift" class="bpmn-node">
+            <rect x="236" y="82" width="122" height="56" rx="8" />
+            <text x="297" y="106" text-anchor="middle">Validate &amp;</text>
+            <text x="297" y="122" text-anchor="middle">Detect Drift</text>
+          </g>
+          <g id="reclassify_portfolio" class="bpmn-node">
+            <rect x="390" y="82" width="122" height="56" rx="8" />
+            <text x="451" y="106" text-anchor="middle">Reclassify</text>
+            <text x="451" y="122" text-anchor="middle">Portfolio</text>
+          </g>
+          <g id="alert_or_drift_gate" class="bpmn-node">
+            <polygon points="564,86 588,110 564,134 540,110" />
+            <text x="564" y="114" text-anchor="middle">&times;</text>
+          </g>
+          <g id="publish_snapshot" class="bpmn-node">
+            <rect x="636" y="28" width="122" height="50" rx="8" />
+            <text x="697" y="50" text-anchor="middle">Publish</text>
+            <text x="697" y="65" text-anchor="middle">Snapshot</text>
+          </g>
+          <g id="endNormal" class="bpmn-node">
+            <circle cx="812" cy="53" r="16" />
+            <circle cx="812" cy="53" r="12" />
+            <text x="812" y="82" text-anchor="middle">Normal</text>
+          </g>
+          <g id="triage_alerts" class="bpmn-node">
+            <rect x="636" y="142" width="122" height="50" rx="8" />
+            <text x="697" y="164" text-anchor="middle">Triage</text>
+            <text x="697" y="179" text-anchor="middle">Alerts</text>
+          </g>
+          <g id="endAlert" class="bpmn-node">
+            <circle cx="812" cy="167" r="16" />
+            <circle cx="812" cy="167" r="12" />
+            <text x="812" y="196" text-anchor="middle">Triaged</text>
+          </g>
+        </svg>
+        <div class="hint" style="margin-bottom:6px">BPMN Audit Trace</div>
+        <div class="live-feed-box" id="bpmnAuditLog">
+          <div class="live-empty">No BPMN trace events recorded yet.</div>
+        </div>
+      </div>
+
+      <div class="card" id="liveTickerCard">
+        <div class="card-head">
+          <div>
+            <h2>Live Transaction Ticker &amp; Active Alerts</h2>
+            <div class="hint">Hover ticker to pause auto-prepend (capped at 30 rows)</div>
+          </div>
+          <span class="shift-tag" id="liveTickerPauseBadge" style="display:none">Paused on hover</span>
+        </div>
+        <div class="live-feed-box" id="liveTickerList" style="margin-bottom:12px">
+          <div class="live-empty">Waiting for live transaction stream...</div>
+        </div>
+        <div class="hint" style="margin-bottom:6px">Active Alert Cases</div>
+        <div class="live-feed-box" id="liveAlertList">
+          <div class="live-empty">No active alerts.</div>
+        </div>
+      </div>
+    </section>
+  </div>
+"""
+
+
+def render_live_js() -> str:
+    """Return zero-dependency inline JS for Tab 4 boot probe, semantic zoom, SSE & BPMN."""
+    scenarios_json = json.dumps(list(ALLOWED_SCENARIOS))
+    bpmn_nodes_json = json.dumps(list(BPMN_NODE_IDS))
+    return (
+        r"""
+/* ==================== TAB 4: LIVE MONITOR ENGINE ==================== */
+(function initLiveMonitor() {
+  const MIN_SPAN_MS = 10000;
+  const MAX_SPAN_MS = 365 * 86400000;
+  const LIVE_EDGE_MAX_SPAN_MS = 120000;
+  const LIVE_EDGE_MAX_LAG_MS = 3000;
+  const SERIES_DEBOUNCE_MS = 120;
+  const RING_BUFFER_MAX = 600;
+  const TICKER_MAX_ROWS = 30;
+  const HISTORY_LRU_MAX = 16;
+  const AUDIT_MAX_ROWS = 30;
+  const ALERT_MAX_ROWS = 20;
+  const ADMIN_TOKEN_KEY = "hackathon_admin_token";
+  const LOG_SPAN_RATIO = Math.log(MAX_SPAN_MS / MIN_SPAN_MS);
+  const ALLOWED_SCENARIOS = __ALLOWED_SCENARIOS__;
+  const BPMN_NODES = __BPMN_NODES__;
+
+  let liveEnabled = false;
+  let liveTabActive = false;
+  let liveBootstrapped = false;
+  let liveState = "OFFLINE";
+  let clockOffset = 0;
+  let watermarkSeqId = 0;
+  let currentScenario = "baseline";
+  let activeResolution = "1s";
+  let tEnd = Date.now();
+  let tStart = tEnd - 60000;
+  let unseenLiveCount = 0;
+  let handoffPending = false;
+  let sseBuffer = [];
+  let eventSource = null;
+  let seriesAbortCtrl = null;
+  let seriesDebounceTimer = null;
+  let rafPending = false;
+  let tickerHoverPaused = false;
+  let lastBpmnRunId = null;
+
+  const liveRing = [];
+  let historyPoints = [];
+  const segmentRibbon = [];
+  const recentAlerts = [];
+  const alertMarkers = [];
+  const tickerRows = [];
+  const bpmnAuditRows = [];
+  const historyCache = new Map();
+  let plottedBars = [];
+  let latestSnapshot = null;
+
+  const $ = id => document.getElementById(id);
+
+  function serverNow() {
+    return Date.now() + clockOffset;
+  }
+
+  function syncClock(serverTsMs) {
+    if (typeof serverTsMs === "number" && Number.isFinite(serverTsMs) && serverTsMs > 0) {
+      clockOffset = serverTsMs - Date.now();
+      const el = $("liveKpiClock");
+      if (el) el.textContent = "clock offset: " + (clockOffset >= 0 ? "+" : "") + Math.round(clockOffset) + "ms";
+    }
+  }
+
+  function setLiveState(next) {
+    liveState = next;
+    const pill = $("liveStatePill");
+    if (pill) {
+      pill.textContent = next;
+      pill.setAttribute("data-state", next);
+    }
+    const dot = $("liveTabDot");
+    if (dot) {
+      dot.className = "live-dot " + (
+        next === "LIVE_ATTACHED" ? "" :
+        next === "HISTORICAL_DETACHED" ? "detached" :
+        next === "RECONNECTING" ? "reconnecting" : "offline"
+      );
+    }
+  }
+
+  function isAtLiveEdge(start, end, now) {
+    const span = end - start;
+    return (span <= LIVE_EDGE_MAX_SPAN_MS) && ((now - end) <= LIVE_EDGE_MAX_LAG_MS);
+  }
+
+  function clampDomain(start, end) {
+    const now = serverNow();
+    const span = Math.max(MIN_SPAN_MS, Math.min(MAX_SPAN_MS, end - start));
+    let e = Math.min(now, end);
+    let s = e - span;
+    if (s < 0) {
+      s = 0;
+      e = span;
+    }
+    return [s, e];
+  }
+
+  function spanToSlider(span) {
+    const clamped = Math.max(MIN_SPAN_MS, Math.min(MAX_SPAN_MS, span));
+    return Math.round(1000 * Math.log(clamped / MIN_SPAN_MS) / LOG_SPAN_RATIO);
+  }
+
+  function sliderToSpan(val) {
+    const v = Math.max(0, Math.min(1000, Number(val) || 0));
+    return Math.round(MIN_SPAN_MS * Math.exp((v / 1000) * LOG_SPAN_RATIO));
+  }
+
+  function fmtSpan(ms) {
+    if (ms < 120000) return Math.round(ms / 1000) + "s";
+    if (ms < 7200000) return Math.round(ms / 60000) + "m";
+    if (ms < 172800000) return (ms / 3600000).toFixed(1).replace(/\.0$/, "") + "h";
+    if (ms < 60 * 86400000) return Math.round(ms / 86400000) + "d";
+    return Math.round(ms / (30.4 * 86400000)) + "mo";
+  }
+
+  function fmtAxisTime(tsMs, span) {
+    const d = new Date(tsMs);
+    const pad = n => String(n).padStart(2, "0");
+    if (span <= 6 * 3600000) {
+      return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+    }
+    if (span <= 14 * 86400000) {
+      return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    }
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  }
+
+  function lruGet(key) {
+    if (!historyCache.has(key)) return null;
+    const val = historyCache.get(key);
+    historyCache.delete(key);
+    historyCache.set(key, val);
+    return val;
+  }
+
+  function lruSet(key, val) {
+    if (historyCache.has(key)) historyCache.delete(key);
+    historyCache.set(key, val);
+    while (historyCache.size > HISTORY_LRU_MAX) {
+      const oldest = historyCache.keys().next().value;
+      historyCache.delete(oldest);
+    }
+  }
+
+  function updateWatermarkDisplay() {
+    const el = $("liveWatermarkTag");
+    if (el) el.textContent = "watermark: " + watermarkSeqId;
+  }
+
+  function updateScenarioDisplay(sc) {
+    if (sc && ALLOWED_SCENARIOS.includes(sc)) currentScenario = sc;
+    const tag = $("liveScenarioTag");
+    if (tag) tag.textContent = "scenario: " + currentScenario;
+    const kpi = $("liveKpiScenario");
+    if (kpi) kpi.textContent = currentScenario;
+    const sel = $("liveScenarioSelect");
+    if (sel && sel.value !== currentScenario && ALLOWED_SCENARIOS.includes(currentScenario)) {
+      sel.value = currentScenario;
+    }
+  }
+
+  function updateJumpBadge() {
+    const btn = $("jumpToLiveBtn");
+    if (!btn) return;
+    if (unseenLiveCount > 0 && liveState === "HISTORICAL_DETACHED") {
+      btn.textContent = `Jump to Live (+${unseenLiveCount})`;
+      btn.classList.add("has-unseen");
+    } else {
+      btn.textContent = "Jump to Live";
+      btn.classList.remove("has-unseen");
+    }
+  }
+
+  function syncZoomControls() {
+    const span = tEnd - tStart;
+    const slider = $("liveZoomSlider");
+    if (slider) slider.value = String(spanToSlider(span));
+    const lblEl = $("liveWindowLabel");
+    if (lblEl) lblEl.textContent = `${fmtSpan(span)} · ${activeResolution}`;
+    document.querySelectorAll("#livePresetGroup .preset-btn").forEach(btn => {
+      const target = Number(btn.dataset.livePreset);
+      const active = Math.abs(span - target) / Math.max(1, target) < 0.08 &&
+        (!btn.dataset.liveEdge || isAtLiveEdge(tStart, tEnd, serverNow()));
+      btn.classList.toggle("active", active);
+    });
+  }
+
+  function foldTickIntoRing(ev) {
+    const bucketT = Math.floor(Number(ev.ts_ms || serverNow()) / 1000) * 1000;
+    const amt = Number(ev.amount_chf || 0);
+    const rev = ev.txn_role === "spend_reversal" ? amt : 0;
+    const fx = ev.is_fx ? 1 : 0;
+    const stress = ev.is_stress ? 1 : 0;
+    const last = liveRing.length ? liveRing[liveRing.length - 1] : null;
+    if (last && last.t === bucketT) {
+      last.n += 1;
+      last.spend += amt;
+      last.spend_sq += amt * amt;
+      last.rev += rev;
+      last.fx += fx;
+      last.stress += stress;
+      last.min = Math.min(last.min, amt);
+      last.max = Math.max(last.max, amt);
+    } else if (!last || bucketT > last.t) {
+      liveRing.push({
+        t: bucketT, n: 1, spend: amt, spend_sq: amt * amt,
+        rev, fx, stress, min: amt, max: amt
+      });
+      while (liveRing.length > RING_BUFFER_MAX) liveRing.shift();
+    } else {
+      // Out-of-order tick within existing ring window
+      const existing = liveRing.find(b => b.t === bucketT);
+      if (existing) {
+        existing.n += 1;
+        existing.spend += amt;
+        existing.spend_sq += amt * amt;
+        existing.rev += rev;
+        existing.fx += fx;
+        existing.stress += stress;
+        existing.min = Math.min(existing.min, amt);
+        existing.max = Math.max(existing.max, amt);
+      }
+    }
+  }
+
+  function replaceRingFromPoints(points) {
+    liveRing.length = 0;
+    const slice = (points || []).slice(-RING_BUFFER_MAX);
+    for (const p of slice) {
+      liveRing.push({
+        t: Number(p.t), n: Number(p.n || 0), spend: Number(p.spend || 0),
+        spend_sq: Number(p.spend_sq || 0), rev: Number(p.rev || 0),
+        fx: Number(p.fx || 0), stress: Number(p.stress || 0),
+        min: Number(p.min || 0), max: Number(p.max || 0)
+      });
+    }
+  }
+
+  function updateRateKpis() {
+    const pts = liveState === "LIVE_ATTACHED" ? liveRing : historyPoints;
+    const visible = pts.filter(p => p.t >= tStart && p.t <= tEnd);
+    const totalN = visible.reduce((s, p) => s + p.n, 0);
+    const totalSpend = visible.reduce((s, p) => s + p.spend, 0);
+    const spanSec = Math.max(1, (tEnd - tStart) / 1000);
+    const rate = totalN / spanSec;
+    const rateEl = $("liveKpiRate");
+    if (rateEl) rateEl.textContent = (rate >= 10 ? rate.toFixed(0) : rate.toFixed(1)) + " txn/s";
+    const volEl = $("liveKpiVolume");
+    if (volEl) volEl.textContent = `${fmtChf(totalSpend)} · ${totalN.toLocaleString()} txns`;
+  }
+
+  function applyPortfolioSnapshot(snap) {
+    if (!snap || typeof snap !== "object") return;
+    latestSnapshot = snap;
+    if (snap.scenario) updateScenarioDisplay(snap.scenario);
+    const jsdEl = $("liveKpiJsd");
+    if (jsdEl && typeof snap.jsd_vs_baseline === "number") {
+      jsdEl.textContent = snap.jsd_vs_baseline.toFixed(3);
+    }
+    const mathEl = $("liveKpiMath");
+    if (mathEl && typeof snap.statement_math_ok_rate === "number") {
+      mathEl.textContent = "statement math: " + (snap.statement_math_ok_rate * 100).toFixed(1) + "%";
+    }
+    const hidEl = $("liveKpiHidden");
+    if (hidEl && snap.hidden_risk_count !== undefined) {
+      hidEl.textContent = String(snap.hidden_risk_count);
+    }
+    const strEl = $("liveKpiStress");
+    if (strEl && snap.emerging_stress_count !== undefined) {
+      strEl.textContent = String(snap.emerging_stress_count);
+    }
+    if (snap.segment_counts && typeof snap.segment_counts === "object") {
+      segmentRibbon.push({
+        t: Number(snap.ts_ms || serverNow()),
+        counts: snap.segment_counts
+      });
+      while (segmentRibbon.length > RING_BUFFER_MAX) segmentRibbon.shift();
+      renderSegmentLegend(snap.segment_counts);
+    }
+    scheduleRender();
+  }
+
+  function renderSegmentLegend(counts) {
+    const leg = $("liveSegmentLegend");
+    if (!leg) return;
+    const keys = (DATA.axes && DATA.axes.customer_segment) || Object.keys(counts || {});
+    const total = Math.max(1, Object.values(counts || {}).reduce((s, v) => s + Number(v || 0), 0));
+    leg.innerHTML = "";
+    keys.forEach(k => {
+      const chip = document.createElement("span");
+      chip.className = "leg-chip";
+      chip.style.cursor = "default";
+      const dot = document.createElement("span");
+      dot.className = "dot";
+      dot.style.background = colOf(k);
+      const pct = (((counts && counts[k]) || 0) / total * 100).toFixed(0);
+      chip.appendChild(dot);
+      chip.appendChild(document.createTextNode(`${lbl(k)} (${pct}%)`));
+      leg.appendChild(chip);
+    });
+  }
+
+  function renderTickerDom() {
+    const box = $("liveTickerList");
+    if (!box) return;
+    if (!tickerRows.length) {
+      box.innerHTML = '<div class="live-empty">Waiting for live transaction stream...</div>';
+      return;
+    }
+    box.innerHTML = "";
+    for (const ev of tickerRows) {
+      const row = document.createElement("div");
+      row.className = "live-feed-row";
+      const left = document.createElement("span");
+      const acct = document.createElement("strong");
+      acct.className = "mono";
+      acct.textContent = String(ev.account_id || "");
+      left.appendChild(acct);
+      const flags = (ev.is_stress ? " [STRESS]" : "") + (ev.is_fx ? " [FX]" : "");
+      const desc = ` · ${String(ev.txn_role || "")} · MCC ${String(ev.mcc_group || "")}${flags}`;
+      left.appendChild(document.createTextNode(desc));
+      if (ev.is_stress) left.style.color = "var(--danger)";
+      const right = document.createElement("span");
+      right.className = "meta mono";
+      const tStr = fmtAxisTime(Number(ev.ts_ms || serverNow()), 60000);
+      right.textContent = `CHF ${Number(ev.amount_chf || 0).toFixed(2)} · ${tStr}`;
+      row.appendChild(left);
+      row.appendChild(right);
+      box.appendChild(row);
+    }
+  }
+
+  function prependTickerRow(ev) {
+    if (!ev) return;
+    tickerRows.unshift(ev);
+    while (tickerRows.length > TICKER_MAX_ROWS) tickerRows.pop();
+    if (!tickerHoverPaused) renderTickerDom();
+  }
+
+  function renderAlertsDom() {
+    const box = $("liveAlertList");
+    const kpi = $("liveKpiAlerts");
+    if (kpi) kpi.textContent = `${recentAlerts.length} active alerts`;
+    if (!box) return;
+    if (!recentAlerts.length) {
+      box.innerHTML = '<div class="live-empty">No active alerts.</div>';
+      return;
+    }
+    box.innerHTML = "";
+    for (const a of recentAlerts) {
+      const row = document.createElement("div");
+      row.className = "live-alert-row";
+      const head = document.createElement("div");
+      head.className = "live-alert-head";
+
+      const sev = document.createElement("span");
+      sev.className = "pill";
+      const sevCol = (a.severity === "CRITICAL" || a.severity === "HIGH") ? "var(--danger)" : "var(--warn)";
+      sev.style.border = `1px solid ${sevCol}`;
+      sev.style.color = sevCol;
+      sev.textContent = String(a.severity || "MEDIUM");
+
+      const typ = document.createElement("strong");
+      typ.textContent = String(a.alert_type || "");
+
+      const acct = document.createElement("span");
+      acct.className = "mono";
+      acct.textContent = String(a.account_id || "");
+
+      head.appendChild(sev);
+      head.appendChild(typ);
+      head.appendChild(acct);
+
+      const sub = document.createElement("div");
+      sub.className = "live-alert-sub";
+      const drvs = Array.isArray(a.drivers) ? a.drivers.join(", ") : "";
+      sub.textContent = `${String(a.recommended_action || "")}${drvs ? " · " + drvs : ""}`;
+
+      row.appendChild(head);
+      row.appendChild(sub);
+      box.appendChild(row);
+    }
+  }
+
+  function addAlertCase(al) {
+    if (!al || !al.case_id) return;
+    if (recentAlerts.some(x => x.case_id === al.case_id)) return;
+    recentAlerts.unshift(al);
+    while (recentAlerts.length > ALERT_MAX_ROWS) recentAlerts.pop();
+    alertMarkers.push({
+      t: Number(al.ts_ms || serverNow()),
+      alert_type: String(al.alert_type || ""),
+      severity: String(al.severity || ""),
+      account_id: String(al.account_id || "")
+    });
+    while (alertMarkers.length > 200) alertMarkers.shift();
+    renderAlertsDom();
+    scheduleRender();
+  }
+
+  function resetBpmnSvgClasses() {
+    BPMN_NODES.forEach(id => {
+      const el = $(id);
+      if (el) el.setAttribute("class", "bpmn-node");
+    });
+    [
+      "flow_start_gather", "flow_gather_validate", "flow_validate_reclassify",
+      "flow_reclassify_gate", "flow_normal", "flow_alert", "flow_publish_end", "flow_triage_end"
+    ].forEach(fid => {
+      const el = $(fid);
+      if (el) el.setAttribute("class", "bpmn-edge");
+    });
+  }
+
+  function applyBpmnState(ev) {
+    if (!ev || typeof ev !== "object") return;
+    if (ev.run_id && ev.run_id !== lastBpmnRunId) {
+      lastBpmnRunId = ev.run_id;
+      resetBpmnSvgClasses();
+      const startEl = $("startMonitor");
+      if (startEl) startEl.setAttribute("class", "bpmn-node bpmn-completed");
+      const f0 = $("flow_start_gather");
+      if (f0) f0.setAttribute("class", "bpmn-edge bpmn-edge-active");
+    }
+    const meta = $("bpmnRunMeta");
+    if (meta) meta.textContent = `Run ${String(ev.run_id || "—")} · ${String(ev.task_name || ev.task_id || "")} (${String(ev.status || "")})`;
+    const bTag = $("bpmnBranchTag");
+    if (bTag && ev.branch) bTag.textContent = "branch: " + String(ev.branch);
+
+    const statusCls =
+      ev.status === "STARTED" ? "bpmn-started" :
+      ev.status === "COMPLETED" ? "bpmn-completed" :
+      ev.status === "GATEWAY_TAKEN" ? "bpmn-gateway" :
+      ev.status === "FAILED" ? "bpmn-failed" : "";
+    const nodeEl = ev.task_id ? $(ev.task_id) : null;
+    if (nodeEl && statusCls) nodeEl.setAttribute("class", "bpmn-node " + statusCls);
+
+    if (ev.task_id === "gather_window" && ev.status === "COMPLETED") {
+      const f = $("flow_gather_validate");
+      if (f) f.setAttribute("class", "bpmn-edge bpmn-edge-active");
+    } else if (ev.task_id === "validate_and_drift" && ev.status === "COMPLETED") {
+      const f = $("flow_validate_reclassify");
+      if (f) f.setAttribute("class", "bpmn-edge bpmn-edge-active");
+    } else if (ev.task_id === "reclassify_portfolio" && ev.status === "COMPLETED") {
+      const f = $("flow_reclassify_gate");
+      if (f) f.setAttribute("class", "bpmn-edge bpmn-edge-active");
+    }
+    if (ev.branch === "normal") {
+      const fn = $("flow_normal");
+      if (fn) fn.setAttribute("class", "bpmn-edge bpmn-edge-active");
+      if (ev.task_id === "publish_snapshot" && ev.status === "COMPLETED") {
+        const fe = $("flow_publish_end");
+        if (fe) fe.setAttribute("class", "bpmn-edge bpmn-edge-active");
+        const en = $("endNormal");
+        if (en) en.setAttribute("class", "bpmn-node bpmn-completed");
+      }
+    } else if (ev.branch === "alert") {
+      const fa = $("flow_alert");
+      if (fa) fa.setAttribute("class", "bpmn-edge bpmn-edge-alert");
+      if (ev.task_id === "triage_alerts" && ev.status === "COMPLETED") {
+        const fe = $("flow_triage_end");
+        if (fe) fe.setAttribute("class", "bpmn-edge bpmn-edge-alert");
+        const ea = $("endAlert");
+        if (ea) ea.setAttribute("class", "bpmn-node bpmn-completed");
+      }
+    }
+
+    bpmnAuditRows.unshift(ev);
+    while (bpmnAuditRows.length > AUDIT_MAX_ROWS) bpmnAuditRows.pop();
+    renderBpmnAuditDom();
+  }
+
+  function renderBpmnAuditDom() {
+    const box = $("bpmnAuditLog");
+    if (!box) return;
+    if (!bpmnAuditRows.length) {
+      box.innerHTML = '<div class="live-empty">No BPMN trace events recorded yet.</div>';
+      return;
+    }
+    box.innerHTML = "";
+    for (const ev of bpmnAuditRows) {
+      const row = document.createElement("div");
+      row.className = "live-feed-row";
+      const left = document.createElement("span");
+      const st = document.createElement("strong");
+      st.textContent = String(ev.status || "");
+      st.style.color =
+        ev.status === "FAILED" ? "var(--danger)" :
+        ev.status === "GATEWAY_TAKEN" ? "var(--warn)" :
+        ev.status === "COMPLETED" ? "var(--ok)" : "var(--accent)";
+      left.appendChild(st);
+      const branchTxt = ev.branch ? ` [${String(ev.branch)}]` : "";
+      left.appendChild(document.createTextNode(` · ${String(ev.task_id || "")}${branchTxt}`));
+      const right = document.createElement("span");
+      right.className = "meta mono";
+      right.textContent = fmtAxisTime(Number(ev.ts_ms || serverNow()), 60000);
+      row.appendChild(left);
+      row.appendChild(right);
+      box.appendChild(row);
+    }
+  }
+
+  function scheduleRender() {
+    if (!liveTabActive || document.hidden || rafPending) return;
+    rafPending = true;
+    requestAnimationFrame(() => {
+      rafPending = false;
+      if (!liveTabActive || document.hidden) return;
+      renderLiveCanvas();
+      updateRateKpis();
+    });
+  }
+
+  function renderLiveCanvas() {
+    const canvas = $("liveCanvas");
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const W = Math.max(300, Math.round(rect.width || 720));
+    const H = 320;
+    const dpr = window.devicePixelRatio || 1;
+    if (canvas.width !== Math.round(W * dpr) || canvas.height !== Math.round(H * dpr)) {
+      canvas.width = Math.round(W * dpr);
+      canvas.height = Math.round(H * dpr);
+    }
+    const ctx = canvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const styles = getComputedStyle(document.documentElement);
+    const bg = styles.getPropertyValue("--canvas-bg").trim() || "#070d19";
+    const grid = styles.getPropertyValue("--grid-line").trim() || "#1e293b";
+    const muted = styles.getPropertyValue("--muted").trim() || "#94a3b8";
+    const accent = styles.getPropertyValue("--accent").trim() || "#38bdf8";
+    const danger = styles.getPropertyValue("--danger").trim() || "#f87171";
+    const warn = styles.getPropertyValue("--warn").trim() || "#fbbf24";
+
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, W, H);
+
+    const padL = 56, padR = 16, padT = 18;
+    const ribbonH = 34, ribbonGap = 12, padB = 26;
+    const chartH = H - padT - ribbonH - ribbonGap - padB;
+    const plotW = Math.max(40, W - padL - padR);
+    const span = Math.max(MIN_SPAN_MS, tEnd - tStart);
+    const sx = ts => padL + ((ts - tStart) / span) * plotW;
+
+    const pts = (liveState === "LIVE_ATTACHED" ? liveRing : historyPoints)
+      .filter(p => p.t >= tStart - span * 0.05 && p.t <= tEnd + span * 0.05);
+    const maxSpend = Math.max(10, ...pts.map(p => p.spend || 0));
+
+    // Horizontal grid & Y labels
+    ctx.strokeStyle = grid;
+    ctx.lineWidth = 1;
+    ctx.font = "600 10px -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.fillStyle = muted;
+    ctx.textAlign = "right";
+    ctx.textBaseline = "middle";
+    for (let i = 0; i <= 4; i++) {
+      const frac = i / 4;
+      const y = padT + chartH * (1 - frac);
+      ctx.beginPath();
+      ctx.moveTo(padL, y);
+      ctx.lineTo(W - padR, y);
+      ctx.stroke();
+      const v = maxSpend * frac;
+      const lblY = v >= 1000 ? (v / 1000).toFixed(1) + "k" : Math.round(v).toString();
+      ctx.fillText(lblY, padL - 7, y);
+    }
+
+    // Bars (rolling spend with stress/FX emphasis)
+    plottedBars = [];
+    const approxBarW = pts.length > 1
+      ? Math.max(2, Math.min(28, (plotW / Math.max(12, pts.length)) * 0.78))
+      : 8;
+    for (const p of pts) {
+      const x = sx(p.t);
+      if (x < padL - approxBarW || x > W - padR + approxBarW) continue;
+      const bh = Math.max(1.5, ((p.spend || 0) / maxSpend) * (chartH - 4));
+      const y = padT + chartH - bh;
+      const fill = p.stress > 0 ? danger : (p.fx > 0 ? warn : accent);
+      ctx.fillStyle = fill;
+      ctx.globalAlpha = 0.82;
+      ctx.fillRect(x - approxBarW / 2, y, approxBarW, bh);
+      ctx.globalAlpha = 1;
+      plottedBars.push({ x, y, w: approxBarW, h: bh, p });
+    }
+
+    // Alert vertical markers
+    for (const m of alertMarkers) {
+      if (m.t < tStart || m.t > tEnd) continue;
+      const mx = sx(m.t);
+      ctx.save();
+      ctx.strokeStyle = danger;
+      ctx.setLineDash([3, 3]);
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(mx, padT);
+      ctx.lineTo(mx, padT + chartH);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = danger;
+      ctx.beginPath();
+      ctx.moveTo(mx, padT + 2);
+      ctx.lineTo(mx + 5, padT + 7);
+      ctx.lineTo(mx, padT + 12);
+      ctx.lineTo(mx - 5, padT + 7);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // Stacked 6-segment share ribbon
+    const ribbonY = padT + chartH + ribbonGap;
+    ctx.strokeStyle = grid;
+    ctx.strokeRect(padL, ribbonY, plotW, ribbonH);
+    const segKeys = (DATA.axes && DATA.axes.customer_segment) || [];
+    const ribbonSamples = segmentRibbon.length
+      ? segmentRibbon
+      : (latestSnapshot && latestSnapshot.segment_counts ? [{ t: tEnd, counts: latestSnapshot.segment_counts }] : []);
+    if (ribbonSamples.length && segKeys.length) {
+      const cols = Math.min(48, Math.max(1, ribbonSamples.length));
+      const sliceW = plotW / cols;
+      for (let i = 0; i < cols; i++) {
+        const sample = ribbonSamples[Math.floor((i / cols) * ribbonSamples.length)];
+        const counts = sample.counts || {};
+        const tot = Math.max(1, segKeys.reduce((s, k) => s + Number(counts[k] || 0), 0));
+        let cy = ribbonY;
+        for (const k of segKeys) {
+          const sh = (Number(counts[k] || 0) / tot) * ribbonH;
+          if (sh <= 0.2) continue;
+          ctx.fillStyle = colOf(k);
+          ctx.fillRect(padL + i * sliceW, cy, Math.ceil(sliceW), sh);
+          cy += sh;
+        }
+      }
+    } else {
+      ctx.fillStyle = muted;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText("Segment-share ribbon hydrates on first portfolio snapshot", padL + plotW / 2, ribbonY + ribbonH / 2);
+    }
+
+    // X-axis time ticks
+    ctx.fillStyle = muted;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "alphabetic";
+    const nTicks = Math.max(3, Math.min(7, Math.floor(plotW / 115)));
+    for (let i = 0; i <= nTicks; i++) {
+      const frac = i / nTicks;
+      const x = padL + frac * plotW;
+      const ts = tStart + frac * span;
+      ctx.fillText(fmtAxisTime(ts, span), x, H - 7);
+    }
+  }
+
+  function ensureEventSource() {
+    if (eventSource && eventSource.readyState !== EventSource.CLOSED) return;
+    eventSource = new EventSource("/api/stream?dim=ALL");
+
+    eventSource.addEventListener("hello", e => {
+      try {
+        const msg = JSON.parse(e.data);
+        syncClock(msg.server_ts_ms);
+        if (msg.scenario) updateScenarioDisplay(msg.scenario);
+        if (typeof msg.watermark_seq_id === "number") {
+          watermarkSeqId = Math.max(watermarkSeqId, msg.watermark_seq_id);
+          updateWatermarkDisplay();
+        }
+        if (liveState === "RECONNECTING") {
+          if (isAtLiveEdge(tStart, tEnd, serverNow())) {
+            attachLiveWithHandoff();
+          } else {
+            setLiveState("HISTORICAL_DETACHED");
+          }
+        }
+      } catch (_) {}
+    });
+
+    eventSource.addEventListener("tick", e => {
+      try {
+        const msg = JSON.parse(e.data);
+        const seq = Number(msg.seq_id || 0);
+        const ev = msg.event;
+        if (!ev) return;
+        if (handoffPending) {
+          sseBuffer.push({ seq_id: seq, event: ev });
+          if (sseBuffer.length > RING_BUFFER_MAX * 2) sseBuffer.shift();
+          return;
+        }
+        if (seq > 0 && seq <= watermarkSeqId) return;
+        if (seq > watermarkSeqId) {
+          watermarkSeqId = seq;
+          updateWatermarkDisplay();
+        }
+        if (liveState === "LIVE_ATTACHED") {
+          foldTickIntoRing(ev);
+          const span = tEnd - tStart;
+          tEnd = Math.max(tEnd, serverNow());
+          tStart = tEnd - span;
+          prependTickerRow(ev);
+          scheduleRender();
+        } else if (liveState === "HISTORICAL_DETACHED") {
+          unseenLiveCount += 1;
+          updateJumpBadge();
+          prependTickerRow(ev);
+        }
+      } catch (_) {}
+    });
+
+    eventSource.addEventListener("model_snapshot", e => {
+      try { applyPortfolioSnapshot(JSON.parse(e.data)); } catch (_) {}
+    });
+
+    eventSource.addEventListener("alert", e => {
+      try { addAlertCase(JSON.parse(e.data)); } catch (_) {}
+    });
+
+    eventSource.addEventListener("bpmn_state", e => {
+      try { applyBpmnState(JSON.parse(e.data)); } catch (_) {}
+    });
+
+    eventSource.addEventListener("resync", e => {
+      try {
+        const msg = JSON.parse(e.data);
+        syncClock(msg.server_ts_ms);
+        historyCache.clear();
+        if (isAtLiveEdge(tStart, tEnd, serverNow())) {
+          attachLiveWithHandoff();
+        } else {
+          scheduleHistoryFetch();
+        }
+      } catch (_) {}
+    });
+
+    eventSource.onerror = () => {
+      if (liveEnabled) setLiveState("RECONNECTING");
+    };
+  }
+
+  function attachLiveWithHandoff() {
+    ensureEventSource();
+    handoffPending = true;
+    sseBuffer = [];
+    if (seriesAbortCtrl) seriesAbortCtrl.abort();
+    seriesAbortCtrl = new AbortController();
+    const now = serverNow();
+    const span = Math.min(LIVE_EDGE_MAX_SPAN_MS, Math.max(MIN_SPAN_MS, tEnd - tStart));
+    tEnd = now;
+    tStart = now - span;
+    syncZoomControls();
+
+    const url = `/api/series?from=${Math.floor(tStart)}&to=${Math.floor(tEnd)}&bucket=auto&dim=ALL&max_points=300`;
+    fetch(url, { cache: "no-store", signal: seriesAbortCtrl.signal })
+      .then(r => (r.ok ? r.json() : null))
+      .then(data => {
+        if (!data) {
+          handoffPending = false;
+          return;
+        }
+        syncClock(data.server_ts_ms);
+        activeResolution = data.resolution || "1s";
+        const wm = Number(data.watermark_seq_id || 0);
+        watermarkSeqId = Math.max(watermarkSeqId, wm);
+        updateWatermarkDisplay();
+        replaceRingFromPoints(data.points || []);
+
+        // Gapless handoff: drop buffered SSE ticks <= watermark_seq_id, apply > watermark_seq_id
+        for (const item of sseBuffer) {
+          if (item.seq_id > watermarkSeqId) {
+            watermarkSeqId = item.seq_id;
+            foldTickIntoRing(item.event);
+            prependTickerRow(item.event);
+          }
+        }
+        sseBuffer = [];
+        handoffPending = false;
+        unseenLiveCount = 0;
+        updateWatermarkDisplay();
+        updateJumpBadge();
+        if (isAtLiveEdge(tStart, tEnd, serverNow())) {
+          setLiveState("LIVE_ATTACHED");
+        }
+        syncZoomControls();
+        scheduleRender();
+      })
+      .catch(err => {
+        handoffPending = false;
+        if (!err || err.name !== "AbortError") setLiveState("RECONNECTING");
+      });
+  }
+
+  function fetchHistorySeries() {
+    const span = tEnd - tStart;
+    const quantStep = Math.max(1000, Math.round(span / 40));
+    const qFrom = Math.floor(tStart / quantStep) * quantStep;
+    const qTo = Math.ceil(tEnd / quantStep) * quantStep;
+    const cacheKey = `${quantStep}:${qFrom}:${qTo}`;
+    const cached = lruGet(cacheKey);
+    if (cached) {
+      historyPoints = cached.points || [];
+      activeResolution = cached.resolution || "auto";
+      syncZoomControls();
+      scheduleRender();
+      return;
+    }
+    if (seriesAbortCtrl) seriesAbortCtrl.abort();
+    seriesAbortCtrl = new AbortController();
+    const url = `/api/series?from=${Math.floor(tStart)}&to=${Math.floor(tEnd)}&bucket=auto&dim=ALL&max_points=300`;
+    fetch(url, { cache: "no-store", signal: seriesAbortCtrl.signal })
+      .then(r => (r.ok ? r.json() : null))
+      .then(data => {
+        if (!data) return;
+        syncClock(data.server_ts_ms);
+        activeResolution = data.resolution || "auto";
+        historyPoints = data.points || [];
+        lruSet(cacheKey, data);
+        syncZoomControls();
+        scheduleRender();
+      })
+      .catch(() => {});
+  }
+
+  function scheduleHistoryFetch() {
+    clearTimeout(seriesDebounceTimer);
+    seriesDebounceTimer = setTimeout(fetchHistorySeries, SERIES_DEBOUNCE_MS);
+  }
+
+  function onDomainChanged(nextStart, nextEnd) {
+    const [s, e] = clampDomain(nextStart, nextEnd);
+    tStart = s;
+    tEnd = e;
+    syncZoomControls();
+    const atEdge = isAtLiveEdge(tStart, tEnd, serverNow());
+    if (atEdge) {
+      if (liveState !== "LIVE_ATTACHED") {
+        attachLiveWithHandoff();
+      } else {
+        scheduleRender();
+      }
+    } else {
+      if (liveState !== "HISTORICAL_DETACHED") {
+        setLiveState("HISTORICAL_DETACHED");
+        updateJumpBadge();
+      }
+      scheduleHistoryFetch();
+      scheduleRender();
+    }
+  }
+
+  function jumpToLive(spanMs) {
+    const span = Math.max(MIN_SPAN_MS, Math.min(LIVE_EDGE_MAX_SPAN_MS, spanMs || 60000));
+    const now = serverNow();
+    tEnd = now;
+    tStart = now - span;
+    unseenLiveCount = 0;
+    updateJumpBadge();
+    attachLiveWithHandoff();
+  }
+
+  function bootstrapLiveSession() {
+    if (liveBootstrapped) return;
+    liveBootstrapped = true;
+    fetch("/api/snapshot", { cache: "no-store" })
+      .then(r => (r.ok ? r.json() : null))
+      .then(data => {
+        if (!data) return;
+        syncClock(data.server_ts_ms);
+        if (data.scenario) updateScenarioDisplay(data.scenario);
+        if (typeof data.watermark_seq_id === "number") {
+          watermarkSeqId = Math.max(watermarkSeqId, data.watermark_seq_id);
+          updateWatermarkDisplay();
+        }
+        if (data.snapshot) applyPortfolioSnapshot(data.snapshot);
+        if (Array.isArray(data.alerts)) {
+          data.alerts.slice().reverse().forEach(addAlertCase);
+        }
+        if (Array.isArray(data.bpmn_trace)) {
+          data.bpmn_trace.forEach(applyBpmnState);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        jumpToLive(60000);
+      });
+  }
+
+  function bindLiveInteractions() {
+    // Preset pills
+    document.querySelectorAll("#livePresetGroup .preset-btn").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const span = Number(btn.dataset.livePreset || 60000);
+        const now = serverNow();
+        if (btn.dataset.liveEdge) {
+          jumpToLive(span);
+        } else {
+          onDomainChanged(now - span, now);
+        }
+      });
+    });
+
+    // Log-scale zoom slider
+    const slider = $("liveZoomSlider");
+    if (slider) {
+      slider.addEventListener("input", () => {
+        const newSpan = sliderToSpan(slider.value);
+        const anchorEnd = isAtLiveEdge(tStart, tEnd, serverNow()) ? serverNow() : tEnd;
+        onDomainChanged(anchorEnd - newSpan, anchorEnd);
+      });
+    }
+
+    // Jump to Live button
+    const jumpBtn = $("jumpToLiveBtn");
+    if (jumpBtn) jumpBtn.addEventListener("click", () => jumpToLive(60000));
+
+    // Canvas wheel zoom, drag pan, 2-finger pointer pinch, hover tooltip
+    const canvas = $("liveCanvas");
+    const tip = $("liveTip");
+    if (canvas) {
+      const padL = 56, padR = 16;
+
+      canvas.addEventListener("wheel", e => {
+        e.preventDefault();
+        const rect = canvas.getBoundingClientRect();
+        const plotW = Math.max(40, rect.width - padL - padR);
+        const u = Math.max(0, Math.min(1, (e.clientX - rect.left - padL) / plotW));
+        const span = tEnd - tStart;
+        const tAnchor = tStart + u * span;
+        const k = Math.exp(e.deltaY * 0.0015);
+        const newSpan = Math.max(MIN_SPAN_MS, Math.min(MAX_SPAN_MS, span * k));
+        onDomainChanged(tAnchor - u * newSpan, tAnchor + (1 - u) * newSpan);
+      }, { passive: false });
+
+      const activePointers = new Map();
+      let dragStartX = 0, dragStartT0 = 0, dragStartT1 = 0;
+      let pinchStartDist = 0, pinchStartSpan = 0, pinchAnchorT = 0, pinchAnchorU = 0.5;
+
+      canvas.addEventListener("pointerdown", e => {
+        canvas.setPointerCapture(e.pointerId);
+        activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        if (activePointers.size === 1) {
+          canvas.classList.add("dragging");
+          dragStartX = e.clientX;
+          dragStartT0 = tStart;
+          dragStartT1 = tEnd;
+        } else if (activePointers.size === 2) {
+          const pts = Array.from(activePointers.values());
+          pinchStartDist = Math.max(10, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
+          pinchStartSpan = tEnd - tStart;
+          const rect = canvas.getBoundingClientRect();
+          const plotW = Math.max(40, rect.width - padL - padR);
+          const midX = (pts[0].x + pts[1].x) / 2;
+          pinchAnchorU = Math.max(0, Math.min(1, (midX - rect.left - padL) / plotW));
+          pinchAnchorT = tStart + pinchAnchorU * pinchStartSpan;
+        }
+      });
+
+      canvas.addEventListener("pointermove", e => {
+        if (activePointers.has(e.pointerId)) {
+          activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+          const rect = canvas.getBoundingClientRect();
+          const plotW = Math.max(40, rect.width - padL - padR);
+          if (activePointers.size === 2 && pinchStartDist > 0) {
+            const pts = Array.from(activePointers.values());
+            const dist = Math.max(10, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
+            const newSpan = Math.max(MIN_SPAN_MS, Math.min(MAX_SPAN_MS, pinchStartSpan * (pinchStartDist / dist)));
+            onDomainChanged(pinchAnchorT - pinchAnchorU * newSpan, pinchAnchorT + (1 - pinchAnchorU) * newSpan);
+            return;
+          }
+          if (activePointers.size === 1) {
+            const dx = e.clientX - dragStartX;
+            const dt = -(dx / plotW) * (dragStartT1 - dragStartT0);
+            onDomainChanged(dragStartT0 + dt, dragStartT1 + dt);
+            return;
+          }
+        }
+        // Hover tooltip
+        if (!tip) return;
+        const rect = canvas.getBoundingClientRect();
+        const mx = e.clientX - rect.left;
+        let best = null, bestDx = 18;
+        for (const bar of plottedBars) {
+          const dx = Math.abs(bar.x - mx);
+          if (dx < bestDx) { bestDx = dx; best = bar; }
+        }
+        if (!best) {
+          tip.style.display = "none";
+          return;
+        }
+        const p = best.p;
+        tip.textContent = "";
+        const h1 = document.createElement("div");
+        h1.className = "mono";
+        h1.style.color = "var(--accent)";
+        h1.style.fontWeight = "700";
+        h1.textContent = `${fmtAxisTime(p.t, tEnd - tStart)} (${activeResolution})`;
+        const h2 = document.createElement("div");
+        h2.textContent = `Txns: ${p.n} · Spend: ${fmtChf(p.spend)}`;
+        const h3 = document.createElement("div");
+        h3.style.color = "var(--muted)";
+        h3.textContent = `FX: ${p.fx} · Stress: ${p.stress} · Rev: ${fmtChf(p.rev)}`;
+        tip.appendChild(h1);
+        tip.appendChild(h2);
+        tip.appendChild(h3);
+        const nearAlert = alertMarkers.find(m => Math.abs(m.t - p.t) <= Math.max(2000, (tEnd - tStart) * 0.02));
+        if (nearAlert) {
+          const h4 = document.createElement("div");
+          h4.style.color = "var(--danger)";
+          h4.style.marginTop = "4px";
+          h4.textContent = `Alert: ${nearAlert.alert_type} (${nearAlert.severity}) · ${nearAlert.account_id}`;
+          tip.appendChild(h4);
+        }
+        tip.style.display = "block";
+        tip.style.left = Math.min(rect.width - 250, Math.max(8, mx + 14)) + "px";
+        tip.style.top = Math.max(8, (e.clientY - rect.top) - 24) + "px";
+      });
+
+      const releasePointer = e => {
+        activePointers.delete(e.pointerId);
+        if (activePointers.size === 0) canvas.classList.remove("dragging");
+      };
+      canvas.addEventListener("pointerup", releasePointer);
+      canvas.addEventListener("pointercancel", releasePointer);
+      canvas.addEventListener("mouseleave", () => { if (tip) tip.style.display = "none"; });
+    }
+
+    // Ticker pause on hover
+    const tickerEl = $("liveTickerList");
+    const pauseBadge = $("liveTickerPauseBadge");
+    if (tickerEl) {
+      tickerEl.addEventListener("mouseenter", () => {
+        tickerHoverPaused = true;
+        if (pauseBadge) pauseBadge.style.display = "inline-block";
+      });
+      tickerEl.addEventListener("mouseleave", () => {
+        tickerHoverPaused = false;
+        if (pauseBadge) pauseBadge.style.display = "none";
+        renderTickerDom();
+      });
+    }
+
+    // Presenter controls (sessionStorage ONLY — never persistent storage or URL params)
+    const lockBtn = $("liveLockBtn");
+    const bar = $("presenterBar");
+    const tokInput = $("liveAdminToken");
+    const statusEl = $("liveControlStatus");
+
+    const setCtrlStatus = (msg, isErr) => {
+      if (!statusEl) return;
+      statusEl.textContent = msg;
+      statusEl.style.color = isErr ? "var(--danger)" : "var(--ok)";
+    };
+
+    const getAdminToken = () => {
+      try { return sessionStorage.getItem(ADMIN_TOKEN_KEY) || ""; } catch (_) { return ""; }
+    };
+
+    if (lockBtn && bar) {
+      lockBtn.addEventListener("click", () => {
+        const nextHidden = !bar.hidden;
+        bar.hidden = nextHidden;
+        lockBtn.setAttribute("aria-expanded", String(!nextHidden));
+        if (!nextHidden && tokInput && getAdminToken()) {
+          tokInput.value = getAdminToken();
+        }
+      });
+    }
+
+    const saveBtn = $("liveSaveTokenBtn");
+    if (saveBtn && tokInput) {
+      saveBtn.addEventListener("click", () => {
+        const v = tokInput.value.trim();
+        if (!v) { setCtrlStatus("Enter admin token first", true); return; }
+        try { sessionStorage.setItem(ADMIN_TOKEN_KEY, v); } catch (_) {}
+        setCtrlStatus("Unlocked (sessionStorage)", false);
+      });
+    }
+
+    const clearBtn = $("liveClearTokenBtn");
+    if (clearBtn && tokInput) {
+      clearBtn.addEventListener("click", () => {
+        tokInput.value = "";
+        try { sessionStorage.removeItem(ADMIN_TOKEN_KEY); } catch (_) {}
+        setCtrlStatus("Locked (token cleared)", false);
+      });
+    }
+
+    const switchBtn = $("liveSwitchScenarioBtn");
+    if (switchBtn) {
+      switchBtn.addEventListener("click", () => {
+        const tok = getAdminToken() || (tokInput ? tokInput.value.trim() : "");
+        const sel = $("liveScenarioSelect");
+        const sc = sel ? sel.value : currentScenario;
+        if (!tok) { setCtrlStatus("Admin token required", true); return; }
+        if (!ALLOWED_SCENARIOS.includes(sc)) { setCtrlStatus("Invalid scenario", true); return; }
+        fetch("/api/control/scenario", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Admin-Token": tok },
+          body: JSON.stringify({ scenario: sc })
+        })
+          .then(r => {
+            if (!r.ok) throw new Error("HTTP " + r.status);
+            updateScenarioDisplay(sc);
+            setCtrlStatus("Switched scenario to " + sc, false);
+          })
+          .catch(err => setCtrlStatus("Scenario switch failed: " + err.message, true));
+      });
+    }
+
+    const trigBtn = $("liveTriggerBpmnBtn");
+    if (trigBtn) {
+      trigBtn.addEventListener("click", () => {
+        const tok = getAdminToken() || (tokInput ? tokInput.value.trim() : "");
+        if (!tok) { setCtrlStatus("Admin token required", true); return; }
+        fetch("/api/control/bpmn/trigger", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Admin-Token": tok },
+          body: JSON.stringify({ trigger: "manual", scenario: currentScenario })
+        })
+          .then(r => {
+            if (!r.ok) throw new Error("HTTP " + r.status);
+            setCtrlStatus("BPMN run triggered", false);
+          })
+          .catch(err => setCtrlStatus("BPMN trigger failed: " + err.message, true));
+      });
+    }
+
+    // Visibility, theme, resize, print hooks
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden && liveTabActive) scheduleRender();
+    });
+    window.addEventListener("resize", () => {
+      if (liveTabActive) scheduleRender();
+    });
+    window.addEventListener("beforeprint", () => {
+      if (liveEnabled) renderLiveCanvas();
+    });
+    new MutationObserver(() => {
+      if (liveTabActive) scheduleRender();
+    }).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+  }
+
+  function enableLiveTab() {
+    if (liveEnabled) return;
+    liveEnabled = true;
+    const tabBtn = $("tab-live");
+    if (tabBtn) tabBtn.hidden = false;
+    const dot = $("liveTabDot");
+    if (dot) dot.className = "live-dot";
+    const panel = $("panel-live");
+    if (panel) panel.classList.add("live-enabled");
+    bindLiveInteractions();
+  }
+
+  window.__onLiveTabToggle = function onLiveTabToggle(isLive) {
+    liveTabActive = !!isLive;
+    if (liveTabActive && liveEnabled) {
+      bootstrapLiveSession();
+      scheduleRender();
+    }
+  };
+
+  // Offline-safe boot probe: silent no-op on file:// or unreachable API
+  if (location.protocol !== "file:") {
+    try {
+      const opts = {
+        cache: "no-store",
+        signal: (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function")
+          ? AbortSignal.timeout(1500)
+          : undefined
+      };
+      fetch("/api/health", opts)
+        .then(r => { if (r && r.ok) enableLiveTab(); })
+        .catch(() => {});
+    } catch (_) {}
+  }
+})();
+"""
+        .replace("__ALLOWED_SCENARIOS__", scenarios_json)
+        .replace("__BPMN_NODES__", bpmn_nodes_json)
+    )

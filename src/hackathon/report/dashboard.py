@@ -21,6 +21,12 @@ from hackathon.model.classifier import (
     ClassificationResult,
     CustomerClassifier,
 )
+from hackathon.report.live_ui import (
+    render_live_css,
+    render_live_js,
+    render_live_panel_html,
+    render_live_tab_button,
+)
 
 SEGMENT_DESCRIPTIONS: dict[str, str] = {
     "HIGH_VALUE_HIGH_ENGAGEMENT": "High net spend, frequent activity, and a stable multi-category relationship.",
@@ -425,7 +431,14 @@ def render_dashboard_html(
     )
     safe_title = html_lib.escape(title)
 
-    return _HTML_TEMPLATE.replace("__TITLE__", safe_title).replace("__PAYLOAD_JSON__", json_blob)
+    return (
+        _HTML_TEMPLATE.replace("__TITLE__", safe_title)
+        .replace("__PAYLOAD_JSON__", json_blob)
+        .replace("__LIVE_CSS__", render_live_css())
+        .replace("__LIVE_TAB_BTN__", render_live_tab_button())
+        .replace("__LIVE_PANEL_HTML__", render_live_panel_html())
+        .replace("__LIVE_JS__", render_live_js())
+    )
 
 
 def build_multi_dataset_dashboard(
@@ -788,6 +801,7 @@ tr:hover td { background: rgba(56,189,248,.06); }
   thead { display: table-header-group; }
   tr { break-inside: avoid; }
 }
+__LIVE_CSS__
 </style>
 </head>
 <body>
@@ -810,6 +824,7 @@ tr:hover td { background: rgba(56,189,248,.06); }
     <button class="tab-btn active" id="tab-overview" data-tab="overview">1 · Overview</button>
     <button class="tab-btn" id="tab-customers" data-tab="customers">2 · Customer Lookup</button>
     <button class="tab-btn" id="tab-technical" data-tab="technical">3 · Technical Proof</button>
+    __LIVE_TAB_BTN__
   </div>
   <div class="ds-selector">
     <label for="dsSelect">Dataset:</label>
@@ -1017,6 +1032,7 @@ tr:hover td { background: rgba(56,189,248,.06); }
       <div class="hm-wrap"><table id="benchmarkTable"></table></div>
     </section>
   </div>
+__LIVE_PANEL_HTML__
 </main>
 
 <script>
@@ -1137,6 +1153,7 @@ function setTab(name) {
   document.querySelectorAll(".tab-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === name));
   document.querySelectorAll(".tab-panel").forEach(p => p.classList.toggle("active", p.id === "panel-" + name));
   if (name === "technical") requestAnimationFrame(renderPCA);
+  if (typeof window.__onLiveTabToggle === "function") window.__onLiveTabToggle(name === "live");
 }
 
 function switchDataset(name) {
@@ -2168,6 +2185,7 @@ function renderAll() {
 
 initControls();
 renderAll();
+__LIVE_JS__
 </script>
 </body>
 </html>

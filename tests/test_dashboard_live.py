@@ -1,0 +1,250 @@
+from __future__ import annotations
+
+import re
+import shutil
+import subprocess
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+import pytest
+
+from hackathon.contract import load_dataset
+from hackathon.live_contracts import ALLOWED_SCENARIOS
+from hackathon.model import CustomerClassifier
+from hackathon.report import build_multi_dataset_dashboard, render_dashboard_html
+from hackathon.report.live_ui import (
+    BPMN_NODE_IDS,
+    HISTORY_LRU_MAX,
+    LIVE_EDGE_MAX_LAG_MS,
+    LIVE_EDGE_MAX_SPAN_MS,
+    LIVE_STATES,
+    MAX_SPAN_MS,
+    MIN_SPAN_MS,
+    RING_BUFFER_MAX,
+    SERIES_DEBOUNCE_MS,
+    TICKER_MAX_ROWS,
+)
+from hackathon.synth.generate import generate_dataset
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+BPMN_PATH = REPO_ROOT / "workflows" / "portfolio_monitor.bpmn20.xml"
+BPMN_NS = {"bpmn": "http://www.omg.org/spec/BPMN/20100524/MODEL"}
+
+EXPECTED_BPMN_NODES = (
+    "startMonitor",
+    "gather_window",
+    "validate_and_drift",
+    "reclassify_portfolio",
+    "alert_or_drift_gate",
+    "publish_snapshot",
+    "triage_alerts",
+    "endNormal",
+    "endAlert",
+)
+
+
+@pytest.fixture(scope="module")
+def rendered_html(tmp_path_factory: pytest.TempPathFactory) -> str:
+    ds_dir = tmp_path_factory.mktemp("live_ui_ds")
+    generate_dataset(customers_n=40, months=12, end_ym="2026-11", seed=61, out_dir=ds_dir)
+    bundle = load_dataset(ds_dir)
+    result = CustomerClassifier(seed=61).fit_predict(bundle)
+    return render_dashboard_html(datasets={"baseline": (bundle, result)})
+
+
+def test_live_tab_hidden_by_default_and_tabs_1_to_3_intact(rendered_html: str) -> None:
+    # Tabs 1-3 untouched
+    assert 'id="tab-overview"' in rendered_html
+    assert 'id="tab-customers"' in rendered_html
+    assert 'id="tab-technical"' in rendered_html
+    assert 'id="panel-overview"' in rendered_html
+    assert 'id="panel-customers"' in rendered_html
+    assert 'id="panel-technical"' in rendered_html
+
+    # Tab 4 exists and MUST have hidden attribute by default for offline zero-break fallback
+    tab_btn_match = re.search(
+        r'<button[^>]*\bid="tab-live"[^>]*>', rendered_html
+    )
+    assert tab_btn_match is not None, "Missing #tab-live button"
+    tag = tab_btn_match.group(0)
+    assert 'class="tab-btn"' in tag
+    assert 'data-tab="live"' in tag
+    assert re.search(r"\bhidden\b", tag) is not None, "#tab-live must have hidden attribute"
+    assert "4 · Live Monitor" in rendered_html
+    assert 'id="panel-live"' in rendered_html
+
+
+def test_build_multi_dataset_dashboard_embeds_hidden_live_tab(tmp_path: Path) -> None:
+    ds_dir = tmp_path / "base"
+    out_html = tmp_path / "site.html"
+    generate_dataset(customers_n=35, months=6, end_ym="2026-11", seed=73, out_dir=ds_dir)
+    info = build_multi_dataset_dashboard(
+        sources={"Baseline": ds_dir},
+        out_html=out_html,
+        include_benchmark=False,
+        seed=73,
+    )
+    assert info["datasets"] == ["Baseline"]
+    html = out_html.read_text(encoding="utf-8")
+    assert 'id="tab-live"' in html
+    assert 'data-tab="live"' in html
+    assert 'id="panel-live"' in html
+
+
+def test_boot_probe_and_wire_protocol_endpoints(rendered_html: str) -> None:
+    # Offline file:// guard + /api/health boot probe with 1500ms timeout
+    assert 'location.protocol !== "file:"' in rendered_html
+    assert "/api/health" in rendered_html
+    assert "AbortSignal.timeout(1500)" in rendered_html
+
+    # Core API + SSE endpoints
+    assert "/api/snapshot" in rendered_html
+    assert "/api/series" in rendered_html
+    assert "/api/stream?dim=ALL" in rendered_html
+    assert "EventSource" in rendered_html
+    assert "/api/control/scenario" in rendered_html
+    assert "/api/control/bpmn/trigger" in rendered_html
+    assert "X-Admin-Token" in rendered_html
+
+    # Named SSE events
+    for ev_name in ("hello", "tick", "model_snapshot", "alert", "bpmn_state", "resync"):
+        assert f'"{ev_name}"' in rendered_html, f"Missing SSE listener for {ev_name}"
+
+
+def test_semantic_zoom_controls_canvas_and_presets(rendered_html: str) -> None:
+    # HiDPI canvas
+    assert 'id="liveCanvas"' in rendered_html
+    assert "devicePixelRatio" in rendered_html
+
+    # Presets: LIVE 60s, 15m, 6h, 7d, 12m
+    for preset in ("LIVE 60s", "15m", "6h", "7d", "12m"):
+        assert preset in rendered_html, f"Missing zoom preset pill: {preset}"
+
+    # Log-scale zoom slider min=0 max=1000
+    slider_match = re.search(
+        r'<input[^>]*\bid="liveZoomSlider"[^>]*>', rendered_html
+    )
+    assert slider_match is not None, "Missing #liveZoomSlider"
+    slider_tag = slider_match.group(0)
+    assert 'type="range"' in slider_tag
+    assert 'min="0"' in slider_tag
+    assert 'max="1000"' in slider_tag
+
+    # Jump to Live badge button
+    assert "Jump to Live" in rendered_html
+
+    # Domain bounds (10s to 12m), cursor-anchored wheel zoom, pinch zoom, clock offset
+    assert "10000" in rendered_html or "10_000" in rendered_html
+    assert "0.0015" in rendered_html
+    assert "pointerdown" in rendered_html
+    assert "clockOffset" in rendered_html
+
+
+def test_zoom_to_live_state_machine_watermark_and_backpressure(rendered_html: str) -> None:
+    # Exact 4 state machine states
+    for state in ("OFFLINE", "LIVE_ATTACHED", "HISTORICAL_DETACHED", "RECONNECTING"):
+        assert f'"{state}"' in rendered_html, f"Missing live state: {state}"
+
+    # Live-edge criteria: span <= 120_000 and serverNow - tEnd <= 3_000
+    assert "120000" in rendered_html or "120_000" in rendered_html
+    assert "3000" in rendered_html or "3_000" in rendered_html
+
+    # Gapless watermark_seq_id handoff
+    assert "watermark_seq_id" in rendered_html
+    assert "seq_id" in rendered_html
+
+    # Debounce 120ms + AbortController
+    assert "AbortController" in rendered_html
+    assert "120" in rendered_html
+
+    # Backpressure constants: ring buffer 600, ticker cap 30, LRU 16, rAF coalescing + document.hidden
+    assert "RING_BUFFER_MAX = 600" in rendered_html
+    assert "TICKER_MAX_ROWS = 30" in rendered_html
+    assert "HISTORY_LRU_MAX = 16" in rendered_html
+    assert "document.hidden" in rendered_html
+    assert "requestAnimationFrame" in rendered_html
+
+
+def test_bpmn_svg_nodes_match_flowable_xml_verbatim(rendered_html: str) -> None:
+    # Parse authoritative BPMN 2.0 XML and verify exact alignment
+    root = ET.fromstring(BPMN_PATH.read_text(encoding="utf-8"))
+    proc = root.find("bpmn:process", BPMN_NS)
+    assert proc is not None
+    assert proc.attrib["id"] == "portfolioMonitor"
+
+    xml_node_ids = []
+    for tag in ("startEvent", "serviceTask", "exclusiveGateway", "endEvent"):
+        for el in proc.findall(f"bpmn:{tag}", BPMN_NS):
+            xml_node_ids.append(el.attrib["id"])
+
+    assert set(xml_node_ids) == set(EXPECTED_BPMN_NODES)
+
+    for node_id in EXPECTED_BPMN_NODES:
+        assert f'id="{node_id}"' in rendered_html, (
+            f"BPMN SVG missing exact node id={node_id!r} from portfolio_monitor.bpmn20.xml"
+        )
+
+    # All 4 BPMN statuses and both branches handled
+    for status in ("STARTED", "COMPLETED", "GATEWAY_TAKEN", "FAILED"):
+        assert f'"{status}"' in rendered_html
+    assert '"normal"' in rendered_html
+    assert '"alert"' in rendered_html
+
+    # Allowlisted scenarios present for presenter controls
+    for sc in ALLOWED_SCENARIOS:
+        assert sc in rendered_html
+
+
+def test_security_csp_and_print_invariants(rendered_html: str) -> None:
+    # Zero localStorage usage (sessionStorage ONLY for admin token)
+    assert "localStorage" not in rendered_html
+    assert "sessionStorage" in rendered_html
+
+    # Zero eval or new Function
+    assert re.search(r"\beval\s*\(", rendered_html) is None
+    assert re.search(r"\bnew\s+Function\s*\(", rendered_html) is None
+
+    # Zero external http:// or https:// URLs in HTML/CSS/JS
+    assert "http://" not in rendered_html
+    assert "https://" not in rendered_html
+
+    # @media print hides live toolbars/controls cleanly
+    print_idx = rendered_html.find("@media print")
+    assert print_idx != -1
+    print_section = rendered_html[print_idx:]
+    assert ".live-toolbar" in print_section
+    assert ".presenter-bar" in print_section
+    assert "#panel-live:not(.live-enabled)" in print_section
+
+
+def test_live_ui_operational_constants_and_js_syntax(
+    rendered_html: str, tmp_path: Path
+) -> None:
+    assert BPMN_NODE_IDS == EXPECTED_BPMN_NODES
+    assert LIVE_STATES == ("OFFLINE", "LIVE_ATTACHED", "HISTORICAL_DETACHED", "RECONNECTING")
+    assert MIN_SPAN_MS == 10_000
+    assert MAX_SPAN_MS == 365 * 86_400_000
+    assert LIVE_EDGE_MAX_SPAN_MS == 120_000
+    assert LIVE_EDGE_MAX_LAG_MS == 3_000
+    assert SERIES_DEBOUNCE_MS == 120
+    assert RING_BUFFER_MAX == 600
+    assert TICKER_MAX_ROWS == 30
+    assert HISTORY_LRU_MAX == 16
+
+    m = re.search(r"<script>(.*)</script>", rendered_html, flags=re.DOTALL)
+    assert m is not None
+    script_src = m.group(1)
+    assert "textContent" in script_src
+
+    node_bin = shutil.which("node")
+    if node_bin is not None:
+        js_file = tmp_path / "dashboard_check.js"
+        js_file.write_text(script_src, encoding="utf-8")
+        proc = subprocess.run(
+            [node_bin, "--check", str(js_file)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"Emitted dashboard JS syntax error:\n{proc.stderr}"
+
