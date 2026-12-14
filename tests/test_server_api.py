@@ -1038,3 +1038,155 @@ def test_ingest_caps_unknown_bpmn_action_and_demo_lifecycle() -> None:
 
     asyncio.run(_run())
 
+
+# ---------------------------------------------------------------------------
+# 10. Review Fix Regressions (Backfill Isolation, Triage Actions, Cursor Ahead,
+#     Timestamp Bounds & Secret Repr Redaction)
+# ---------------------------------------------------------------------------
+
+
+def test_broadcast_false_backfill_does_not_leak_or_drop_sse_client() -> None:
+    async def _run() -> None:
+        cfg = _make_config(sse_queue_size=4, sse_keepalive_s=5.0)
+        async with _running_client(config=cfg) as (client, rt):
+            sub = rt.sse_hub.register(dim="ALL")
+            assert sub is not None
+            gen = rt.sse_hub.stream(sub)
+            assert "event: hello" in await asyncio.wait_for(gen.__anext__(), timeout=1.0)
+
+            # Ingest 20 (> sse_queue_size=4) backfill events with broadcast=false
+            backfill = [_make_event(i) for i in range(1, 21)]
+            rt.ingest_events(backfill, broadcast=False)
+            assert rt.store.current_watermark() == 20
+
+            # Now ingest 1 live event with broadcast=true -> client must get ONLY seq 21, no drop
+            live_ev = _make_event(21)
+            resp = await client.post(
+                "/api/ingest/events?broadcast=true",
+                headers={"X-Ingest-Token": INGEST_SECRET},
+                json={"events": [live_ev.to_dict()]},
+            )
+            assert resp.status_code == 200
+            assert resp.json()["watermark_seq_id"] == 21
+
+            frame = await asyncio.wait_for(gen.__anext__(), timeout=1.0)
+            assert "id: 21\nevent: tick\n" in frame
+            assert live_ev.event_id in frame
+            assert sub.dropped is False
+            assert sub.queue.empty()
+
+            await gen.aclose()
+
+    asyncio.run(_run())
+
+
+def test_reclassify_then_triage_persists_exact_bpmn_banking_actions() -> None:
+    import time
+
+    from hackathon.workflow import ALERT_ACTION_MAP
+
+    async def _run() -> None:
+        # Force skewed baseline + recent window timestamps so reclassify emits real alerts
+        async with _running_client() as (client, rt):
+            start_ms = int(time.time() * 1000) - 90 * 60_000
+            seed_evs = [
+                _make_event(
+                    i,
+                    ts_ms=start_ms + i * 60_000,
+                    account_id=f"ACC-{(i % 10) + 1:06d}",
+                    is_stress=(i % 3 == 0),
+                    amount_chf=120.0 + (i % 5) * 50.0,
+                )
+                for i in range(1, 61)
+            ]
+            rt.ingest_events(seed_evs, broadcast=False)
+            # Set skewed baseline so DRIFT_SPIKE (and/or account alerts) trigger on reclassify
+            rt.scorer.set_baseline_distribution({"TRAVEL_ORIENTED": 1.0})
+
+            headers = {"X-Internal-Bpmn-Token": BPMN_SECRET}
+            ctx = {"processInstanceId": "pi-triage-action-check", "scenario": "baseline", "trigger": "timer"}
+
+            rc = await client.post("/internal/bpmn/reclassify", headers=headers, json=ctx)
+            assert rc.status_code == 200
+            assert rc.json()["newAlertCount"] >= 1
+
+            # Alerts must NOT be persisted un-triaged before triage_alerts runs
+            assert rt.store.recent_alerts(limit=50) == []
+
+            tr = await client.post("/internal/bpmn/triage_alerts", headers=headers, json=ctx)
+            assert tr.status_code == 200
+            assert tr.json()["triagedCount"] >= 1
+
+            persisted = rt.store.recent_alerts(limit=50)
+            assert len(persisted) >= 1
+            for alert in persisted:
+                assert alert.recommended_action == ALERT_ACTION_MAP[alert.alert_type]
+
+    asyncio.run(_run())
+
+
+def test_last_event_id_ahead_of_watermark_emits_cursor_ahead_resync_and_streams_live() -> None:
+    async def _run() -> None:
+        async with _running_client() as (client, rt):
+            rt.ingest_events([_make_event(1), _make_event(2)], broadcast=False)
+            assert rt.store.current_watermark() == 2
+
+            app = rt._test_app  # type: ignore[attr-defined]
+            async with _open_asgi_sse(
+                app,
+                "/api/stream",
+                headers={"Last-Event-ID": "999"},
+            ) as (status, _hdrs, lines):
+                assert status == 200
+                frames = await _read_sse_events(lines, 2)
+                assert frames[0]["event"] == "hello"
+                assert frames[1]["event"] == "resync"
+                assert frames[1]["data"]["reason"] == "cursor_ahead"
+                assert frames[1]["data"]["watermark_seq_id"] == 2
+
+                # Live event seq 3 MUST now be delivered (not blackholed by cursor=999!)
+                ev3 = _make_event(3)
+                r = await client.post(
+                    "/api/ingest/events",
+                    headers={"X-Ingest-Token": INGEST_SECRET},
+                    json={"events": [ev3.to_dict()]},
+                )
+                assert r.status_code == 200
+                live = await _read_sse_events(lines, 1)
+                assert live[0]["event"] == "tick"
+                assert live[0]["id"] == "3"
+
+    asyncio.run(_run())
+
+
+def test_series_overflow_timestamp_returns_400_and_config_repr_redacts_secrets() -> None:
+    cfg = ServerConfig(
+        database_url="postgresql://user:supersecretdb@db:5432/app",
+        flowable_password="supersecretflowable",
+        ingest_token="supersecretingest",
+        admin_token="supersecretadmin",
+        internal_bpmn_token="supersecretbpmn",
+    )
+    rendered = repr(cfg)
+    for secret in (
+        "supersecretdb",
+        "supersecretflowable",
+        "supersecretingest",
+        "supersecretadmin",
+        "supersecretbpmn",
+    ):
+        assert secret not in rendered
+
+    async def _run() -> None:
+        async with _running_client() as (client, _rt):
+            huge_ts = 10**18
+            for q in (
+                f"/api/series?from={BASE_TS_MS}&to={huge_ts}&bucket=cycle",
+                f"/api/series?from={huge_ts}&to={huge_ts + 1000}&bucket=cycle",
+            ):
+                resp = await client.get(q)
+                assert resp.status_code == 400, f"expected 400 for {q}, got {resp.status_code}"
+
+    asyncio.run(_run())
+
+

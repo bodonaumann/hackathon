@@ -265,7 +265,19 @@ class SseHub:
 
     async def _handle_notification(self, payload: Mapping[str, Any]) -> None:
         if "max_seq" in payload or "min_seq" in payload:
+            min_seq = payload.get("min_seq")
+            max_seq = payload.get("max_seq")
+            if isinstance(min_seq, int) and not isinstance(min_seq, bool) and min_seq >= 1:
+                self._last_dispatched_seq = max(self._last_dispatched_seq, min_seq - 1)
+            upper_seq = (
+                max_seq
+                if isinstance(max_seq, int) and not isinstance(max_seq, bool) and max_seq >= 1
+                else None
+            )
+
             while not self._stopping:
+                if upper_seq is not None and self._last_dispatched_seq >= upper_seq:
+                    break
                 rows = await anyio.to_thread.run_sync(
                     self._store.fetch_events_after,
                     self._last_dispatched_seq,
@@ -274,9 +286,13 @@ class SseHub:
                 if not rows:
                     break
                 for seq_id, ev in rows:
+                    if upper_seq is not None and seq_id > upper_seq:
+                        break
                     self._last_dispatched_seq = max(self._last_dispatched_seq, seq_id)
                     self._broadcast_tick(seq_id, ev)
-                if len(rows) < self._replay_cap:
+                if len(rows) < self._replay_cap or (
+                    upper_seq is not None and rows[-1][0] >= upper_seq
+                ):
                     break
             return
 
@@ -326,8 +342,17 @@ class SseHub:
 
             last_sent_seq = watermark
             if last_event_id is not None:
-                last_sent_seq = last_event_id
-                if watermark - last_event_id > self._replay_cap:
+                if last_event_id > watermark:
+                    yield format_sse(
+                        "resync",
+                        {
+                            "reason": "cursor_ahead",
+                            "watermark_seq_id": watermark,
+                            "server_ts_ms": int(time.time() * 1000),
+                        },
+                    )
+                    last_sent_seq = watermark
+                elif watermark - last_event_id > self._replay_cap:
                     yield format_sse(
                         "resync",
                         {
@@ -338,6 +363,7 @@ class SseHub:
                     )
                     last_sent_seq = watermark
                 else:
+                    last_sent_seq = last_event_id
                     missed = await anyio.to_thread.run_sync(
                         self._store.fetch_events_after,
                         last_event_id,

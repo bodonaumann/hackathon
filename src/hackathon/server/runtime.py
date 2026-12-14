@@ -9,7 +9,7 @@ import threading
 import time
 import uuid
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import anyio
@@ -90,14 +90,14 @@ def _env_float(env: Mapping[str, str], key: str, default: float, *, min_val: flo
 class ServerConfig:
     """Operational server configuration loaded from environment variables."""
 
-    database_url: str = ""
+    database_url: str = field(default="", repr=False)
     flowable_url: str = ""
     flowable_user: str = "rest-admin"
-    flowable_password: str = "test"
+    flowable_password: str = field(default="test", repr=False)
     api_internal_url: str = "http://127.0.0.1:8000"
-    ingest_token: str = ""
-    admin_token: str = ""
-    internal_bpmn_token: str = ""
+    ingest_token: str = field(default="", repr=False)
+    admin_token: str = field(default="", repr=False)
+    internal_bpmn_token: str = field(default="", repr=False)
     max_sse_clients: int = DEFAULT_MAX_SSE_CLIENTS
     sse_queue_size: int = DEFAULT_CLIENT_QUEUE_SIZE
     sse_replay_cap: int = DEFAULT_REPLAY_CAP
@@ -330,7 +330,7 @@ class LiveRuntime:
         )
         assert refit is not None  # force=True always returns SlowRefitResult
         self.scorer.sync_account_states(self.store)
-        alerts = self.alert_detector.evaluate_refit(refit, store=self.store)
+        alerts = self.alert_detector.evaluate_refit(refit)
 
         state = self._get_run_state(run_id)
         state["snapshot"] = refit.snapshot

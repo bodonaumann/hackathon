@@ -31,6 +31,7 @@ MAX_CONTROL_BODY_BYTES: int = 1024
 MAX_INGEST_BODY_BYTES: int = 4 * 1024 * 1024
 MAX_INGEST_EVENTS: int = 5000
 MAX_BPMN_BODY_BYTES: int = 256 * 1024
+MAX_EPOCH_MS: int = 4_102_444_800_000  # 2100-01-01T00:00:00Z operational upper bound
 
 
 def _verify_token(request: Request, header_name: str, expected_secret: str) -> JSONResponse | None:
@@ -63,12 +64,20 @@ async def _read_bounded_body(request: Request, max_bytes: int) -> bytes | JSONRe
     return bytes(buf)
 
 
-def _parse_int_param(raw: str | None, name: str, *, min_val: int = 0) -> int:
+def _parse_int_param(
+    raw: str | None,
+    name: str,
+    *,
+    min_val: int = 0,
+    max_val: int | None = None,
+) -> int:
     if raw is None or not raw.strip():
         raise ValueError(f"missing required parameter: {name}")
     val = int(raw.strip())
     if val < min_val:
         raise ValueError(f"{name} must be >= {min_val}, got {val}")
+    if max_val is not None and val > max_val:
+        raise ValueError(f"{name} must be <= {max_val}, got {val}")
     return val
 
 
@@ -189,9 +198,13 @@ def create_app(
         qp = request.query_params
         now_ms = int(time.time() * 1000)
         try:
-            from_ms = _parse_int_param(qp.get("from"), "from", min_val=0)
+            from_ms = _parse_int_param(qp.get("from"), "from", min_val=0, max_val=MAX_EPOCH_MS)
             raw_to = qp.get("to", "now").strip()
-            to_ms = now_ms if raw_to.lower() == "now" else _parse_int_param(raw_to, "to", min_val=0)
+            to_ms = (
+                now_ms
+                if raw_to.lower() == "now"
+                else _parse_int_param(raw_to, "to", min_val=0, max_val=MAX_EPOCH_MS)
+            )
             if from_ms >= to_ms:
                 raise ValueError(f"from ({from_ms}) must be strictly less than to ({to_ms})")
 
