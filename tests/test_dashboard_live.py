@@ -248,3 +248,31 @@ def test_live_ui_operational_constants_and_js_syntax(
         )
         assert proc.returncode == 0, f"Emitted dashboard JS syntax error:\n{proc.stderr}"
 
+
+def test_review_fixes_bpmn_order_handoff_race_rollup_parity_and_reconnecting(
+    rendered_html: str,
+) -> None:
+    # 1. bpmn_trace returned newest-first must be replayed oldest-first on boot
+    assert "data.bpmn_trace.slice().reverse().forEach(applyBpmnState)" in rendered_html
+
+    # 2. Overlapping attachLiveWithHandoff() race guard + detach cleanup
+    assert "const ctrl = new AbortController();" in rendered_html
+    assert rendered_html.count("if (ctrl !== seriesAbortCtrl) return;") >= 2
+    assert "handoffPending = false;" in rendered_html
+
+    # 3. foldTickIntoRing() exact EventStore spend/reversal role parity
+    assert '"organic_spend"' in rendered_html
+    assert '"spend"' in rendered_html
+    assert '"spend_reversal"' in rendered_html
+    assert '"payment_reversal"' in rendered_html
+    assert "SPEND_ROLES.has(" in rendered_html
+    assert "REVERSAL_ROLES.has(" in rendered_html
+
+    # 4. RECONNECTING keeps rendering liveRing (only HISTORICAL_DETACHED uses historyPoints)
+    assert rendered_html.count('liveState === "HISTORICAL_DETACHED" ? historyPoints : liveRing') >= 2
+    assert 'liveState === "LIVE_ATTACHED" ? liveRing : historyPoints' not in rendered_html
+
+    # 5. BPMN node DOM mutation guarded by BPMN_NODES allowlist
+    assert "BPMN_NODES.includes(ev.task_id)" in rendered_html
+
+

@@ -386,6 +386,8 @@ def render_live_js() -> str:
   const LOG_SPAN_RATIO = Math.log(MAX_SPAN_MS / MIN_SPAN_MS);
   const ALLOWED_SCENARIOS = __ALLOWED_SCENARIOS__;
   const BPMN_NODES = __BPMN_NODES__;
+  const SPEND_ROLES = new Set(["organic_spend", "spend"]);
+  const REVERSAL_ROLES = new Set(["spend_reversal", "payment_reversal"]);
 
   let liveEnabled = false;
   let liveTabActive = false;
@@ -559,14 +561,15 @@ def render_live_js() -> str:
   function foldTickIntoRing(ev) {
     const bucketT = Math.floor(Number(ev.ts_ms || serverNow()) / 1000) * 1000;
     const amt = Number(ev.amount_chf || 0);
-    const rev = ev.txn_role === "spend_reversal" ? amt : 0;
+    const spend = SPEND_ROLES.has(ev.txn_role) ? amt : 0;
+    const rev = REVERSAL_ROLES.has(ev.txn_role) ? amt : 0;
     const fx = ev.is_fx ? 1 : 0;
     const stress = ev.is_stress ? 1 : 0;
     const last = liveRing.length ? liveRing[liveRing.length - 1] : null;
     if (last && last.t === bucketT) {
       last.n += 1;
-      last.spend += amt;
-      last.spend_sq += amt * amt;
+      last.spend += spend;
+      last.spend_sq += spend * spend;
       last.rev += rev;
       last.fx += fx;
       last.stress += stress;
@@ -574,7 +577,7 @@ def render_live_js() -> str:
       last.max = Math.max(last.max, amt);
     } else if (!last || bucketT > last.t) {
       liveRing.push({
-        t: bucketT, n: 1, spend: amt, spend_sq: amt * amt,
+        t: bucketT, n: 1, spend, spend_sq: spend * spend,
         rev, fx, stress, min: amt, max: amt
       });
       while (liveRing.length > RING_BUFFER_MAX) liveRing.shift();
@@ -583,8 +586,8 @@ def render_live_js() -> str:
       const existing = liveRing.find(b => b.t === bucketT);
       if (existing) {
         existing.n += 1;
-        existing.spend += amt;
-        existing.spend_sq += amt * amt;
+        existing.spend += spend;
+        existing.spend_sq += spend * spend;
         existing.rev += rev;
         existing.fx += fx;
         existing.stress += stress;
@@ -608,7 +611,7 @@ def render_live_js() -> str:
   }
 
   function updateRateKpis() {
-    const pts = liveState === "LIVE_ATTACHED" ? liveRing : historyPoints;
+    const pts = liveState === "HISTORICAL_DETACHED" ? historyPoints : liveRing;
     const visible = pts.filter(p => p.t >= tStart && p.t <= tEnd);
     const totalN = visible.reduce((s, p) => s + p.n, 0);
     const totalSpend = visible.reduce((s, p) => s + p.spend, 0);
@@ -803,7 +806,7 @@ def render_live_js() -> str:
       ev.status === "COMPLETED" ? "bpmn-completed" :
       ev.status === "GATEWAY_TAKEN" ? "bpmn-gateway" :
       ev.status === "FAILED" ? "bpmn-failed" : "";
-    const nodeEl = ev.task_id ? $(ev.task_id) : null;
+    const nodeEl = (ev.task_id && BPMN_NODES.includes(ev.task_id)) ? $(ev.task_id) : null;
     if (nodeEl && statusCls) nodeEl.setAttribute("class", "bpmn-node " + statusCls);
 
     if (ev.task_id === "gather_window" && ev.status === "COMPLETED") {
@@ -914,7 +917,7 @@ def render_live_js() -> str:
     const span = Math.max(MIN_SPAN_MS, tEnd - tStart);
     const sx = ts => padL + ((ts - tStart) / span) * plotW;
 
-    const pts = (liveState === "LIVE_ATTACHED" ? liveRing : historyPoints)
+    const pts = (liveState === "HISTORICAL_DETACHED" ? historyPoints : liveRing)
       .filter(p => p.t >= tStart - span * 0.05 && p.t <= tEnd + span * 0.05);
     const maxSpend = Math.max(10, ...pts.map(p => p.spend || 0));
 
@@ -1112,7 +1115,8 @@ def render_live_js() -> str:
     handoffPending = true;
     sseBuffer = [];
     if (seriesAbortCtrl) seriesAbortCtrl.abort();
-    seriesAbortCtrl = new AbortController();
+    const ctrl = new AbortController();
+    seriesAbortCtrl = ctrl;
     const now = serverNow();
     const span = Math.min(LIVE_EDGE_MAX_SPAN_MS, Math.max(MIN_SPAN_MS, tEnd - tStart));
     tEnd = now;
@@ -1120,9 +1124,10 @@ def render_live_js() -> str:
     syncZoomControls();
 
     const url = `/api/series?from=${Math.floor(tStart)}&to=${Math.floor(tEnd)}&bucket=auto&dim=ALL&max_points=300`;
-    fetch(url, { cache: "no-store", signal: seriesAbortCtrl.signal })
+    fetch(url, { cache: "no-store", signal: ctrl.signal })
       .then(r => (r.ok ? r.json() : null))
       .then(data => {
+        if (ctrl !== seriesAbortCtrl) return;
         if (!data) {
           handoffPending = false;
           return;
@@ -1154,12 +1159,17 @@ def render_live_js() -> str:
         scheduleRender();
       })
       .catch(err => {
+        if (ctrl !== seriesAbortCtrl) return;
         handoffPending = false;
         if (!err || err.name !== "AbortError") setLiveState("RECONNECTING");
       });
   }
 
   function fetchHistorySeries() {
+    if (seriesAbortCtrl) {
+      seriesAbortCtrl.abort();
+      seriesAbortCtrl = null;
+    }
     const span = tEnd - tStart;
     const quantStep = Math.max(1000, Math.round(span / 40));
     const qFrom = Math.floor(tStart / quantStep) * quantStep;
@@ -1173,13 +1183,13 @@ def render_live_js() -> str:
       scheduleRender();
       return;
     }
-    if (seriesAbortCtrl) seriesAbortCtrl.abort();
-    seriesAbortCtrl = new AbortController();
+    const ctrl = new AbortController();
+    seriesAbortCtrl = ctrl;
     const url = `/api/series?from=${Math.floor(tStart)}&to=${Math.floor(tEnd)}&bucket=auto&dim=ALL&max_points=300`;
-    fetch(url, { cache: "no-store", signal: seriesAbortCtrl.signal })
+    fetch(url, { cache: "no-store", signal: ctrl.signal })
       .then(r => (r.ok ? r.json() : null))
       .then(data => {
-        if (!data) return;
+        if (ctrl !== seriesAbortCtrl || !data) return;
         syncClock(data.server_ts_ms);
         activeResolution = data.resolution || "auto";
         historyPoints = data.points || [];
@@ -1208,6 +1218,12 @@ def render_live_js() -> str:
         scheduleRender();
       }
     } else {
+      handoffPending = false;
+      sseBuffer = [];
+      if (seriesAbortCtrl) {
+        seriesAbortCtrl.abort();
+        seriesAbortCtrl = null;
+      }
       if (liveState !== "HISTORICAL_DETACHED") {
         setLiveState("HISTORICAL_DETACHED");
         updateJumpBadge();
@@ -1245,7 +1261,7 @@ def render_live_js() -> str:
           data.alerts.slice().reverse().forEach(addAlertCase);
         }
         if (Array.isArray(data.bpmn_trace)) {
-          data.bpmn_trace.forEach(applyBpmnState);
+          data.bpmn_trace.slice().reverse().forEach(applyBpmnState);
         }
       })
       .catch(() => {})
