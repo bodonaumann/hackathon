@@ -117,3 +117,42 @@ Every model revision is scored blind (ground truth withheld from training/fittin
 
 - `docker/docker-compose.dashboard.yml` + `docker/nginx.conf` serve `out/public_site/index.html` from a hardened read-only `nginxinc/nginx-unprivileged:1.27-alpine` container (`:8080`, `cap_drop: ALL`, zero `cap_add`, `/healthz` healthcheck, resource limits, log rotation, `=404` on unknown routes, CSP/nosniff/DENY/Permissions-Policy headers, gzip) on `docker_discovery` with Traefik `Host(\`hackathon.naumann.cloud\`)` and ACME `mytlschallenge`.
 - **Production data guard:** Public unauthenticated deployment is strictly for synthetic and public benchmark datasets; real issuer production runs require Traefik auth middleware and pseudonymized `account_id`s (or `--no-dashboard`).
+
+---
+
+## [STORE-1] Live Contracts & PostgreSQL 17 Multi-Resolution Event Store
+
+- **Frozen wire contracts (`src/hackathon/live_contracts.py`):** Immutable (`frozen=True, slots=True`) dataclasses with strict validation, defensive `to_dict()` / `from_dict()` serialization, and round-tripped `GOLDEN_FIXTURES`: `TxnEvent`, `SeriesBucket`, `SeriesResponse`, `PortfolioSnapshotEvent`, `AlertCaseEvent`, `BpmnStateEvent`, `ControlCommand`, and `IngestResult`.
+- **Allowlisted enums & bucket ladder:**
+  - `ALLOWED_SCENARIOS = ("baseline", "recession-stress", "affluent-fx-skew", "prod-dirty-noise", "abrupt-drift")`.
+  - `ALLOWED_RESOLUTIONS = ("1s", "10s", "1m", "5m", "1h", "1d", "cycle")` with `BUCKET_MS_MAP` (`1s`: `1_000`, `10s`: `10_000`, `1m`: `60_000`, `5m`: `300_000`, `1h`: `3_600_000`, `1d`: `86_400_000`, `cycle`: `0`) and `MAX_SERIES_POINTS = 500`.
+  - `select_resolution_for_span(span_ms)` operational mapping: `<= 120_000` (2m) → `1s`, `<= 1_800_000` (30m) → `10s`, `<= 43_200_000` (12h) → `5m`, `<= 1_209_600_000` (14d) → `1h`, `> 1_209_600_000` → `1d`.
+  - `ALLOWED_ALERT_TYPES = ("HIDDEN_RISK", "REVOLVER", "EMERGING_STRESS", "SILENT_ATTRITION", "DRIFT_SPIKE")`, `ALLOWED_SEVERITIES = ("LOW", "MEDIUM", "HIGH", "CRITICAL")`, `ALLOWED_BPMN_STATUSES = ("STARTED", "COMPLETED", "GATEWAY_TAKEN", "FAILED")`, `ALLOWED_CONTROL_ACTIONS = ("switch_scenario", "trigger_bpmn")`, `ALLOWED_CHANNELS = ("hackathon_events",)`.
+- **Repository protocol & parity (`src/hackathon/store/`):** `EventStore` Protocol implemented identically by `PostgresStore` (`psycopg` v3 + `psycopg_pool.ConnectionPool`, parameterized queries + allowlisted identifiers only) and thread-safe `InMemoryEventStore` (used in DB-less CI).
+- **PostgreSQL 17 schema:**
+  - `raw_events`: `seq_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY` (strictly monotonic cursor; may contain gaps after conflict skips or rollbacks), `event_id TEXT NOT NULL UNIQUE`, `ts_ms BIGINT`, event metadata, `payload JSONB`; indexed with `BRIN (ts_ms, seq_id)` and B-tree `(account_id, ts_ms)`.
+  - Additive rollup tables `rollup_10s`, `rollup_1m`, `rollup_1h`, `rollup_1d` (`PRIMARY KEY (bucket_ms, dim_key)`, secondary index `(dim_key, bucket_ms)`) and `rollup_cycle` (`PRIMARY KEY (cycle_ym, dim_key)`, secondary index `(dim_key, cycle_ym)`), storing sufficient statistics (`txn_count`, `spend_sum`, `spend_sq_sum`, `reversal_sum`, `fx_count`, `stress_count`, `min_amt`, `max_amt`) for `dim_key ∈ {"ALL", "scenario:<scenario>", "mcc:<mcc_group>"}`.
+  - State & audit tables: `account_live_state`, `portfolio_snapshots`, `alert_cases`, `bpmn_runs`.
+- **Atomic ingest & transactional `LISTEN/NOTIFY`:** `ingest_batch(events, notify=True)` inserts into `raw_events ... ON CONFLICT (event_id) DO NOTHING RETURNING seq_id, event_id`, updates all 5 rollup tiers strictly for newly inserted rows (preventing duplicate double-counting), and executes `SELECT pg_notify('hackathon_events', '{"count":...,"max_seq":...,"min_seq":...}')` (<8000 B) inside ONE transaction — guaranteed zero ghost notifications or orphan rollups on rollback.
+- **MVCC series queries:** `query_series(from_ms, to_ms, resolution, dim_key="ALL", max_points=500)` reads `watermark_seq_id` and series buckets inside a single `REPEATABLE READ READ ONLY` transaction; `1s` aggregates `raw_events`, `5m` additively re-buckets `rollup_1m`, `10s`/`1m`/`1h`/`1d`/`cycle` read pre-aggregated tables; `max_points` clamps to `[1, 500]` keeping the latest buckets in ascending `t` order with `truncated=True` when capped.
+- **Retention tiers (`prune_retention(now_ms)`):** Batched deletes drop `raw_events` >24h, `rollup_10s` >7d, `rollup_1m` >30d, `rollup_1h` >2y (730d); `rollup_1d` and `rollup_cycle` are kept forever.
+
+## [STREAM-1] Live Synthetic Producer & Rolling-Window Re-Scoring Worker
+
+- *TBD (Wave 1).*
+
+## [BPMN-1] Executable BPMN Alert Triage Engine (`SpiffWorkflow`)
+
+- *TBD (Wave 1).*
+
+## [API-1] Live Starlette API, SSE Hub & Control Plane
+
+- *TBD (Wave 2).*
+
+## [LIVE-UI-1] Real-Time Multi-Resolution Live Operations Dashboard
+
+- *TBD (Wave 2).*
+
+## [DEPLOY-2] Live Stack Deployment (PostgreSQL 17 + Live API + Traefik)
+
+- *TBD (Wave 3).*
