@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import csv
 import datetime as dt
+import heapq
 import json
 import math
 import os
@@ -20,15 +21,24 @@ import time
 import urllib.error
 import urllib.request
 import zlib
+from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from hackathon.contract.schema import TXN_ROLE_MAP, TXN_SEMANTIC_MAP
-from hackathon.live_contracts import ALLOWED_SCENARIOS, IngestResult, TxnEvent
+from hackathon.live_contracts import (
+    ALLOWED_FRAUD_SIGNATURES,
+    ALLOWED_SCENARIOS,
+    FraudWaveCommand,
+    IngestResult,
+    TxnEvent,
+)
 from hackathon.synth.generate import (
+    ECOM_MCCS,
     FOREIGN_DESTS,
+    LONG_HAUL_DESTS,
     MERCHANT_CATEGORIES,
     MERCHANTS_BY_MCC,
     MONTH_ABBR,
@@ -55,6 +65,9 @@ _MONTH_INDEX: dict[str, int] = {abbr: i + 1 for i, abbr in enumerate(MONTH_ABBR)
 STRESS_TXN_CODES: frozenset[str] = frozenset({"1010", "1040", "1060", "1090", "1140"})
 STRESS_MCCS: frozenset[str] = frozenset({"6011", "7995"})
 _FULL_PAY_RATIO_FLOOR: float = 0.99  # Accounting boundary: >= 0.99 is full payment
+_NON_MERCHANT_CODES: frozenset[str] = frozenset({"1010", "1060", "1070", "1080", "1090", "1160"})
+_BENIGN_TRAVEL_MIN_GAP_MS: int = 8 * 3_600 * 1_000  # > 8h physical flight gap
+_MAX_TRUTH_RING: int = 20_000  # ponytail: bounded in-memory truth ring for blind offline eval only
 
 
 def validate_rate(rate: float) -> float:
@@ -223,6 +236,39 @@ class _LiveAccount:
     acct_amt_mult: float
 
 
+@dataclass(slots=True)
+class _PlannedEvent:
+    due_ts_ms: int
+    order_seq: int
+    source_tag: str  # "wave" | "scenario_wave" | "endemic" | "hard_negative"
+    account: _LiveAccount
+    code: str
+    dc_code: str
+    mcc: str
+    amt_chf: float
+    txn_currency: str
+    merchant_country: str
+    merchant_city: str
+    merchant_name: str
+    merchant_id: str
+    terminal_id: str
+    card_present: bool
+    dcc_flag: bool
+    is_stress: bool
+    is_fraud_truth: bool
+    fraud_signature_truth: str
+    episode_id: str
+    hard_negative_type: str = ""
+
+
+def _live_merchant_id(rng: random.Random) -> str:
+    return str(rng.randint(100000000000000, 999999999999999))
+
+
+def _live_terminal_id(rng: random.Random) -> str:
+    return "".join(rng.choices("0123456789ABCDEFGHJKLMNPQRSTUVWX", k=8))
+
+
 class LiveEventGenerator:
     """Deterministic historical backfill & live streaming Swiss card event producer."""
 
@@ -257,8 +303,33 @@ class LiveEventGenerator:
         self._switch_count = 0
         self._rng = random.Random(self._seed)
         self._noise_rng = random.Random(self._seed ^ 0x5F3759DF)
+        self._fraud_rng = random.Random(self._seed ^ 0xF4A0D137)
         self._pool: list[_LiveAccount] = self._init_account_pool(scenario)
         self._pool_weights: list[float] = self._compute_pool_weights()
+
+        # Coherent multi-event fraud/hard-negative queue & isolated offline truth labels
+        self._pending_heap: list[tuple[int, int, _PlannedEvent]] = []
+        self._plan_seq = 0
+        self._episode_seq = 0
+        self._wave_seq = 0
+        self._wave_active_until_ms: int | None = None
+        self._wave_signature_mix: str = "mixed"
+        self._wave_intensity: float = 1.0
+        self._scenario_wave_until_ms: int | None = None
+        self._truth_labels: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._acct_organic_amts: dict[str, list[float]] = {}
+        self._last_swiss_cp_ms: dict[str, int] = {}
+        self._parking_emitted = 0
+
+        if scenario == "fraud-wave":
+            self._schedule_wave_episodes_locked(
+                start_ms=resolved_start,
+                duration_s=60,
+                intensity=5.0,
+                signature_mix="mixed",
+                source_tag="scenario_wave",
+            )
+            self._scenario_wave_until_ms = resolved_start + 60_000
 
     @property
     def scenario(self) -> str:
@@ -279,10 +350,467 @@ class LiveEventGenerator:
     def switch_scenario(self, name: str) -> str:
         _validate_scenario(name)
         with self._lock:
+            prev = self._scenario
             self._scenario = name
             self._switch_count += 1
             self._apply_scenario_regime(name)
+            if prev == "fraud-wave" and name != "fraud-wave":
+                self._purge_queue_by_tag_locked("scenario_wave")
+                self._scenario_wave_until_ms = None
+            elif name == "fraud-wave":
+                start_ms = (
+                    self._start_ts_ms
+                    if self._seq == 0
+                    else self._last_ts_ms + max(1, round(1000.0 / self._rate_per_sec))
+                )
+                self._schedule_wave_episodes_locked(
+                    start_ms=start_ms,
+                    duration_s=60,
+                    intensity=5.0,
+                    signature_mix="mixed",
+                    source_tag="scenario_wave",
+                )
+                self._scenario_wave_until_ms = start_ms + 60_000
             return self._scenario
+
+    def last_truth_labels(self) -> dict[str, dict[str, Any]]:
+        """Return isolated copy of recent ground-truth labels for blind offline evaluation only."""
+        with self._lock:
+            return {eid: dict(meta) for eid, meta in self._truth_labels.items()}
+
+    def inject_fraud_wave(
+        self,
+        *,
+        signature_mix: str = "mixed",
+        duration_s: int = 90,
+        intensity: float = 5.0,
+        now_ms: int | None = None,
+    ) -> dict[str, Any]:
+        """Thread-safely queue coherent multi-event fraud episodes over ``duration_s``."""
+        cmd = FraudWaveCommand(
+            signature_mix=signature_mix, duration_s=duration_s, intensity=intensity
+        )
+        if now_ms is not None:
+            _require_nonneg_int(now_ms, "now_ms")
+
+        with self._lock:
+            if now_ms is not None:
+                start_ms = max(now_ms, self._last_ts_ms + 1)
+            elif self._seq == 0:
+                start_ms = self._start_ts_ms
+            else:
+                start_ms = self._last_ts_ms + max(1, round(1000.0 / self._rate_per_sec))
+
+            end_ms = start_ms + cmd.duration_s * 1000
+            self._wave_seq += 1
+            self._wave_active_until_ms = end_ms
+            self._wave_signature_mix = cmd.signature_mix
+            self._wave_intensity = cmd.intensity
+            # Replace any prior wave's leftover events so overlapping injections stay bounded
+            self._purge_queue_by_tag_locked("wave")
+            n_episodes, n_events = self._schedule_wave_episodes_locked(
+                start_ms=start_ms,
+                duration_s=cmd.duration_s,
+                intensity=cmd.intensity,
+                signature_mix=cmd.signature_mix,
+                source_tag="wave",
+            )
+            return {
+                "wave_id": f"wave-{self._seed}-{self._wave_seq:04d}",
+                "signature_mix": cmd.signature_mix,
+                "duration_s": cmd.duration_s,
+                "intensity": cmd.intensity,
+                "start_ts_ms": start_ms,
+                "end_ts_ms": end_ms,
+                "episodes_queued": n_episodes,
+                "events_queued": n_events,
+                "rate_per_sec": self._rate_per_sec,
+            }
+
+    def _record_truth_locked(
+        self,
+        event_id: str,
+        *,
+        is_fraud_truth: bool = False,
+        fraud_signature_truth: str = "",
+        episode_id: str = "",
+        hard_negative_type: str = "",
+    ) -> None:
+        self._truth_labels[event_id] = {
+            "is_fraud_truth": is_fraud_truth,
+            "fraud_signature_truth": fraud_signature_truth,
+            "episode_id": episode_id,
+            "hard_negative_type": hard_negative_type,
+        }
+        while len(self._truth_labels) > _MAX_TRUTH_RING:
+            self._truth_labels.popitem(last=False)
+
+    def _purge_queue_by_tag_locked(self, tag: str) -> None:
+        if not self._pending_heap:
+            return
+        kept = [item for item in self._pending_heap if item[2].source_tag != tag]
+        heapq.heapify(kept)
+        self._pending_heap = kept
+
+    def _push_planned_locked(self, ev: _PlannedEvent) -> None:
+        heapq.heappush(self._pending_heap, (ev.due_ts_ms, ev.order_seq, ev))
+
+    def _pick_account_for_sig_locked(self, sig: str) -> _LiveAccount:
+        rng = self._fraud_rng
+        if sig == "DORMANT_ATO":
+            cands = [
+                a for a in self._pool
+                if a.spend_persona == "LOW_ACTIVITY_DORMANT" or a.trajectory_class == "SILENT_ATTRITION"
+            ]
+            if cands:
+                return rng.choice(cands)
+        elif sig in {"PEER_CHANNEL_BREAK", "BENIGN_PARKING_MICRO"}:
+            cands = [a for a in self._pool if a.spend_persona == "EVERYDAY_DOMESTIC"]
+            if cands:
+                return rng.choice(cands)
+        elif sig in {"BENIGN_TRAVEL_GAP", "BENIGN_WHALE_SINGLE"}:
+            cands = [
+                a for a in self._pool
+                if a.spend_persona in {"AFFLUENT_TRAVEL_FX", "COMMERCIAL_BUSINESS"}
+            ]
+            if cands:
+                return rng.choice(cands)
+        elif sig == "BENIGN_RECURRING_SUB":
+            cands = [
+                a for a in self._pool
+                if a.spend_persona in {"DIGITAL_ECOM", "EVERYDAY_DOMESTIC"}
+            ]
+            if cands:
+                return rng.choice(cands)
+        return rng.choice(self._pool)
+
+    def _enqueue_episode_locked(
+        self,
+        *,
+        sig: str,
+        is_fraud: bool,
+        anchor_ms: int,
+        source_tag: str,
+    ) -> int:
+        rng = self._fraud_rng
+        self._episode_seq += 1
+        ep_prefix = "ep" if is_fraud else "hn"
+        ep_id = f"{ep_prefix}-{sig.lower()[:4]}-{self._episode_seq:05d}"
+        spend_scale = float(SCENARIOS[self._scenario]["spend_scale"])  # type: ignore[arg-type]
+        planned: list[_PlannedEvent] = []
+
+        def _add(
+            due_ms: int,
+            acct: _LiveAccount,
+            code: str,
+            mcc: str,
+            amt_chf: float,
+            *,
+            txn_currency: str = "756",
+            merchant_country: str = "CHE",
+            merchant_city: str = "ZURICH",
+            merchant_name: str = "",
+            merchant_id: str = "",
+            terminal_id: str = "",
+            card_present: bool = True,
+            is_stress: bool = False,
+        ) -> None:
+            self._plan_seq += 1
+            m_name = merchant_name or rng.choice(MERCHANTS_BY_MCC.get(mcc, ("MERCHANT EXAMPLE",)))
+            m_id = merchant_id or _live_merchant_id(rng)
+            planned.append(
+                _PlannedEvent(
+                    due_ts_ms=due_ms,
+                    order_seq=self._plan_seq,
+                    source_tag=source_tag,
+                    account=acct,
+                    code=code,
+                    dc_code="DEBT",
+                    mcc=mcc,
+                    amt_chf=round(max(1.0, amt_chf), 2),
+                    txn_currency=txn_currency,
+                    merchant_country=merchant_country,
+                    merchant_city=merchant_city,
+                    merchant_name=m_name,
+                    merchant_id=m_id,
+                    terminal_id=terminal_id,
+                    card_present=card_present,
+                    dcc_flag=False,
+                    is_stress=is_stress or (code in STRESS_TXN_CODES) or (mcc in STRESS_MCCS),
+                    is_fraud_truth=is_fraud,
+                    fraud_signature_truth=sig if is_fraud else "",
+                    episode_id=ep_id,
+                    hard_negative_type="" if is_fraud else sig,
+                )
+            )
+
+        if is_fraud and sig == "CARD_TESTING_LADDER":
+            acct = self._pick_account_for_sig_locked(sig)
+            n_probes = rng.choice((3, 4))
+            probe_cap = max(1.0, round(acct.credit_limit_chf * 0.0035, 2))
+            probes: list[float] = []
+            t = anchor_ms
+            for _ in range(n_probes):
+                amt = round(
+                    max(1.0, min(probe_cap, acct.credit_limit_chf * rng.uniform(0.0012, 0.0032))),
+                    2,
+                )
+                probes.append(amt)
+                _add(t, acct, "1030", rng.choice(("5999", "5964")), amt, card_present=False)
+                t += rng.randint(600, 1400)
+            cashout = round(
+                min(acct.credit_limit_chf * 0.65, max(probes) * rng.uniform(15.0, 24.0)), 2
+            )
+            _add(
+                t + rng.randint(800, 1600),
+                acct,
+                "1030",
+                rng.choice(("5732", "5944")),
+                cashout,
+                terminal_id=_live_terminal_id(rng),
+                card_present=True,
+            )
+
+        elif is_fraud and sig == "VELOCITY_BURST":
+            acct = self._pick_account_for_sig_locked(sig)
+            n_swipes = rng.choice((5, 6))
+            ticket = round(max(35.0, min(220.0, acct.credit_limit_chf * 0.02)), 2)
+            t = anchor_ms
+            mccs = ("5999", "5732", "5311", "5651", "5964")
+            for idx in range(n_swipes):
+                mcc = mccs[idx % len(mccs)]
+                cp = mcc not in ECOM_MCCS
+                _add(
+                    t,
+                    acct,
+                    "1030",
+                    mcc,
+                    ticket,
+                    terminal_id=_live_terminal_id(rng) if cp else "",
+                    card_present=cp,
+                )
+                t += rng.randint(400, 1200)
+
+        elif is_fraud and sig == "IMPOSSIBLE_TRAVEL":
+            acct = self._pick_account_for_sig_locked(sig)
+            t_curr, m_country, m_city, _fx = rng.choice(LONG_HAUL_DESTS)
+            mcc1 = rng.choice(("5812", "5411", "5311"))
+            mcc2 = rng.choice(("5812", "5311", "7011"))
+            _add(
+                anchor_ms,
+                acct,
+                "1030",
+                mcc1,
+                round(max(25.0, min(180.0, acct.credit_limit_chf * 0.015)), 2),
+                merchant_city="ZURICH",
+                terminal_id=_live_terminal_id(rng),
+                card_present=True,
+            )
+            _add(
+                anchor_ms + rng.randint(2_000, 5_000),
+                acct,
+                "1030",
+                mcc2,
+                round(max(65.0, min(420.0, acct.credit_limit_chf * 0.04)) * 1.0175, 2),
+                txn_currency=t_curr,
+                merchant_country=m_country,
+                merchant_city=m_city,
+                terminal_id=_live_terminal_id(rng),
+                card_present=True,
+            )
+
+        elif is_fraud and sig == "DORMANT_ATO":
+            acct = self._pick_account_for_sig_locked(sig)
+            n_hits = rng.choice((2, 3))
+            per_hit = round((acct.credit_limit_chf * rng.uniform(0.38, 0.48)) / n_hits, 2)
+            t_curr, m_country, m_city, _fx = rng.choice(LONG_HAUL_DESTS)
+            t = anchor_ms
+            for idx in range(n_hits):
+                mcc = ("5094", "5944", "7995")[idx % 3]
+                code = "1040" if mcc == "7995" else "1030"
+                _add(
+                    t,
+                    acct,
+                    code,
+                    mcc,
+                    round(per_hit * 1.0175, 2),
+                    txn_currency=t_curr,
+                    merchant_country=m_country,
+                    merchant_city=m_city,
+                    terminal_id=_live_terminal_id(rng),
+                    card_present=True,
+                )
+                t += rng.randint(800, 1800)
+
+        elif is_fraud and sig == "PEER_CHANNEL_BREAK":
+            acct = self._pick_account_for_sig_locked(sig)
+            hist = sorted(self._acct_organic_amts.get(acct.account_id, ()))
+            med = hist[len(hist) // 2] if hist else 45.0
+            t_curr, m_country, m_city, _fx = rng.choice(LONG_HAUL_DESTS)
+            t = anchor_ms
+            pairs = (("1040", "7995"), ("1140", "6011"), ("1030", "5094"))
+            for idx in range(rng.choice((2, 3))):
+                code, mcc = pairs[idx % len(pairs)]
+                amt = round(
+                    min(acct.credit_limit_chf * 0.45, max(med * rng.uniform(4.2, 5.8), 220.0))
+                    * 1.0175,
+                    2,
+                )
+                _add(
+                    t,
+                    acct,
+                    code,
+                    mcc,
+                    amt,
+                    txn_currency=t_curr,
+                    merchant_country=m_country,
+                    merchant_city=m_city,
+                    terminal_id=_live_terminal_id(rng),
+                    card_present=True,
+                )
+                t += rng.randint(800, 1800)
+
+        elif is_fraud and sig == "BIN_MERCHANT_WAVE":
+            k_victims = min(len(self._pool), max(4, min(6, len(self._pool) // 8)))
+            victims = rng.sample(self._pool, k=k_victims)
+            shared_mid = f"99000{self._episode_seq:010d}"
+            shared_tid = f"CMP{self._episode_seq % 100000:05d}"
+            t = anchor_ms
+            for acct in victims:
+                for _ in range(2):
+                    amt = round(max(12.0, min(95.0, acct.credit_limit_chf * 0.008)), 2)
+                    _add(
+                        t,
+                        acct,
+                        "1030",
+                        "5732",
+                        amt,
+                        merchant_name="COMPROMISED POS EXAMPLE",
+                        merchant_id=shared_mid,
+                        terminal_id=shared_tid,
+                        card_present=True,
+                    )
+                    t += rng.randint(300, 700)
+
+        elif is_fraud and sig == "SPLIT_TICKET_STRUCTURING":
+            acct = self._pick_account_for_sig_locked(sig)
+            profile = PERSONA_PROFILES[acct.spend_persona]
+            t_mu = float(profile["ticket_log_mu"])  # type: ignore[arg-type]
+            t_sig = float(profile["ticket_log_sigma"])  # type: ignore[arg-type]
+            hist = sorted(self._acct_organic_amts.get(acct.account_id, ()))
+            emp_q90 = hist[int(0.9 * (len(hist) - 1))] if hist else 0.0
+            theo_q90 = math.exp(t_mu + 1.2816 * t_sig) * acct.acct_amt_mult * spend_scale
+            base_q90 = max(emp_q90, theo_q90, 90.0)
+            n_splits = rng.choice((4, 5))
+            split_base = round(min(acct.credit_limit_chf * 0.16, (base_q90 * 1.48) / n_splits), 2)
+            mcc = rng.choice(("5311", "5732"))
+            m_name = rng.choice(MERCHANTS_BY_MCC[mcc])
+            m_id = _live_merchant_id(rng)
+            term_id = _live_terminal_id(rng)
+            t = anchor_ms
+            for _ in range(n_splits):
+                amt = round(max(10.0, split_base * (1.0 + rng.uniform(-0.02, 0.02))), 2)
+                _add(
+                    t,
+                    acct,
+                    "1030",
+                    mcc,
+                    amt,
+                    merchant_name=m_name,
+                    merchant_id=m_id,
+                    terminal_id=term_id,
+                    card_present=True,
+                )
+                t += rng.randint(500, 1200)
+
+        elif (not is_fraud) and sig == "BENIGN_PARKING_MICRO":
+            acct = self._pick_account_for_sig_locked(sig)
+            t = anchor_ms
+            for _ in range(rng.choice((3, 4))):
+                amt = round(min(acct.credit_limit_chf * 0.003, rng.uniform(2.4, 4.6)), 2)
+                _add(
+                    t,
+                    acct,
+                    "1030",
+                    "4111",
+                    max(1.0, amt),
+                    terminal_id=_live_terminal_id(rng),
+                    card_present=True,
+                )
+                t += rng.randint(500, 1400)
+
+        elif (not is_fraud) and sig == "BENIGN_RECURRING_SUB":
+            acct = self._pick_account_for_sig_locked(sig)
+            _add(
+                anchor_ms,
+                acct,
+                "1030",
+                "4899",
+                rng.choice((19.90, 29.90)),
+                merchant_name="STREAMFLIX.EXAMPLE",
+                merchant_id="880000000004899",
+                terminal_id="",
+                card_present=False,
+            )
+
+        elif (not is_fraud) and sig == "BENIGN_WHALE_SINGLE":
+            acct = self._pick_account_for_sig_locked(sig)
+            amt = round(min(acct.credit_limit_chf * 0.22, max(1200.0, acct.credit_limit_chf * 0.18)), 2)
+            _add(
+                anchor_ms,
+                acct,
+                "1030",
+                "8099",
+                amt,
+                merchant_name="MED PRAXIS",
+                terminal_id=_live_terminal_id(rng),
+                card_present=True,
+            )
+
+        for ev in planned:
+            self._push_planned_locked(ev)
+        return len(planned)
+
+    def _schedule_wave_episodes_locked(
+        self,
+        *,
+        start_ms: int,
+        duration_s: int,
+        intensity: float,
+        signature_mix: str,
+        source_tag: str,
+    ) -> tuple[int, int]:
+        est_total = max(20, round(self._rate_per_sec * duration_s))
+        target_share = min(0.32, 0.03 * intensity)
+        target_events = max(24 if signature_mix == "mixed" else 8, round(est_total * target_share))
+        n_episodes = max(
+            len(ALLOWED_FRAUD_SIGNATURES) if signature_mix == "mixed" else 2,
+            round(target_events / 4.2),
+        )
+        # Keep wave events bounded so organic traffic still flows cleanly
+        max_episodes = max(len(ALLOWED_FRAUD_SIGNATURES), int(est_total * 0.45 / 4.0) + 1)
+        n_episodes = min(n_episodes, max_episodes)
+
+        if signature_mix == "mixed":
+            sigs = list(ALLOWED_FRAUD_SIGNATURES)
+            self._fraud_rng.shuffle(sigs)
+            while len(sigs) < n_episodes:
+                sigs.append(self._fraud_rng.choice(ALLOWED_FRAUD_SIGNATURES))
+            sigs = sigs[:n_episodes]
+        else:
+            sigs = [signature_mix] * n_episodes
+
+        span_ms = max(1_000, duration_s * 1000 - 5_500)
+        total_queued = 0
+        for idx, sig in enumerate(sigs):
+            offset_ms = int((idx * span_ms) / max(1, len(sigs)))
+            total_queued += self._enqueue_episode_locked(
+                sig=sig,
+                is_fraud=True,
+                anchor_ms=start_ms + offset_ms,
+                source_tag=source_tag,
+            )
+        return len(sigs), total_queued
 
     def _init_account_pool(self, scenario: str) -> list[_LiveAccount]:
         cfg = SCENARIOS[scenario]
@@ -348,6 +876,55 @@ class LiveEventGenerator:
             weights.append(max(0.5, w))
         return weights
 
+    def _emit_planned_event_locked(self, plan: _PlannedEvent, ts_ms: int) -> TxnEvent:
+        scenario = self._scenario
+        txn_role = TXN_ROLE_MAP.get(plan.code, "unknown")
+        txn_semantic = TXN_SEMANTIC_MAP.get(plan.code, "unknown")
+        mcc_group = MCC_TO_GROUP.get(plan.mcc, "UNKNOWN") if plan.mcc else "UNKNOWN"
+        is_fx = plan.txn_currency != "756"
+        signed_chf = plan.amt_chf if plan.dc_code == "DEBT" else -plan.amt_chf
+        event_id = f"live-{self._seed}-{scenario}-{self._start_ts_ms}-{self._seq:08d}"
+
+        payload: dict[str, Any] = {
+            "txn_type_code": plan.code,
+            "txn_semantic": txn_semantic,
+            "mcc": plan.mcc,
+            "txn_currency": plan.txn_currency,
+            "posting_currency": "756",
+            "merchant_id": plan.merchant_id,
+            "merchant_name": plan.merchant_name,
+            "merchant_city": plan.merchant_city,
+            "merchant_country": plan.merchant_country,
+            "terminal_id": plan.terminal_id,
+            "card_present": plan.card_present,
+            "debit_credit_code": plan.dc_code,
+            "dcc_flag": plan.dcc_flag,
+            "credit_limit_chf": plan.account.credit_limit_chf,
+            "fixed_payment_code": plan.account.fixed_payment_code,
+            "source": "live",
+        }
+        self._record_truth_locked(
+            event_id,
+            is_fraud_truth=plan.is_fraud_truth,
+            fraud_signature_truth=plan.fraud_signature_truth,
+            episode_id=plan.episode_id,
+            hard_negative_type=plan.hard_negative_type,
+        )
+        return TxnEvent(
+            event_id=event_id,
+            ts_ms=ts_ms,
+            event_type="cleared_txn",
+            scenario=scenario,
+            account_id=plan.account.account_id,
+            txn_role=txn_role,
+            mcc_group=mcc_group,
+            amount_chf=plan.amt_chf,
+            signed_chf=signed_chf,
+            is_fx=is_fx,
+            is_stress=plan.is_stress,
+            payload=payload,
+        )
+
     def _next_event_locked(self, now_ms: int | None) -> TxnEvent:
         if now_ms is not None:
             ts_ms = max(now_ms, self._last_ts_ms + 1)
@@ -356,6 +933,89 @@ class LiveEventGenerator:
             ts_ms = self._start_ts_ms if self._seq == 0 else self._last_ts_ms + step_ms
         self._last_ts_ms = ts_ms
         self._seq += 1
+
+        # Expire active injected fraud wave cleanly once duration_s elapses
+        if self._wave_active_until_ms is not None and ts_ms >= self._wave_active_until_ms:
+            self._wave_active_until_ms = None
+            self._purge_queue_by_tag_locked("wave")
+
+        # Keep continuous fraud-wave scenario replenished with mixed episodes
+        if self._scenario == "fraud-wave" and (
+            self._scenario_wave_until_ms is None or ts_ms >= self._scenario_wave_until_ms
+        ):
+            self._schedule_wave_episodes_locked(
+                start_ms=ts_ms,
+                duration_s=60,
+                intensity=5.0,
+                signature_mix="mixed",
+                source_tag="scenario_wave",
+            )
+            self._scenario_wave_until_ms = ts_ms + 60_000
+
+        # Emit due planned fraud or hard-negative event
+        if self._pending_heap and self._pending_heap[0][0] <= ts_ms:
+            _due, _ord, planned = heapq.heappop(self._pending_heap)
+            return self._emit_planned_event_locked(planned, ts_ms)
+
+        # Deterministic endemic baseline fraud (~0.2%) & hard-negative benign look-alikes
+        in_wave = (self._wave_active_until_ms is not None) or (self._scenario == "fraud-wave")
+        if not in_wave and self._fraud_rng.random() < 0.0005:
+            sig = self._fraud_rng.choice(ALLOWED_FRAUD_SIGNATURES)
+            self._enqueue_episode_locked(
+                sig=sig, is_fraud=True, anchor_ms=ts_ms, source_tag="endemic"
+            )
+            if self._pending_heap and self._pending_heap[0][0] <= ts_ms:
+                _due, _ord, planned = heapq.heappop(self._pending_heap)
+                return self._emit_planned_event_locked(planned, ts_ms)
+
+        # Benign travel landing after >8h gap since prior Swiss card-present swipe
+        for acct in self._pool:
+            if acct.spend_persona in {"AFFLUENT_TRAVEL_FX", "COMMERCIAL_BUSINESS"}:
+                prev_ch_ts = self._last_swiss_cp_ms.get(acct.account_id)
+                if prev_ch_ts is not None and (ts_ms - prev_ch_ts) > _BENIGN_TRAVEL_MIN_GAP_MS:
+                    del self._last_swiss_cp_ms[acct.account_id]
+                    self._episode_seq += 1
+                    self._plan_seq += 1
+                    ep_id = f"hn-trav-{self._episode_seq:05d}"
+                    plan = _PlannedEvent(
+                        due_ts_ms=ts_ms,
+                        order_seq=self._plan_seq,
+                        source_tag="hard_negative",
+                        account=acct,
+                        code="1030",
+                        dc_code="DEBT",
+                        mcc="7011",
+                        amt_chf=round(self._fraud_rng.uniform(180.0, 420.0) * 1.0175, 2),
+                        txn_currency="840",
+                        merchant_country="USA",
+                        merchant_city="NEW YORK",
+                        merchant_name=self._fraud_rng.choice(MERCHANTS_BY_MCC["7011"]),
+                        merchant_id=_live_merchant_id(self._fraud_rng),
+                        terminal_id=_live_terminal_id(self._fraud_rng),
+                        card_present=True,
+                        dcc_flag=False,
+                        is_stress=False,
+                        is_fraud_truth=False,
+                        fraud_signature_truth="",
+                        episode_id=ep_id,
+                        hard_negative_type="BENIGN_TRAVEL_GAP",
+                    )
+                    return self._emit_planned_event_locked(plan, ts_ms)
+
+        if self._fraud_rng.random() < 0.008:
+            hn_kind = (
+                "BENIGN_PARKING_MICRO"
+                if self._parking_emitted == 0 or self._fraud_rng.random() < 0.65
+                else self._fraud_rng.choice(("BENIGN_RECURRING_SUB", "BENIGN_WHALE_SINGLE"))
+            )
+            if hn_kind == "BENIGN_PARKING_MICRO":
+                self._parking_emitted += 1
+            self._enqueue_episode_locked(
+                sig=hn_kind, is_fraud=False, anchor_ms=ts_ms, source_tag="hard_negative"
+            )
+            if self._pending_heap and self._pending_heap[0][0] <= ts_ms:
+                _due, _ord, planned = heapq.heappop(self._pending_heap)
+                return self._emit_planned_event_locked(planned, ts_ms)
 
         scenario = self._scenario
         cfg = SCENARIOS[scenario]
@@ -459,12 +1119,33 @@ class LiveEventGenerator:
             amt_chf = round(amt_chf * 1.0175, 2)
             dcc_flag = rng.random() < 0.16
 
-        if code in {"1010", "1060", "1080", "1090", "1160"}:
+        if code in _NON_MERCHANT_CODES:
             merchant_name = ""
+            merchant_id = ""
+            terminal_id = ""
+            card_present = False
             merchant_city = "" if code == "1160" else merchant_city
             merchant_country = "" if code == "1160" else "CHE"
         else:
             merchant_name = rng.choice(MERCHANTS_BY_MCC.get(mcc, ("MERCHANT EXAMPLE",)))
+            merchant_id = _live_merchant_id(rng)
+            # Prevent accidental false impossible-travel in organic traffic (<8h after Swiss CP)
+            recent_ch = self._last_swiss_cp_ms.get(acct.account_id)
+            is_recent_ch = recent_ch is not None and (ts_ms - recent_ch) <= _BENIGN_TRAVEL_MIN_GAP_MS
+            if mcc in ECOM_MCCS or (txn_currency != "756" and is_recent_ch):
+                terminal_id = ""
+                card_present = False
+            else:
+                terminal_id = _live_terminal_id(rng)
+                card_present = True
+                if merchant_country == "CHE" and code == "1030":
+                    self._last_swiss_cp_ms[acct.account_id] = ts_ms
+
+        if code == "1030":
+            hist = self._acct_organic_amts.setdefault(acct.account_id, [])
+            hist.append(amt_chf)
+            if len(hist) > 120:
+                del hist[:-120]
 
         # Dirty-noise mutations isolated to noise_rng
         out_code = code
@@ -490,9 +1171,12 @@ class LiveEventGenerator:
             "mcc": out_mcc,
             "txn_currency": txn_currency,
             "posting_currency": "756",
+            "merchant_id": merchant_id,
             "merchant_name": merchant_name,
             "merchant_city": merchant_city,
             "merchant_country": merchant_country,
+            "terminal_id": terminal_id,
+            "card_present": card_present,
             "debit_credit_code": dc_code,
             "dcc_flag": dcc_flag,
             "credit_limit_chf": acct.credit_limit_chf,
@@ -503,6 +1187,7 @@ class LiveEventGenerator:
             payload["pay_ratio"] = pay_ratio
 
         event_id = f"live-{self._seed}-{scenario}-{self._start_ts_ms}-{self._seq:08d}"
+        self._record_truth_locked(event_id, is_fraud_truth=False)
         return TxnEvent(
             event_id=event_id,
             ts_ms=ts_ms,
@@ -594,6 +1279,13 @@ class LiveEventGenerator:
             is_stress = (code in STRESS_TXN_CODES) or (mcc in STRESS_MCCS)
             acct_id = row["account_id"]
             credit_limit, fixed_pay = acct_meta.get(acct_id, (0.0, "FULL"))
+            merchant_id = row.get("merchant_id", "").strip()
+            terminal_id = row.get("terminal_id", "").strip()
+            card_present = (
+                bool(terminal_id)
+                and (mcc not in ECOM_MCCS)
+                and (code not in _NON_MERCHANT_CODES)
+            )
 
             events.append(
                 TxnEvent(
@@ -614,9 +1306,12 @@ class LiveEventGenerator:
                         "mcc": mcc,
                         "txn_currency": txn_currency,
                         "posting_currency": posting_currency,
+                        "merchant_id": merchant_id,
                         "merchant_name": row.get("merchant_name", ""),
                         "merchant_city": row.get("merchant_city", ""),
                         "merchant_country": row.get("merchant_country", ""),
+                        "terminal_id": terminal_id,
+                        "card_present": card_present,
                         "debit_credit_code": dc_code,
                         "dcc_flag": row.get("dcc_flag", "0") == "1",
                         "credit_limit_chf": credit_limit,

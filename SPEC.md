@@ -251,9 +251,18 @@ Every model revision is scored blind (ground truth withheld from training/fittin
 
 ### [FRAUD-GEN-1] Fraud Wave Generator & Attack Signature Injection
 
-<!-- Reserved for Issue #13 (Wave 1): fraud-wave scenario and live attack signature injection in stream generator. -->
-<!-- Keep this placeholder separated by >=4 lines from surrounding sections to avoid parallel merge conflicts. -->
-<!-- Status: pending Issue #13 implementation. -->
+- **Stdlib-only offline fraud episode engine (`src/hackathon/synth/generate.py`):** Preserves `[SYNTH-1]` zero third-party imports and zero regression on the 5 existing scenarios (`baseline`, `recession-stress`, `affluent-fx-skew`, `prod-dirty-noise`, `abrupt-drift`). Adds `"fraud-wave"` to `SCENARIOS` plus opt-in `endemic_fraud: bool = False` (`--endemic-fraud`) injecting `~0.2%` endemic fraud and hard-negative look-alikes using an isolated PRNG (`seed ^ 0xF4A0D137`) while maintaining `statement_math_ok_rate == 1.0`.
+- **Canonical 7 fraud signatures (`FRAUD_SIGNATURES` / `ALLOWED_FRAUD_SIGNATURES`):**
+  1. `CARD_TESTING_LADDER`: `>= 3` micro-probes (`<= 0.4%` credit limit) in `<= 10m` followed by `>= 12×` cash-out jump.
+  2. `VELOCITY_BURST`: `>= 5` rapid swipes `< 35s` apart across multiple merchants with identical/near-identical tickets.
+  3. `IMPOSSIBLE_TRAVEL`: two physical card-present swipes (`terminal_id` non-empty, non-ecom MCC) in distant cities (`ZURICH` ↔ `NEW YORK` / `TOKYO` / `SINGAPORE`) `< 45m` apart (`> 900 km/h`).
+  4. `DORMANT_ATO`: `LOW_ACTIVITY_DORMANT` or `SILENT_ATTRITION` account burning `>= 30%` of `credit_limit_amt` in `< 30m` at an unseen foreign/high-risk MCC (`5094`/`5944`/`7995`).
+  5. `PEER_CHANNEL_BREAK`: `EVERYDAY_DOMESTIC` account executing `>= 2` high-risk FX/gambling/cash-advance txns `>= 3×` normal median ticket.
+  6. `BIN_MERCHANT_WAVE`: `>= 4` distinct accounts hit with probe/velocity bursts at the same compromised `merchant_id`/`terminal_id` within `<= 10m`.
+  7. `SPLIT_TICKET_STRUCTURING`: `>= 4` near-identical split swipes (`CV < 0.05`, off-hours contactless/retail within `<= 15m`) whose cumulative sum exceeds the account's `Q90` single-txn baseline.
+- **Hard-negative benign look-alikes (`HARD_NEGATIVE_TYPES`, always `is_fraud_truth = 0/False`):** `BENIGN_TRAVEL_GAP` (genuine `AFFLUENT_TRAVEL_FX`/`COMMERCIAL_BUSINESS` flight after `> 8h` gap, `< 900 km/h`), `BENIGN_PARKING_MICRO` (`>= 3` transit/parking micro-tickets without cash-out jump), `BENIGN_RECURRING_SUB` (exact recurring subscription), and `BENIGN_WHALE_SINGLE` (standalone large domestic purchase).
+- **Strict truth isolation:** Offline transaction-level truth (`transaction_id, account_id, is_fraud_truth, fraud_signature_truth, episode_id, hard_negative_type`) is written exclusively to `--fraud-truth-out` (`fraud_truth_out`, rejected if inside `--out`); `cleared_transactions.csv` and wire `TxnEvent.to_dict()` contain zero ground-truth fraud fields.
+- **Live fraud wave injector (`src/hackathon/stream/generator.py`):** Emits `card_present: bool`, `merchant_id: str`, and `terminal_id: str` in `TxnEvent.payload` (live and backfill), supports `"fraud-wave"` in `LiveEventGenerator(scenario=...)` and `switch_scenario("fraud-wave")`, exposes thread-safe `inject_fraud_wave(*, signature_mix="mixed", duration_s=90, intensity=5.0, now_ms=None) -> dict` (validated via `FraudWaveCommand`, preserving monotonic `ts_ms`, unique `event_id`s, `MAX_RATE_PER_SEC = 25.0`, and clean post-wave expiry back to `~0.2%` endemic rate), and provides isolated `last_truth_labels()` (bounded 20k ring) strictly for blind offline evaluation.
 
 
 ---

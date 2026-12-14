@@ -123,6 +123,32 @@ FOREIGN_DESTS: tuple[tuple[str, str, str, float], ...] = (
     ("764", "THA", "BANGKOK", 0.026),
 )
 
+# Canonical 7 fraud signatures & 4 hard-negative look-alikes (SPEC.md [FRAUD-1] / [FRAUD-GEN-1]).
+FRAUD_SIGNATURES: tuple[str, ...] = (
+    "CARD_TESTING_LADDER",
+    "VELOCITY_BURST",
+    "IMPOSSIBLE_TRAVEL",
+    "DORMANT_ATO",
+    "PEER_CHANNEL_BREAK",
+    "BIN_MERCHANT_WAVE",
+    "SPLIT_TICKET_STRUCTURING",
+)
+
+HARD_NEGATIVE_TYPES: tuple[str, ...] = (
+    "BENIGN_TRAVEL_GAP",
+    "BENIGN_PARKING_MICRO",
+    "BENIGN_RECURRING_SUB",
+    "BENIGN_WHALE_SINGLE",
+)
+
+ECOM_MCCS: frozenset[str] = frozenset({"5999", "5964", "4899"})
+
+LONG_HAUL_DESTS: tuple[tuple[str, str, str, float], ...] = (
+    ("840", "USA", "NEW YORK", 0.88),
+    ("392", "JPN", "TOKYO", 0.0058),
+    ("702", "SGP", "SINGAPORE", 0.66),
+)
+
 SCENARIOS: dict[str, dict[str, object]] = {
     "baseline": {
         "payment_weights": {
@@ -250,6 +276,32 @@ SCENARIOS: dict[str, dict[str, object]] = {
         "fx_boost": 0.0,
         "dirty": False,
     },
+    "fraud-wave": {
+        "payment_weights": {
+            "TRANSACTOR": 0.62,
+            "CONVENIENCE_REVOLVER": 0.12,
+            "CHRONIC_REVOLVER": 0.10,
+            "CASH_GAMBLING_STRESS": 0.08,
+            "DELINQUENT_DISTRESSED": 0.08,
+        },
+        "persona_weights": {
+            "EVERYDAY_DOMESTIC": 0.42,
+            "AFFLUENT_TRAVEL_FX": 0.16,
+            "DIGITAL_ECOM": 0.20,
+            "COMMERCIAL_BUSINESS": 0.12,
+            "LOW_ACTIVITY_DORMANT": 0.10,
+        },
+        "trajectory_weights": {
+            "STABLE": 0.64,
+            "GROWING": 0.14,
+            "SILENT_ATTRITION": 0.12,
+            "EMERGING_STRESS": 0.10,
+        },
+        "spend_scale": 1.0,
+        "fx_boost": 0.0,
+        "dirty": False,
+        "fraud_wave": True,
+    },
 }
 
 PERSONA_PROFILES: dict[str, dict[str, object]] = {
@@ -376,6 +428,226 @@ def _write_csv(
             sw.writerows(rows[:sample_n])
 
 
+def _fmt_time(t: dt.datetime) -> str:
+    return f"{t.hour:02d}.{t.minute:02d}.{t.second:02d}"
+
+
+def _make_merchant_id(rng: random.Random) -> str:
+    return str(rng.randint(100000000000000, 999999999999999))
+
+
+def _make_terminal_id(rng: random.Random) -> str:
+    return "".join(rng.choices("0123456789ABCDEFGHJKLMNPQRSTUVWX", k=8))
+
+
+def _build_episode_txns(
+    *,
+    kind: str,
+    is_fraud: bool,
+    anchor_date: dt.date,
+    credit_limit_chf: float,
+    organic_amts: list[float],
+    ticket_mu: float,
+    ticket_sigma: float,
+    acct_amt_mult: float,
+    spend_scale: float,
+    rng: random.Random,
+    shared_merchant: tuple[str, str, str] | None = None,
+    shared_anchor_dt: dt.datetime | None = None,
+) -> list[tuple[dt.datetime, str, str, float, str, str, str, float | None, str, str, str]]:
+    """Build coherent multi-event fraud or hard-negative transaction tuples.
+
+    Returns tuples of:
+    (ts_dt, code, mcc, amt_chf, t_curr, m_country, m_city, fx_rate_or_none,
+     m_name, m_id, term_id)
+    """
+    specs: list[tuple[dt.datetime, str, str, float, str, str, str, float | None, str, str, str]] = []
+    if shared_anchor_dt is not None:
+        t0 = shared_anchor_dt
+    elif kind == "SPLIT_TICKET_STRUCTURING":
+        t0 = dt.datetime(
+            anchor_date.year, anchor_date.month, anchor_date.day,
+            rng.randint(1, 3), rng.randint(0, 40), rng.randint(0, 59),
+        )
+    elif kind == "BENIGN_TRAVEL_GAP":
+        t0 = dt.datetime(
+            anchor_date.year, anchor_date.month, anchor_date.day,
+            rng.randint(8, 10), rng.randint(0, 45), rng.randint(0, 59),
+        )
+    else:
+        t0 = dt.datetime(
+            anchor_date.year, anchor_date.month, anchor_date.day,
+            rng.randint(9, 19), rng.randint(0, 45), rng.randint(0, 59),
+        )
+
+    if is_fraud and kind == "CARD_TESTING_LADDER":
+        n_probes = rng.choice((3, 4))
+        probe_cap = max(1.0, round(credit_limit_chf * 0.0035, 2))
+        probes: list[float] = []
+        cur_dt = t0
+        for _ in range(n_probes):
+            amt = round(max(1.0, min(probe_cap, credit_limit_chf * rng.uniform(0.0012, 0.0032))), 2)
+            probes.append(amt)
+            mcc = rng.choice(("5999", "5964"))
+            m_name = rng.choice(MERCHANTS_BY_MCC[mcc])
+            specs.append((
+                cur_dt, "1030", mcc, amt, "756", "CHE", "ZURICH", None,
+                m_name, _make_merchant_id(rng), "",
+            ))
+            cur_dt = cur_dt + dt.timedelta(seconds=rng.randint(35, 95))
+        cashout_amt = round(
+            min(credit_limit_chf * 0.65, max(probes) * rng.uniform(15.0, 24.0)), 2
+        )
+        co_mcc = rng.choice(("5732", "5944"))
+        co_name = rng.choice(MERCHANTS_BY_MCC[co_mcc])
+        specs.append((
+            cur_dt + dt.timedelta(seconds=rng.randint(45, 110)),
+            "1030", co_mcc, cashout_amt, "756", "CHE", "ZURICH", None,
+            co_name, _make_merchant_id(rng), _make_terminal_id(rng),
+        ))
+
+    elif is_fraud and kind == "VELOCITY_BURST":
+        n_swipes = rng.choice((5, 6, 7))
+        ticket = round(max(35.0, min(220.0, credit_limit_chf * 0.02)), 2)
+        cur_dt = t0
+        burst_mccs = ("5999", "5732", "5311", "5651", "5964")
+        for idx in range(n_swipes):
+            mcc = burst_mccs[idx % len(burst_mccs)]
+            m_name = rng.choice(MERCHANTS_BY_MCC[mcc])
+            term = "" if mcc in ECOM_MCCS else _make_terminal_id(rng)
+            specs.append((
+                cur_dt, "1030", mcc, ticket, "756", "CHE", "ZURICH", None,
+                m_name, _make_merchant_id(rng), term,
+            ))
+            cur_dt = cur_dt + dt.timedelta(seconds=rng.randint(6, 24))
+
+    elif is_fraud and kind == "IMPOSSIBLE_TRAVEL":
+        mcc1 = rng.choice(("5812", "5411", "5311"))
+        mcc2 = rng.choice(("5812", "5311", "7011"))
+        t_curr, m_country, m_city, fx_rate = rng.choice(LONG_HAUL_DESTS)
+        amt1 = round(max(25.0, min(180.0, credit_limit_chf * 0.015)), 2)
+        amt2 = round(max(65.0, min(420.0, credit_limit_chf * 0.04)), 2)
+        specs.append((
+            t0, "1030", mcc1, amt1, "756", "CHE", "ZURICH", None,
+            rng.choice(MERCHANTS_BY_MCC[mcc1]), _make_merchant_id(rng), _make_terminal_id(rng),
+        ))
+        specs.append((
+            t0 + dt.timedelta(seconds=rng.randint(12 * 60, 32 * 60)),
+            "1030", mcc2, amt2, t_curr, m_country, m_city, fx_rate,
+            rng.choice(MERCHANTS_BY_MCC[mcc2]), _make_merchant_id(rng), _make_terminal_id(rng),
+        ))
+
+    elif is_fraud and kind == "DORMANT_ATO":
+        n_hits = rng.choice((2, 3))
+        total_burn = credit_limit_chf * rng.uniform(0.38, 0.48)
+        per_hit = round(total_burn / n_hits, 2)
+        t_curr, m_country, m_city, fx_rate = rng.choice(LONG_HAUL_DESTS)
+        cur_dt = t0
+        for idx in range(n_hits):
+            mcc = ("5094", "5944", "7995")[idx % 3]
+            code = "1040" if mcc == "7995" else "1030"
+            m_name = rng.choice(MERCHANTS_BY_MCC[mcc])
+            specs.append((
+                cur_dt, code, mcc, per_hit, t_curr, m_country, m_city, fx_rate,
+                m_name, _make_merchant_id(rng), _make_terminal_id(rng),
+            ))
+            cur_dt = cur_dt + dt.timedelta(seconds=rng.randint(180, 420))
+
+    elif is_fraud and kind == "PEER_CHANNEL_BREAK":
+        sorted_org = sorted(organic_amts)
+        med = sorted_org[len(sorted_org) // 2] if sorted_org else 45.0
+        n_hits = rng.choice((2, 3))
+        t_curr, m_country, m_city, fx_rate = rng.choice(LONG_HAUL_DESTS)
+        cur_dt = t0
+        choices = (("1040", "7995"), ("1140", "6011"), ("1030", "5094"))
+        for idx in range(n_hits):
+            code, mcc = choices[idx % len(choices)]
+            amt = round(
+                min(credit_limit_chf * 0.45, max(med * rng.uniform(4.2, 5.8), 220.0)), 2
+            )
+            m_name = rng.choice(MERCHANTS_BY_MCC[mcc])
+            specs.append((
+                cur_dt, code, mcc, amt, t_curr, m_country, m_city, fx_rate,
+                m_name, _make_merchant_id(rng), _make_terminal_id(rng),
+            ))
+            cur_dt = cur_dt + dt.timedelta(seconds=rng.randint(180, 420))
+
+    elif is_fraud and kind == "BIN_MERCHANT_WAVE":
+        m_id, term_id, m_name = shared_merchant or (
+            "990000000000001", "CMP00001", "COMPROMISED POS EXAMPLE"
+        )
+        cur_dt = t0
+        for _ in range(2):
+            amt = round(max(12.0, min(95.0, credit_limit_chf * 0.008)), 2)
+            specs.append((
+                cur_dt, "1030", "5732", amt, "756", "CHE", "ZURICH", None,
+                m_name, m_id, term_id,
+            ))
+            cur_dt = cur_dt + dt.timedelta(seconds=rng.randint(12, 28))
+
+    elif is_fraud and kind == "SPLIT_TICKET_STRUCTURING":
+        n_splits = rng.choice((4, 5))
+        sorted_org = sorted(organic_amts)
+        emp_q90 = sorted_org[int(0.9 * (len(sorted_org) - 1))] if sorted_org else 0.0
+        theo_q90 = math.exp(ticket_mu + 1.2816 * ticket_sigma) * acct_amt_mult * spend_scale
+        base_q90 = max(emp_q90, theo_q90, 90.0)
+        split_base = round(min(credit_limit_chf * 0.16, (base_q90 * 1.48) / n_splits), 2)
+        mcc = rng.choice(("5311", "5732"))
+        m_name = rng.choice(MERCHANTS_BY_MCC[mcc])
+        m_id = _make_merchant_id(rng)
+        term_id = _make_terminal_id(rng)
+        cur_dt = t0
+        for _ in range(n_splits):
+            amt = round(max(10.0, split_base * (1.0 + rng.uniform(-0.02, 0.02))), 2)
+            specs.append((
+                cur_dt, "1030", mcc, amt, "756", "CHE", "ZURICH", None,
+                m_name, m_id, term_id,
+            ))
+            cur_dt = cur_dt + dt.timedelta(seconds=rng.randint(45, 130))
+
+    elif (not is_fraud) and kind == "BENIGN_TRAVEL_GAP":
+        t_curr, m_country, m_city, fx_rate = ("840", "USA", "NEW YORK", 0.88)
+        specs.append((
+            t0, "1030", "5812", round(rng.uniform(35.0, 95.0), 2),
+            "756", "CHE", "ZURICH", None,
+            rng.choice(MERCHANTS_BY_MCC["5812"]), _make_merchant_id(rng), _make_terminal_id(rng),
+        ))
+        gap_s = rng.randint(9 * 3600 + 1800, 12 * 3600 + 1800)  # 9.5h..12.5h (>8h, <670 km/h)
+        specs.append((
+            t0 + dt.timedelta(seconds=gap_s),
+            "1030", "7011", round(rng.uniform(180.0, 460.0), 2),
+            t_curr, m_country, m_city, fx_rate,
+            rng.choice(MERCHANTS_BY_MCC["7011"]), _make_merchant_id(rng), _make_terminal_id(rng),
+        ))
+
+    elif (not is_fraud) and kind == "BENIGN_PARKING_MICRO":
+        n_micro = rng.choice((3, 4))
+        cur_dt = t0
+        for _ in range(n_micro):
+            amt = round(min(credit_limit_chf * 0.003, rng.uniform(2.4, 4.6)), 2)
+            specs.append((
+                cur_dt, "1030", "4111", max(1.0, amt), "756", "CHE", "ZURICH", None,
+                rng.choice(MERCHANTS_BY_MCC["4111"]), _make_merchant_id(rng), _make_terminal_id(rng),
+            ))
+            cur_dt = cur_dt + dt.timedelta(seconds=rng.randint(60, 160))
+
+    elif (not is_fraud) and kind == "BENIGN_RECURRING_SUB":
+        amt = rng.choice((19.90, 29.90))
+        specs.append((
+            t0, "1030", "4899", amt, "756", "CHE", "ZURICH", None,
+            "STREAMFLIX.EXAMPLE", "880000000004899", "",
+        ))
+
+    elif (not is_fraud) and kind == "BENIGN_WHALE_SINGLE":
+        amt = round(min(credit_limit_chf * 0.22, max(1200.0, credit_limit_chf * 0.18)), 2)
+        specs.append((
+            t0, "1030", "8099", amt, "756", "CHE", "ZURICH", None,
+            "MED PRAXIS", _make_merchant_id(rng), _make_terminal_id(rng),
+        ))
+
+    return specs
+
+
 def generate_dataset(
     *,
     customers_n: int,
@@ -386,9 +658,16 @@ def generate_dataset(
     scenario: str = "baseline",
     sample_n: int | None = None,
     truth_out: Path | None = None,
+    fraud_truth_out: Path | None = None,
+    endemic_fraud: bool = False,
 ) -> None:
     if scenario not in SCENARIOS:
         raise ValueError(f"Unknown scenario '{scenario}'. Valid: {sorted(SCENARIOS)}")
+    if fraud_truth_out is not None and (
+        out_dir.resolve() in fraud_truth_out.resolve().parents
+        or fraud_truth_out.resolve() == out_dir.resolve()
+    ):
+        raise ValueError("--fraud-truth-out must be outside --out to preserve model blindness")
 
     cfg = SCENARIOS[scenario]
     pay_weights: dict[str, float] = cfg["payment_weights"]  # type: ignore[assignment]
@@ -397,10 +676,13 @@ def generate_dataset(
     spend_scale = float(cfg["spend_scale"])  # type: ignore[arg-type]
     fx_boost = float(cfg["fx_boost"])  # type: ignore[arg-type]
     is_dirty = bool(cfg["dirty"])
+    is_fraud_wave = bool(cfg.get("fraud_wave", False))
+    do_fraud = is_fraud_wave or endemic_fraud
 
     end_year, end_month = (int(p) for p in end_ym.split("-"))
     rng = random.Random(seed)
     noise_rng = random.Random(seed ^ 0x5F3759DF)
+    fraud_rng = random.Random(seed ^ 0xF4A0D137)
 
     out_dir.mkdir(parents=True, exist_ok=True)
     sample_dir = out_dir / "sample" if sample_n else None
@@ -411,10 +693,67 @@ def generate_dataset(
     stmt_rows: list[list[str]] = []
     txn_rows: list[list[str]] = []
     truth_rows: list[list[str]] = []
+    fraud_truth_rows: list[list[str]] = []
 
     txn_seq = 100000
+    ep_seq = 0
 
-    for _ in range(customers_n):
+    def _record_txn(
+        row: list[str],
+        *,
+        is_fraud_truth: str = "0",
+        fraud_signature_truth: str = "",
+        episode_id: str = "",
+        hard_negative_type: str = "",
+    ) -> None:
+        txn_rows.append(row)
+        if fraud_truth_out is not None:
+            fraud_truth_rows.append([
+                row[0], row[1], is_fraud_truth, fraud_signature_truth,
+                episode_id, hard_negative_type,
+            ])
+
+    # Pre-schedule BIN_MERCHANT_WAVE across >=4 distinct accounts on day 3 of the final cycle
+    # (day 3 is always inside [period_start, period_end] for preferred_cycle_day in 8..18).
+    bin_wave_plan: dict[int, list[tuple[str, dt.datetime, tuple[str, str, str]]]] = {}
+    if is_fraud_wave and customers_n >= 4:
+        n_bin_waves = max(1, customers_n // 35)
+        victims_per_wave = min(customers_n, max(4, min(6, customers_n // 10)))
+        for w_idx in range(1, n_bin_waves + 1):
+            ep_seq += 1
+            ep_id = f"ep-bin-{ep_seq:05d}"
+            w_day = min(6, 2 + (w_idx % 4))
+            base_dt = dt.datetime(end_year, end_month, w_day, 14, 10 + (w_idx % 20), 0)
+            shared_merch = (
+                f"99000{w_idx:010d}",
+                f"CMP{w_idx:05d}",
+                "COMPROMISED POS EXAMPLE",
+            )
+            chosen = fraud_rng.sample(range(customers_n), k=victims_per_wave)
+            for v_pos, c_idx in enumerate(chosen):
+                v_dt = base_dt + dt.timedelta(seconds=v_pos * 45)
+                bin_wave_plan.setdefault(c_idx, []).append((ep_id, v_dt, shared_merch))
+
+    # Track emitted fraud signatures & hard negatives so wave/endemic targets are met cleanly
+    non_bin_sigs = (
+        "CARD_TESTING_LADDER",
+        "VELOCITY_BURST",
+        "IMPOSSIBLE_TRAVEL",
+        "DORMANT_ATO",
+        "PEER_CHANNEL_BREAK",
+        "SPLIT_TICKET_STRUCTURING",
+    )
+    sig_counts: dict[str, int] = {s: 0 for s in non_bin_sigs}
+    hn_counts: dict[str, int] = {h: 0 for h in HARD_NEGATIVE_TYPES}
+    emitted_fraud_txns = 0
+    endemic_target_txns = max(4, round(customers_n * months * 13 * 0.002)) if (
+        endemic_fraud and not is_fraud_wave
+    ) else 0
+    wave_per_sig_target = max(1, customers_n // 25) if is_fraud_wave else 0
+    hn_per_type_target = max(2, customers_n // 40) if do_fraud else 0
+    endemic_sig_cursor = 0
+
+    for c_idx in range(customers_n):
         payment_class = _weighted_choice(rng, pay_weights)
         spend_persona = _weighted_choice(rng, persona_weights)
         trajectory_class = _weighted_choice(rng, traj_weights)
@@ -531,6 +870,7 @@ def generate_dataset(
         # Per-account organic noise multipliers
         acct_freq_mult = rng.uniform(0.75, 1.30)
         acct_amt_mult = rng.uniform(0.75, 1.35) * spend_scale
+        acct_organic_amts: list[float] = []
 
         for m_idx in range(months):
             # Month offset so m_idx = months - 1 is end_ym
@@ -565,7 +905,7 @@ def generate_dataset(
                 fee_r = round(fee_chf * 100)
                 debits_rappen += fee_r
                 txn_seq += 1
-                txn_rows.append([
+                _record_txn([
                     f"{period_start.year}{txn_seq:012d}", acct_id, "1070",
                     _fmt_date(period_start), "756", _fmt_chf(fee_chf), "756", _fmt_chf(fee_chf),
                     "", "DEBT", "", "1", "00.00.00", "JAHRESGEBUEHR", _fmt_date(period_start),
@@ -625,7 +965,7 @@ def generate_dataset(
                         highest_pay_chf = pay_chf
                         highest_pay_date = pay_date
                     txn_seq += 1
-                    txn_rows.append([
+                    _record_txn([
                         f"{pay_date.year}{txn_seq:012d}", acct_id, "1080",
                         _fmt_date(pay_date), "756", _fmt_chf(pay_chf), "756", _fmt_chf(pay_chf),
                         "", "CRED", "", "1", "00.00.00", "ZAHLUNG - DANKE", _fmt_date(pay_date),
@@ -639,7 +979,7 @@ def generate_dataset(
                     debits_rappen += int_rappen
                     int_chf = int_rappen / 100.0
                     txn_seq += 1
-                    txn_rows.append([
+                    _record_txn([
                         f"{period_end.year}{txn_seq:012d}", acct_id, "1010",
                         _fmt_date(period_end), "756", _fmt_chf(int_chf), "756", _fmt_chf(int_chf),
                         "", "DEBT", "", "1", "00.00.00", "ZINSEN", _fmt_date(period_end),
@@ -651,7 +991,7 @@ def generate_dataset(
                     late_rappen = 3000  # CHF 30
                     debits_rappen += late_rappen
                     txn_seq += 1
-                    txn_rows.append([
+                    _record_txn([
                         f"{period_end.year}{txn_seq:012d}", acct_id, "1060",
                         _fmt_date(period_end), "756", "30", "756", "30",
                         "", "DEBT", "", "1", "00.00.00", "MAHNGEBUEHR", _fmt_date(period_end),
@@ -739,8 +1079,10 @@ def generate_dataset(
 
                 post_rappen = round(post_amt * 100)
                 debits_rappen += post_rappen
+                if t_code == "1030":
+                    acct_organic_amts.append(post_amt)
                 txn_seq += 1
-                txn_rows.append([
+                _record_txn([
                     f"{t_date.year}{txn_seq:012d}", acct_id, out_t_code,
                     _fmt_date(t_date), t_curr, _fmt_chf(orig_amt), "756", _fmt_chf(post_amt),
                     c_hash, "DEBT", out_mcc, "1", t_time, desc, _fmt_date(p_date),
@@ -754,7 +1096,7 @@ def generate_dataset(
                     rev_code = "1130" if mcc in {"5999", "5964"} else "1120"
                     credits_rappen += post_rappen
                     txn_seq += 1
-                    txn_rows.append([
+                    _record_txn([
                         f"{p_date.year}{txn_seq:012d}", acct_id, rev_code,
                         _fmt_date(p_date), "756", _fmt_chf(post_amt), "756", _fmt_chf(post_amt),
                         c_hash, "CRED", out_mcc, "1", "00.00.00", desc, _fmt_date(p_date),
@@ -768,7 +1110,7 @@ def generate_dataset(
                 debits_rappen += whale_rappen
                 w_date = period_start + dt.timedelta(days=5)
                 txn_seq += 1
-                txn_rows.append([
+                _record_txn([
                     f"{w_date.year}{txn_seq:012d}", acct_id, "1030",
                     _fmt_date(w_date), "756", _fmt_chf(whale_chf), "756", _fmt_chf(whale_chf),
                     main_card_hash, "DEBT", "8099", "1", "10.15.00",
@@ -776,6 +1118,149 @@ def generate_dataset(
                     "", "", "", "999111", "999999999999999", "MED PRAXIS", "ZURICH", "CHE",
                     "WHALE001", "0",
                 ])
+
+            # Isolated fraud episodes & hard-negative look-alikes (final cycle; zero rng mutation)
+            if do_fraud and m_idx == months - 1:
+                injected_episodes: list[tuple[str, bool, str, dt.datetime | None, tuple[str, str, str] | None]] = []
+
+                # 1. Pre-scheduled BIN_MERCHANT_WAVE hits on this account
+                for bin_ep_id, bin_dt, bin_merch in bin_wave_plan.get(c_idx, ()):
+                    injected_episodes.append((
+                        "BIN_MERCHANT_WAVE", True, bin_ep_id, bin_dt, bin_merch
+                    ))
+
+                # 2. Account-level fraud episode (if not already a BIN wave victim)
+                acct_has_fraud = bool(injected_episodes)
+                if not acct_has_fraud:
+                    chosen_sig: str | None = None
+                    if is_fraud_wave:
+                        if (
+                            (spend_persona == "LOW_ACTIVITY_DORMANT" or trajectory_class == "SILENT_ATTRITION")
+                            and sig_counts["DORMANT_ATO"] < wave_per_sig_target
+                        ):
+                            chosen_sig = "DORMANT_ATO"
+                        elif (
+                            spend_persona == "EVERYDAY_DOMESTIC"
+                            and sig_counts["PEER_CHANNEL_BREAK"] < wave_per_sig_target
+                        ):
+                            chosen_sig = "PEER_CHANNEL_BREAK"
+                        else:
+                            general_sigs = (
+                                "CARD_TESTING_LADDER",
+                                "VELOCITY_BURST",
+                                "IMPOSSIBLE_TRAVEL",
+                                "SPLIT_TICKET_STRUCTURING",
+                            )
+                            needed = [s for s in general_sigs if sig_counts[s] < wave_per_sig_target]
+                            if needed:
+                                chosen_sig = min(needed, key=lambda s: sig_counts[s])
+                    elif emitted_fraud_txns < endemic_target_txns and fraud_rng.random() < max(
+                        0.03,
+                        (endemic_target_txns - emitted_fraud_txns)
+                        / max(1, (customers_n - c_idx) * 3),
+                    ):
+                        if spend_persona == "LOW_ACTIVITY_DORMANT" or trajectory_class == "SILENT_ATTRITION":
+                            chosen_sig = "DORMANT_ATO"
+                        elif spend_persona == "EVERYDAY_DOMESTIC":
+                            chosen_sig = ("PEER_CHANNEL_BREAK", "CARD_TESTING_LADDER", "VELOCITY_BURST")[endemic_sig_cursor % 3]
+                        else:
+                            chosen_sig = ("IMPOSSIBLE_TRAVEL", "SPLIT_TICKET_STRUCTURING", "CARD_TESTING_LADDER")[endemic_sig_cursor % 3]
+                        endemic_sig_cursor += 1
+
+                    if chosen_sig is not None:
+                        ep_seq += 1
+                        sig_counts[chosen_sig] += 1
+                        injected_episodes.append((
+                            chosen_sig, True, f"ep-{chosen_sig.lower()[:4]}-{ep_seq:05d}", None, None
+                        ))
+                        acct_has_fraud = True
+
+                # 3. Hard-negative benign look-alikes on non-fraud accounts
+                if not acct_has_fraud:
+                    chosen_hn: str | None = None
+                    if (
+                        spend_persona in {"AFFLUENT_TRAVEL_FX", "COMMERCIAL_BUSINESS"}
+                        and hn_counts["BENIGN_TRAVEL_GAP"] < hn_per_type_target
+                    ):
+                        chosen_hn = "BENIGN_TRAVEL_GAP"
+                    elif (
+                        spend_persona == "EVERYDAY_DOMESTIC"
+                        and hn_counts["BENIGN_PARKING_MICRO"] < hn_per_type_target
+                    ):
+                        chosen_hn = "BENIGN_PARKING_MICRO"
+                    elif (
+                        spend_persona in {"DIGITAL_ECOM", "EVERYDAY_DOMESTIC"}
+                        and hn_counts["BENIGN_RECURRING_SUB"] < hn_per_type_target
+                    ):
+                        chosen_hn = "BENIGN_RECURRING_SUB"
+                    elif (
+                        spend_persona in {"AFFLUENT_TRAVEL_FX", "COMMERCIAL_BUSINESS"}
+                        and hn_counts["BENIGN_WHALE_SINGLE"] < hn_per_type_target
+                    ):
+                        chosen_hn = "BENIGN_WHALE_SINGLE"
+
+                    if chosen_hn is not None:
+                        ep_seq += 1
+                        hn_counts[chosen_hn] += 1
+                        injected_episodes.append((
+                            chosen_hn, False, f"hn-{chosen_hn.lower()[7:11]}-{ep_seq:05d}", None, None
+                        ))
+
+                for ep_kind, ep_is_fraud, ep_id, sh_dt, sh_merch in injected_episodes:
+                    anchor_d = period_start + dt.timedelta(
+                        days=min(cycle_days, max(1, fraud_rng.randint(2, max(2, cycle_days - 2))))
+                    )
+                    ep_txns = _build_episode_txns(
+                        kind=ep_kind,
+                        is_fraud=ep_is_fraud,
+                        anchor_date=anchor_d,
+                        credit_limit_chf=credit_limit_chf,
+                        organic_amts=acct_organic_amts,
+                        ticket_mu=ticket_mu,
+                        ticket_sigma=ticket_sigma,
+                        acct_amt_mult=acct_amt_mult,
+                        spend_scale=spend_scale,
+                        rng=fraud_rng,
+                        shared_merchant=sh_merch,
+                        shared_anchor_dt=sh_dt,
+                    )
+                    for (
+                        e_dt, e_code, e_mcc, e_amt, e_curr, e_country, e_city,
+                        e_fx, e_mname, e_mid, e_tid,
+                    ) in ep_txns:
+                        if e_fx is not None:
+                            e_mk_pct = "1.75"
+                            e_orig = round(e_amt / e_fx, 2)
+                            e_mk_amt = round(e_amt * 0.0175, 2)
+                            e_post = round(e_amt + e_mk_amt, 2)
+                            e_ex = f"{e_fx:.3f}".rstrip("0").rstrip(".")
+                            e_mk_str = _fmt_chf(e_mk_amt)
+                        else:
+                            e_mk_pct, e_mk_str, e_ex = "", "", ""
+                            e_orig = e_amt
+                            e_post = e_amt
+                        e_date = e_dt.date()
+                        e_pdate = min(period_end, e_date)
+                        e_rappen = round(e_post * 100)
+                        debits_rappen += e_rappen
+                        txn_seq += 1
+                        e_auth = f"{fraud_rng.randint(0, 999999):06d}"
+                        e_desc = f"{e_mname:<22} {e_city:<12} {e_country}"
+                        _record_txn(
+                            [
+                                f"{e_date.year}{txn_seq:012d}", acct_id, e_code,
+                                _fmt_date(e_date), e_curr, _fmt_chf(e_orig), "756", _fmt_chf(e_post),
+                                main_card_hash, "DEBT", e_mcc, "1", _fmt_time(e_dt), e_desc,
+                                _fmt_date(e_pdate), e_mk_pct, e_mk_str, e_ex, e_auth, e_mid,
+                                e_mname, e_city, e_country, e_tid, "0",
+                            ],
+                            is_fraud_truth="1" if ep_is_fraud else "0",
+                            fraud_signature_truth=ep_kind if ep_is_fraud else "",
+                            episode_id=ep_id,
+                            hard_negative_type="" if ep_is_fraud else ep_kind,
+                        )
+                        if ep_is_fraud:
+                            emitted_fraud_txns += 1
 
             closing_rappen = opening_rappen + debits_rappen - credits_rappen
             if closing_rappen < 0:
@@ -925,6 +1410,20 @@ def generate_dataset(
             ))
             tw.writerows(truth_rows)
 
+    if fraud_truth_out is not None:
+        fraud_truth_out.parent.mkdir(parents=True, exist_ok=True)
+        with fraud_truth_out.open("w", encoding="utf-8", newline="") as ff:
+            fw = csv.writer(ff)
+            fw.writerow((
+                "transaction_id",
+                "account_id",
+                "is_fraud_truth",
+                "fraud_signature_truth",
+                "episode_id",
+                "hard_negative_type",
+            ))
+            fw.writerows(fraud_truth_rows)
+
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
@@ -947,6 +1446,16 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional isolated CSV path for latent 3-axis ground truth (outside --out)",
     )
+    p.add_argument(
+        "--fraud-truth-out",
+        default=None,
+        help="Optional isolated CSV path for transaction-level fraud truth (outside --out)",
+    )
+    p.add_argument(
+        "--endemic-fraud",
+        action="store_true",
+        help="Inject ~0.2%% endemic baseline fraud and hard-negative look-alikes",
+    )
     return p
 
 
@@ -954,8 +1463,14 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     out_dir = Path(args.out)
     truth_out = Path(args.truth_out) if args.truth_out else None
+    fraud_truth_out = Path(args.fraud_truth_out) if args.fraud_truth_out else None
     if truth_out is not None and out_dir.resolve() in truth_out.resolve().parents:
         raise ValueError("--truth-out must be outside --out to preserve model blindness")
+    if fraud_truth_out is not None and (
+        out_dir.resolve() in fraud_truth_out.resolve().parents
+        or fraud_truth_out.resolve() == out_dir.resolve()
+    ):
+        raise ValueError("--fraud-truth-out must be outside --out to preserve model blindness")
     generate_dataset(
         customers_n=args.customers,
         months=args.months,
@@ -965,6 +1480,8 @@ def main(argv: list[str] | None = None) -> int:
         scenario=args.scenario,
         sample_n=args.sample,
         truth_out=truth_out,
+        fraud_truth_out=fraud_truth_out,
+        endemic_fraud=bool(args.endemic_fraud),
     )
     return 0
 
