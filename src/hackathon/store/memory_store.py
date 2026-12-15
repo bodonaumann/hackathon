@@ -8,6 +8,7 @@ import json
 import threading
 import time
 from collections.abc import AsyncIterator, Sequence
+from pathlib import Path
 from typing import Any
 
 from hackathon.live_contracts import (
@@ -23,11 +24,13 @@ from hackathon.live_contracts import (
     TxnEvent,
 )
 from hackathon.store.protocol import (
+    CANONICAL_LOAD_ORDER,
     FIXED_ROLLUP_TABLES,
     RETENTION_MS,
     MutableRollup,
     cycle_ym_to_ts_ms,
     encode_notify_payload,
+    iter_canonical_csv_tables,
     preaggregate_rollups,
     ts_to_cycle_ym,
     validate_query_args,
@@ -56,6 +59,9 @@ class InMemoryEventStore:
         self._bpmn_events: list[tuple[int, BpmnStateEvent]] = []
         self._fraud_surges: dict[str, FraudSurgeEvent] = {}
         self._account_states: dict[str, dict[str, Any]] = {}
+        self._canonical_tables: dict[str, dict[str, dict[str, str]]] = {
+            tbl: {} for tbl in CANONICAL_LOAD_ORDER
+        }
         self._listeners: dict[
             str, list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any] | None]]]
         ] = {ch: [] for ch in ALLOWED_CHANNELS}
@@ -327,6 +333,86 @@ class InMemoryEventStore:
     def health_check(self) -> bool:
         with self._lock:
             return not self._closed
+
+    def import_dataset_zip(self, source: str | Path) -> dict[str, int]:
+        pk_map = {
+            "merchant_categories": "mcc",
+            "txn_type_codes": "txn_type_code",
+            "customers": "customer_id",
+            "accounts": "account_id",
+            "cards": "card_id",
+            "account_statements": "statement_id",
+            "cleared_transactions": "transaction_id",
+        }
+        loaded = list(iter_canonical_csv_tables(source))
+        with self._lock:
+            for tbl, _cols, rows in loaded:
+                pk_col = pk_map[tbl]
+                bucket = self._canonical_tables[tbl]
+                for row in rows:
+                    pk_val = row[pk_col]
+                    if pk_val not in bucket:
+                        bucket[pk_val] = dict(row)
+            return {tbl: len(self._canonical_tables[tbl]) for tbl in CANONICAL_LOAD_ORDER}
+
+    def fetch_canonical_accounts(self, limit: int = 500) -> list[dict[str, Any]]:
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError(f"limit must be an integer >= 1, got {limit!r}")
+        with self._lock:
+            customers = self._canonical_tables["customers"]
+            rows: list[dict[str, Any]] = []
+            for acct_id in sorted(self._canonical_tables["accounts"]):
+                a = self._canonical_tables["accounts"][acct_id]
+                c = customers.get(a.get("customer_id", ""), {})
+                rows.append(
+                    {
+                        "account_id": acct_id,
+                        "customer_id": a.get("customer_id", ""),
+                        "credit_limit_chf": float(a.get("credit_limit_amt") or 0.0),
+                        "current_balance_chf": round(
+                            int(a.get("current_balance_amt") or 0) / 100.0, 2
+                        ),
+                        "fixed_payment_code": a.get("fixed_payment_code") or "FULL",
+                        "segment_code": a.get("segment_code") or "PRIVATE",
+                        "branch_code": c.get("branch_code") or "",
+                    }
+                )
+                if len(rows) >= limit:
+                    break
+            return rows
+
+    def canonical_dataset_summary(self) -> dict[str, Any]:
+        with self._lock:
+            counts = {tbl: len(self._canonical_tables[tbl]) for tbl in CANONICAL_LOAD_ORDER}
+            accts = list(self._canonical_tables["accounts"].values())
+            stmts = list(self._canonical_tables["account_statements"].values())
+            acct_n = len(accts)
+            tot_limit = sum(float(a.get("credit_limit_amt") or 0.0) for a in accts)
+            tot_bal = sum(int(a.get("current_balance_amt") or 0) / 100.0 for a in accts)
+            stmt_n = len(stmts)
+            stmt_ok = sum(
+                1
+                for s in stmts
+                if int(s.get("opening_balance_amt") or 0)
+                + int(s.get("total_debits_amt") or 0)
+                - int(s.get("total_credits_amt") or 0)
+                == int(s.get("closing_balance_amt") or 0)
+            )
+            return {
+                "loaded": acct_n > 0,
+                "counts": counts,
+                "accounts_chf": {
+                    "count": acct_n,
+                    "total_credit_limit_chf": round(tot_limit, 2),
+                    "avg_credit_limit_chf": round(tot_limit / acct_n, 2) if acct_n else 0.0,
+                    "total_current_balance_chf": round(tot_bal, 2),
+                },
+                "statements_chf": {
+                    "count": stmt_n,
+                    "statement_math_ok_count": stmt_ok,
+                    "statement_math_ok_rate": round(stmt_ok / stmt_n, 6) if stmt_n else 1.0,
+                },
+            }
 
     def notify_channel(self, payload: dict[str, Any], channel: str = "hackathon_events") -> None:
         ch, raw = encode_notify_payload(payload, channel)

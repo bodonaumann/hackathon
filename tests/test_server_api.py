@@ -1915,5 +1915,63 @@ def test_control_fraud_wave_stop_auth_validation_and_immediate_normal_reset() ->
     asyncio.run(_run())
 
 
+def test_canonical_7_table_import_seeds_live_generator_and_dataset_summary(tmp_path: Any) -> None:
+    """Loading 7 CSVs into store must seed LiveEventGenerator with real canonical account_ids and power /api/dataset/summary."""
+    from hackathon.synth.generate import generate_dataset
+
+    data_dir = tmp_path / "canonical_seed"
+    generate_dataset(
+        customers_n=10,
+        months=2,
+        end_ym="2026-11",
+        seed=42,
+        out_dir=data_dir,
+        scenario="baseline",
+    )
+
+    store = InMemoryEventStore()
+    store.init_schema()
+    counts_first = store.import_dataset_zip(data_dir)
+    counts_second = store.import_dataset_zip(data_dir)
+    assert counts_first == counts_second
+    assert counts_first["accounts"] == 10
+    assert counts_first["customers"] >= 10
+    assert counts_first["account_statements"] == 20
+    assert counts_first["cleared_transactions"] > 0
+    assert counts_first["merchant_categories"] > 0
+    assert counts_first["txn_type_codes"] > 0
+
+    canonical_accts = store.fetch_canonical_accounts(limit=50)
+    assert len(canonical_accts) == 10
+    canonical_ids = {a["account_id"] for a in canonical_accts}
+
+    async def _run() -> None:
+        rt = LiveRuntime(config=_make_config(), store=store)
+        app = create_app(rt)
+        async with app.router.lifespan_context(app):
+            batch = rt.generator.next_batch(count=15, now_ms=BASE_TS_MS)
+            assert batch
+            assert all(ev.account_id in canonical_ids for ev in batch), (
+                f"Expected live events to use canonical account_ids, got {[e.account_id for e in batch[:3]]}"
+            )
+
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                health = (await client.get("/api/health")).json()
+                assert health["canonical_accounts"] == 10
+
+                summary_resp = await client.get("/api/dataset/summary")
+                assert summary_resp.status_code == 200
+                summary = summary_resp.json()
+                assert summary["loaded"] is True
+                assert summary["counts"]["accounts"] == 10
+                assert summary["counts"]["account_statements"] == 20
+                assert summary["statements_chf"]["statement_math_ok_rate"] == 1.0
+                assert summary["accounts_chf"]["avg_credit_limit_chf"] > 0.0
+
+    asyncio.run(_run())
+
+
+
 
 

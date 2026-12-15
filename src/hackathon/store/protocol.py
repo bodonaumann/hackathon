@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import json
-from collections.abc import AsyncIterator, Sequence
+import zipfile
+from collections.abc import AsyncIterator, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path, PurePosixPath
 from typing import Any, Protocol, runtime_checkable
 
 from hackathon.live_contracts import (
@@ -42,6 +46,70 @@ FIXED_ROLLUP_TABLES: dict[str, str] = {
 SPEND_ROLES: frozenset[str] = frozenset({"organic_spend", "spend"})
 REVERSAL_ROLES: frozenset[str] = frozenset({"spend_reversal", "payment_reversal"})
 NOTIFY_MAX_BYTES: int = 7999
+
+CANONICAL_LOAD_ORDER: tuple[str, ...] = (
+    "merchant_categories",
+    "txn_type_codes",
+    "customers",
+    "accounts",
+    "cards",
+    "account_statements",
+    "cleared_transactions",
+)
+
+
+def convert_canonical_cell(col: str, raw: str) -> str | None:
+    """Normalize one raw CSV cell for PostgreSQL DATE/TIME/NULL compatibility."""
+    if raw == "":
+        return None
+    if col == "txn_time":
+        return raw.replace(".", ":")
+    if col in ("birth_date", "holder_birth_date") and len(raw) == 9 and raw[2] == "-" and raw[6] == "-":
+        dd, mon, yy = raw.split("-")
+        yyyy = f"19{yy}" if int(yy) > 26 else f"20{yy}"
+        return f"{dd}-{mon}-{yyyy}"
+    return raw
+
+
+def iter_canonical_csv_tables(
+    source: str | Path,
+) -> Iterator[tuple[str, list[str], list[dict[str, str]]]]:
+    """Yield ``(table_name, columns, rows)`` in FK load order from a CSV directory or ``.zip``."""
+    src_path = Path(source)
+    if src_path.is_file() and src_path.suffix.lower() == ".zip":
+        with zipfile.ZipFile(src_path) as zf:
+            members: dict[str, str] = {}
+            for name in zf.namelist():
+                if name.endswith("/"):
+                    continue
+                p = PurePosixPath(name)
+                parts_l = [part.lower() for part in p.parts]
+                if "__macosx" in parts_l or "sample" in parts_l[:-1] or p.name.startswith("."):
+                    continue
+                if p.name not in members or len(p.parts) < len(PurePosixPath(members[p.name]).parts):
+                    members[p.name] = name
+            for tbl in CANONICAL_LOAD_ORDER:
+                csv_name = f"{tbl}.csv"
+                if csv_name not in members:
+                    raise FileNotFoundError(f"Missing {csv_name} in archive {src_path}")
+                with zf.open(members[csv_name]) as raw_fh:
+                    reader = csv.DictReader(io.TextIOWrapper(raw_fh, encoding="utf-8-sig"))
+                    cols = list(reader.fieldnames or [])
+                    yield tbl, cols, list(reader)
+        return
+
+    if src_path.is_dir():
+        for tbl in CANONICAL_LOAD_ORDER:
+            fp = src_path / f"{tbl}.csv"
+            if not fp.is_file():
+                raise FileNotFoundError(f"Missing {fp}")
+            with fp.open("r", encoding="utf-8-sig", newline="") as fh:
+                reader = csv.DictReader(fh)
+                cols = list(reader.fieldnames or [])
+                yield tbl, cols, list(reader)
+        return
+
+    raise FileNotFoundError(f"Dataset source must be a CSV directory or .zip file: {src_path}")
 
 
 @dataclass(slots=True)
@@ -232,6 +300,9 @@ class EventStore(Protocol):
     def recent_fraud_events(self, limit: int = 50) -> list[tuple[int, TxnEvent]]: ...
     def upsert_account_states(self, states: Sequence[dict[str, Any]]) -> None: ...
     def list_account_states(self, limit: int = 500) -> list[dict[str, Any]]: ...
+    def import_dataset_zip(self, source: str | Path) -> dict[str, int]: ...
+    def fetch_canonical_accounts(self, limit: int = 500) -> list[dict[str, Any]]: ...
+    def canonical_dataset_summary(self) -> dict[str, Any]: ...
     def prune_retention(self, now_ms: int) -> dict[str, int]: ...
     def health_check(self) -> bool: ...
     def notify_channel(

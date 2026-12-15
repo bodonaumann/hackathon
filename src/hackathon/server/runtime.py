@@ -755,6 +755,12 @@ class LiveRuntime:
         self._thread_stop.clear()
         self._loop = asyncio.get_running_loop()
         await anyio.to_thread.run_sync(self.store.init_schema)
+        canonical_accounts = await anyio.to_thread.run_sync(
+            self.store.fetch_canonical_accounts, 500
+        )
+        if canonical_accounts:
+            seeded_n = self.generator.seed_canonical_accounts(canonical_accounts)
+            logger.info("Seeded LiveEventGenerator with %d canonical accounts from store", seeded_n)
         await anyio.to_thread.run_sync(self.seed_fraud_baseline)
         if self.config.demo_generator_enabled:
             # Clear stale pre-restart SURGE/ELEVATED row from DB so fresh live demo boots cleanly in NORMAL.

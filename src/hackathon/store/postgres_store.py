@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import argparse
+import csv
+import io
 import json
+import os
 import re
 import time
 from collections.abc import AsyncIterator, Sequence
+from pathlib import Path
 from typing import Any
 
 import psycopg
@@ -26,10 +31,13 @@ from hackathon.live_contracts import (
     TxnEvent,
 )
 from hackathon.store.protocol import (
+    CANONICAL_LOAD_ORDER,
     FIXED_ROLLUP_TABLES,
     RETENTION_MS,
+    convert_canonical_cell,
     cycle_ym_to_ts_ms,
     encode_notify_payload,
+    iter_canonical_csv_tables,
     preaggregate_rollups,
     ts_to_cycle_ym,
     validate_query_args,
@@ -41,6 +49,179 @@ from hackathon.store.protocol import (
 
 _SCHEMA_NAME_RE = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
 _PRUNE_BATCH_SIZE = 5_000
+
+# Canonical 7-table Swiss card dataset DDL (mirrors docker/postgres-init/02-hackathon-schema.sql Part A).
+_CANONICAL_7_TABLE_DDL: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS merchant_categories (
+        mcc TEXT PRIMARY KEY,
+        category_name TEXT NOT NULL,
+        mcc_group TEXT NOT NULL,
+        group_name TEXT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_merchant_categories_group ON merchant_categories (mcc_group)",
+    """
+    CREATE TABLE IF NOT EXISTS txn_type_codes (
+        institution_code TEXT NOT NULL,
+        txn_type_code TEXT PRIMARY KEY,
+        description TEXT NOT NULL,
+        type_group TEXT NOT NULL,
+        debit_credit_code TEXT NOT NULL CHECK (debit_credit_code IN ('DEBT', 'CRED'))
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS customers (
+        customer_id TEXT PRIMARY KEY,
+        first_name TEXT NOT NULL,
+        family_name TEXT NOT NULL,
+        birth_date DATE,
+        language_code TEXT,
+        gender_code TEXT,
+        branch_code TEXT,
+        main_contact_id TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS accounts (
+        institution_code TEXT NOT NULL,
+        account_type_code TEXT NOT NULL,
+        account_id TEXT PRIMARY KEY,
+        customer_id TEXT NOT NULL REFERENCES customers (customer_id),
+        credit_limit_amt NUMERIC(14, 2) NOT NULL,
+        cash_limit_amt NUMERIC(14, 2) NOT NULL,
+        current_cycle_nbr INTEGER NOT NULL,
+        preferred_cycle_day SMALLINT NOT NULL CHECK (preferred_cycle_day BETWEEN 1 AND 31),
+        number_active_cards SMALLINT NOT NULL CHECK (number_active_cards >= 0),
+        current_balance_amt BIGINT NOT NULL,
+        auto_status_code TEXT,
+        manual_status_code TEXT,
+        direct_debit_flag BOOLEAN NOT NULL DEFAULT FALSE,
+        open_date DATE,
+        payment_history TEXT,
+        highest_payment_date DATE,
+        highest_payment_amt NUMERIC(14, 2),
+        guarantee_type_code TEXT,
+        fixed_payment_code TEXT,
+        travel_insurance_flag BOOLEAN NOT NULL DEFAULT FALSE,
+        segment_code TEXT
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_accounts_customer ON accounts (customer_id)",
+    "CREATE INDEX IF NOT EXISTS idx_accounts_segment ON accounts (segment_code)",
+    """
+    CREATE TABLE IF NOT EXISTS cards (
+        card_id TEXT PRIMARY KEY,
+        account_id TEXT NOT NULL REFERENCES accounts (account_id),
+        customer_id TEXT NOT NULL REFERENCES customers (customer_id),
+        product TEXT NOT NULL,
+        card_organization_code TEXT NOT NULL,
+        card_number_hash TEXT NOT NULL UNIQUE,
+        pan TEXT NOT NULL UNIQUE,
+        card_status TEXT NOT NULL,
+        plastic_status_code TEXT,
+        plastic_id TEXT NOT NULL,
+        plastic_issue_nbr SMALLINT NOT NULL CHECK (plastic_issue_nbr >= 0),
+        plastic_style_code TEXT NOT NULL,
+        production_status_code TEXT NOT NULL,
+        issue_date DATE,
+        valid_from_date DATE,
+        valid_to_date DATE,
+        embosser_name TEXT,
+        currency_code TEXT NOT NULL,
+        spending_limit_amt NUMERIC(14, 2) NOT NULL,
+        cash_limit_amt NUMERIC(14, 2) NOT NULL,
+        available_amt NUMERIC(14, 2) NOT NULL,
+        transferable_credit_amt NUMERIC(14, 2) NOT NULL DEFAULT 0,
+        holder_first_name TEXT,
+        holder_family_name TEXT,
+        holder_birth_date DATE,
+        branch_code TEXT,
+        secure3d_enrolled BOOLEAN NOT NULL DEFAULT FALSE,
+        is_virtual BOOLEAN NOT NULL DEFAULT FALSE,
+        money_send_flag BOOLEAN NOT NULL DEFAULT FALSE,
+        CHECK (valid_to_date IS NULL OR valid_from_date IS NULL OR valid_to_date >= valid_from_date)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_cards_account ON cards (account_id)",
+    "CREATE INDEX IF NOT EXISTS idx_cards_customer ON cards (customer_id)",
+    """
+    CREATE TABLE IF NOT EXISTS account_statements (
+        statement_id TEXT PRIMARY KEY,
+        account_id TEXT NOT NULL REFERENCES accounts (account_id),
+        statement_date DATE NOT NULL,
+        period_start_date DATE NOT NULL,
+        period_end_date DATE NOT NULL,
+        payment_due_date DATE,
+        currency_code TEXT NOT NULL,
+        opening_balance_amt BIGINT NOT NULL,
+        total_debits_amt BIGINT NOT NULL,
+        total_credits_amt BIGINT NOT NULL,
+        closing_balance_amt BIGINT NOT NULL,
+        closing_min_payment_amt BIGINT NOT NULL,
+        credit_limit_amt BIGINT NOT NULL,
+        fixed_payment_code TEXT,
+        statement_type_code TEXT NOT NULL,
+        CHECK (period_end_date >= period_start_date)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_statements_account_period ON account_statements (account_id, period_end_date DESC)",
+    """
+    CREATE TABLE IF NOT EXISTS cleared_transactions (
+        transaction_id TEXT PRIMARY KEY,
+        account_id TEXT NOT NULL REFERENCES accounts (account_id),
+        txn_type_code TEXT NOT NULL REFERENCES txn_type_codes (txn_type_code),
+        txn_date DATE NOT NULL,
+        txn_currency TEXT NOT NULL,
+        txn_amount NUMERIC(14, 2) NOT NULL,
+        posting_currency TEXT NOT NULL,
+        posting_amount NUMERIC(14, 2) NOT NULL,
+        card_number_hash TEXT REFERENCES cards (card_number_hash),
+        debit_credit_code TEXT NOT NULL CHECK (debit_credit_code IN ('DEBT', 'CRED')),
+        mcc TEXT REFERENCES merchant_categories (mcc),
+        on_statement_flag BOOLEAN NOT NULL DEFAULT TRUE,
+        txn_time TIME,
+        txn_description TEXT,
+        posting_date DATE,
+        markup_pct NUMERIC(6, 4),
+        markup_amt NUMERIC(14, 2),
+        exchange_rate NUMERIC(12, 6),
+        authorization_code TEXT,
+        merchant_id TEXT,
+        merchant_name TEXT,
+        merchant_city TEXT,
+        merchant_country TEXT,
+        terminal_id TEXT,
+        dcc_flag BOOLEAN NOT NULL DEFAULT FALSE
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_cleared_txns_account_posting ON cleared_transactions (account_id, posting_date)",
+    "CREATE INDEX IF NOT EXISTS idx_cleared_txns_account_txn_date ON cleared_transactions (account_id, txn_date)",
+    "CREATE INDEX IF NOT EXISTS idx_cleared_txns_card_hash ON cleared_transactions (card_number_hash) WHERE card_number_hash IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS idx_cleared_txns_mcc ON cleared_transactions (mcc) WHERE mcc IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS idx_cleared_txns_type ON cleared_transactions (txn_type_code)",
+    """
+    CREATE OR REPLACE VIEW accounts_chf AS
+    SELECT
+        a.*,
+        ROUND(a.current_balance_amt / 100.0, 2)::NUMERIC(14, 2) AS current_balance_chf
+    FROM accounts AS a
+    """,
+    """
+    CREATE OR REPLACE VIEW account_statements_chf AS
+    SELECT
+        s.*,
+        ROUND(s.opening_balance_amt / 100.0, 2)::NUMERIC(14, 2) AS opening_balance_chf,
+        ROUND(s.total_debits_amt / 100.0, 2)::NUMERIC(14, 2) AS total_debits_chf,
+        ROUND(s.total_credits_amt / 100.0, 2)::NUMERIC(14, 2) AS total_credits_chf,
+        ROUND(s.closing_balance_amt / 100.0, 2)::NUMERIC(14, 2) AS closing_balance_chf,
+        ROUND(s.closing_min_payment_amt / 100.0, 2)::NUMERIC(14, 2) AS closing_min_payment_chf,
+        ROUND(s.credit_limit_amt / 100.0, 2)::NUMERIC(14, 2) AS credit_limit_chf,
+        (s.opening_balance_amt + s.total_debits_amt - s.total_credits_amt = s.closing_balance_amt)
+            AS statement_math_ok
+    FROM account_statements AS s
+    """,
+)
 
 _INSERT_RAW_SQL = """
 INSERT INTO raw_events (
@@ -143,6 +324,9 @@ class PostgresStore:
                         sql.Identifier(self._schema)
                     )
                 )
+
+            for ddl_stmt in _CANONICAL_7_TABLE_DDL:
+                conn.execute(ddl_stmt)
 
             conn.execute(
                 """
@@ -991,6 +1175,133 @@ class PostgresStore:
         except (psycopg.Error, PoolTimeout, OSError, TimeoutError):
             return False
 
+    def import_dataset_zip(self, source: str | Path) -> dict[str, int]:
+        """Idempotently bulk-load all 7 canonical CSV tables into PostgreSQL via COPY staging."""
+        tables = list(iter_canonical_csv_tables(source))
+        counts: dict[str, int] = {}
+        with self._pool.connection() as conn, conn.transaction(), conn.cursor() as cur:
+            for tbl, cols, rows in tables:
+                tbl_id = sql.Identifier(tbl)
+                stage_id = sql.Identifier(f"_stage_{tbl}")
+                col_ids = sql.SQL(", ").join(sql.Identifier(c) for c in cols)
+                cur.execute(
+                    sql.SQL("CREATE TEMP TABLE {stage} (LIKE {tbl}) ON COMMIT DROP").format(
+                        stage=stage_id, tbl=tbl_id
+                    )
+                )
+                if rows:
+                    buf = io.StringIO()
+                    writer = csv.writer(buf)
+                    for row in rows:
+                        writer.writerow(
+                            [
+                                "\\N"
+                                if (val := convert_canonical_cell(c, row[c])) is None
+                                else val
+                                for c in cols
+                            ]
+                        )
+                    copy_sql = sql.SQL(
+                        "COPY {stage} ({cols}) FROM STDIN WITH (FORMAT csv, NULL '\\N')"
+                    ).format(stage=stage_id, cols=col_ids)
+                    with cur.copy(copy_sql) as copy:
+                        copy.write(buf.getvalue())
+                    cur.execute(
+                        sql.SQL(
+                            "INSERT INTO {tbl} ({cols}) SELECT {cols} FROM {stage} "
+                            "ON CONFLICT DO NOTHING"
+                        ).format(tbl=tbl_id, cols=col_ids, stage=stage_id)
+                    )
+                cnt_row = cur.execute(
+                    sql.SQL("SELECT COUNT(*) FROM {tbl}").format(tbl=tbl_id)
+                ).fetchone()
+                counts[tbl] = int(cnt_row[0]) if cnt_row else 0
+        return counts
+
+    def fetch_canonical_accounts(self, limit: int = 500) -> list[dict[str, Any]]:
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError(f"limit must be an integer >= 1, got {limit!r}")
+        with self._pool.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    a.account_id,
+                    a.customer_id,
+                    a.credit_limit_amt::DOUBLE PRECISION,
+                    a.current_balance_chf::DOUBLE PRECISION,
+                    COALESCE(a.fixed_payment_code, 'FULL'),
+                    COALESCE(a.segment_code, 'PRIVATE'),
+                    COALESCE(c.branch_code, '')
+                FROM accounts_chf AS a
+                LEFT JOIN customers AS c ON c.customer_id = a.customer_id
+                ORDER BY a.account_id ASC
+                LIMIT %s
+                """,
+                (limit,),
+            ).fetchall()
+        return [
+            {
+                "account_id": str(r[0]),
+                "customer_id": str(r[1]),
+                "credit_limit_chf": float(r[2]),
+                "current_balance_chf": float(r[3]),
+                "fixed_payment_code": str(r[4]),
+                "segment_code": str(r[5]),
+                "branch_code": str(r[6]),
+            }
+            for r in rows
+        ]
+
+    def canonical_dataset_summary(self) -> dict[str, Any]:
+        counts: dict[str, int] = {}
+        with self._pool.connection() as conn:
+            for tbl in CANONICAL_LOAD_ORDER:
+                row = conn.execute(
+                    sql.SQL("SELECT COUNT(*) FROM {tbl}").format(tbl=sql.Identifier(tbl))
+                ).fetchone()
+                counts[tbl] = int(row[0]) if row else 0
+
+            acct_row = conn.execute(
+                """
+                SELECT
+                    COUNT(*),
+                    COALESCE(SUM(credit_limit_amt), 0)::DOUBLE PRECISION,
+                    COALESCE(AVG(credit_limit_amt), 0)::DOUBLE PRECISION,
+                    COALESCE(SUM(current_balance_chf), 0)::DOUBLE PRECISION
+                FROM accounts_chf
+                """
+            ).fetchone()
+            stmt_row = conn.execute(
+                """
+                SELECT
+                    COUNT(*),
+                    COALESCE(SUM(CASE WHEN statement_math_ok THEN 1 ELSE 0 END), 0)
+                FROM account_statements_chf
+                """
+            ).fetchone()
+
+        acct_n = int(acct_row[0]) if acct_row else 0
+        tot_lim = float(acct_row[1]) if acct_row else 0.0
+        avg_lim = float(acct_row[2]) if acct_row else 0.0
+        tot_bal = float(acct_row[3]) if acct_row else 0.0
+        stmt_n = int(stmt_row[0]) if stmt_row else 0
+        stmt_ok = int(stmt_row[1]) if stmt_row else 0
+        return {
+            "loaded": acct_n > 0,
+            "counts": counts,
+            "accounts_chf": {
+                "count": acct_n,
+                "total_credit_limit_chf": round(tot_lim, 2),
+                "avg_credit_limit_chf": round(avg_lim, 2),
+                "total_current_balance_chf": round(tot_bal, 2),
+            },
+            "statements_chf": {
+                "count": stmt_n,
+                "statement_math_ok_count": stmt_ok,
+                "statement_math_ok_rate": round(stmt_ok / stmt_n, 6) if stmt_n else 1.0,
+            },
+        }
+
     def notify_channel(self, payload: dict[str, Any], channel: str = "hackathon_events") -> None:
         ch, raw = encode_notify_payload(payload, channel)
         with self._pool.connection() as conn, conn.transaction():
@@ -1029,3 +1340,25 @@ def _row_to_txn_event(row: tuple[Any, ...]) -> TxnEvent:
         fraud_score=float(row[13]) if len(row) > 13 else 0.0,
         fraud_signatures=tuple(str(s) for s in raw_sigs),
     )
+
+
+def _cli_main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Initialize or seed PostgreSQL 17 hackathon schema")
+    parser.add_argument("--dsn", default=os.environ.get("DATABASE_URL", ""), help="PostgreSQL DSN")
+    parser.add_argument("--load-zip", required=True, help="Path to 7-table .zip archive or CSV dir")
+    args = parser.parse_args(argv)
+    if not args.dsn:
+        raise SystemExit("DATABASE_URL or --dsn is required")
+    store = PostgresStore(args.dsn)
+    try:
+        store.init_schema()
+        counts = store.import_dataset_zip(args.load_zip)
+        summary = store.canonical_dataset_summary()
+        print(json.dumps({"counts": counts, "summary": summary}, indent=2))
+    finally:
+        store.close()
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover - CLI entrypoint
+    raise SystemExit(_cli_main())

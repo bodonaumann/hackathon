@@ -9,6 +9,7 @@ import uuid
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
+from pathlib import Path
 
 import psycopg
 import pytest
@@ -911,3 +912,36 @@ def test_pg_live_schema_migration_preserves_legacy_data() -> None:
             store.close()
     finally:
         _drop_pg_schema(schema)
+
+
+def test_canonical_7_table_import_and_summary_parity(store: EventStore, tmp_path: Path) -> None:
+    """Both InMemoryEventStore and PostgresStore must import 7 CSVs idempotently and expose CHF summary."""
+    from hackathon.synth.generate import generate_dataset
+
+    data_dir = tmp_path / "parity_seed"
+    generate_dataset(
+        customers_n=8,
+        months=2,
+        end_ym="2026-11",
+        seed=99,
+        out_dir=data_dir,
+        scenario="baseline",
+    )
+
+    first = store.import_dataset_zip(data_dir)
+    second = store.import_dataset_zip(data_dir)
+    assert first == second
+    assert first["accounts"] == 8
+    assert first["account_statements"] == 16
+    assert first["cleared_transactions"] > 0
+
+    accts = store.fetch_canonical_accounts(limit=20)
+    assert len(accts) == 8
+    assert all(a["credit_limit_chf"] > 0.0 for a in accts)
+
+    summary = store.canonical_dataset_summary()
+    assert summary["loaded"] is True
+    assert summary["counts"] == first
+    assert summary["statements_chf"]["statement_math_ok_rate"] == 1.0
+    assert summary["accounts_chf"]["count"] == 8
+

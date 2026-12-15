@@ -149,6 +149,10 @@ def create_app(
     async def health_endpoint(_request: Request) -> JSONResponse:
         db_ok = await anyio.to_thread.run_sync(rt.store.health_check)
         flowable_st = await rt.flowable_status()
+        canonical_accounts = 0
+        if db_ok:
+            summary = await anyio.to_thread.run_sync(rt.store.canonical_dataset_summary)
+            canonical_accounts = int(summary["counts"]["accounts"])
         status_code = 200 if db_ok else 503
         return JSONResponse(
             {
@@ -159,9 +163,14 @@ def create_app(
                 "scenario": rt.scenario,
                 "sse_clients": rt.sse_hub.client_count,
                 "fraud_surge_state": rt.fraud_surge_monitor.state,
+                "canonical_accounts": canonical_accounts,
             },
             status_code=status_code,
         )
+
+    async def dataset_summary_endpoint(_request: Request) -> JSONResponse:
+        summary = await anyio.to_thread.run_sync(rt.store.canonical_dataset_summary)
+        return JSONResponse({**summary, "server_ts_ms": int(time.time() * 1000)})
 
     async def snapshot_endpoint(request: Request) -> JSONResponse:
         try:
@@ -509,6 +518,7 @@ def create_app(
 
     routes = [
         Route("/api/health", health_endpoint, methods=["GET"]),
+        Route("/api/dataset/summary", dataset_summary_endpoint, methods=["GET"]),
         Route("/api/snapshot", snapshot_endpoint, methods=["GET"]),
         Route("/api/series", series_endpoint, methods=["GET"]),
         Route("/api/stream", stream_endpoint, methods=["GET"]),
