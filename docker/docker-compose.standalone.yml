@@ -1,0 +1,58 @@
+# Standalone edge reverse-proxy overlay for a dedicated Azure Web VM (no external Traefik needed).
+# Usage:
+#   WEB_DOMAIN=hackathon.example.com docker compose \
+#     -f docker/docker-compose.dashboard.yml \
+#     -f docker/docker-compose.standalone.yml \
+#     --env-file /etc/hackathon/demo.env up -d --build
+# When WEB_DOMAIN is omitted, Caddy serves HTTP on :80 (set WEB_SITE_ADDRESS=":80").
+
+services:
+  caddy:
+    image: caddy:2.9-alpine
+    restart: unless-stopped
+    depends_on:
+      web:
+        condition: service_healthy
+    environment:
+      WEB_SITE_ADDRESS: ${WEB_SITE_ADDRESS:-:80}
+    command:
+      - sh
+      - -c
+      - |
+        cat >/tmp/Caddyfile <<EOF
+        $${WEB_SITE_ADDRESS} {
+          reverse_proxy web:8080 {
+            flush_interval -1
+          }
+        }
+        EOF
+        exec caddy run --config /tmp/Caddyfile --adapter caddyfile
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - hackathon_caddy_data:/data
+      - hackathon_caddy_config:/config
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 128m
+    cpus: "0.5"
+    pids_limit: 64
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - public_edge
+      - hackathon_internal
+
+volumes:
+  hackathon_caddy_data:
+  hackathon_caddy_config:
+
+networks:
+  # Override hp04's external Traefik network so fresh VMs need no pre-created network.
+  docker_discovery:
+    external: false
+  public_edge: {}
