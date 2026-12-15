@@ -70,14 +70,15 @@ usage() {
 Usage: scripts/azure-hackathon-setup.sh <command> [options]
 
 Commands:
-  init-key       Create RG, scoped Service Principal (API key), SSH key, and LLM bearer key (uses admin az login).
-  provision      Use ONLY the Service Principal API key to create VNet, H100 VM(s), Workspace VM (+Hermes CLI),
-                 optional Web VM (--with-web), and Windows team handoff bundle.
-  all            Run init-key followed by provision.
-  scale-h100     Ensure --h100-count H100 VMs exist and refresh Workspace VM nginx pool (uses SP API key).
-  web            Provision only the page-serving Web VM (uses SP API key).
-  verify-local   Prove workspace, Hermes CLI -> model endpoint, standalone Compose, and live page on this machine.
-  teardown       Delete the Resource Group and all Azure resources (uses SP API key).
+  init-key            Create RG, scoped Service Principal (API key), SSH key, and LLM bearer key (uses admin az login).
+  bootstrap-workspace Recommended: use SP API key to create VNet, NSGs, and ONLY the Central Workspace VM (with az CLI,
+                      Hermes CLI, /srv/hackathon, and scoped SP creds copied over SSH) as the operator base.
+  provision           One-shot fallback: create VNet, H100 VM(s), Workspace VM, optional Web VM, and team bundle from laptop.
+  all                 Run init-key followed by provision.
+  scale-h100          Ensure --h100-count H100 VMs exist and refresh Workspace VM nginx pool (uses SP API key).
+  web                 Provision only the page-serving Web VM (uses SP API key).
+  verify-local        Prove workspace, Hermes CLI -> model endpoint, standalone Compose, and live page on this machine.
+  teardown            Delete the Resource Group and all Azure resources (uses SP API key).
 
 Options:
   --state-dir PATH       Local secret/state dir outside git (default: ~/.config/hackathon/azure-cloud)
@@ -257,7 +258,21 @@ EOF
 }
 
 render_nginx_upstream() {
-  # Args: list of H100 private IPs
+  # Args: 0 or more H100 private IPs
+  if [ "$#" -eq 0 ]; then
+    cat <<'EOF'
+server {
+    listen 127.0.0.1:8000;
+    server_name _;
+
+    location / {
+        default_type application/json;
+        return 503 '{"error":"no H100 VMs provisioned yet — run scripts/operator.sh h100-up"}\n';
+    }
+}
+EOF
+    return
+  fi
   local ip
   printf 'upstream hackathon_vllm_pool {\n'
   printf '    least_conn;\n'
@@ -334,7 +349,7 @@ render_workspace_cloud_init() {
   shift
   local h100_ips=("$@")
   local nginx_conf hermes_cfg
-  nginx_conf="$(render_nginx_upstream "${h100_ips[@]}")"
+  nginx_conf="$(render_nginx_upstream ${h100_ips[@]+"${h100_ips[@]}"})"
   hermes_cfg="$(render_hermes_config "http://127.0.0.1:8000/v1" "$MODEL_ID" "HACKATHON_LLM_API_KEY")"
 
   cat >"$out_file" <<EOF
@@ -345,11 +360,22 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq git curl jq ca-certificates nginx tmux python3 python3-venv
 
+# Install Azure CLI so scripts/operator.sh can manage H100 & Web VMs directly from Workspace VM
+if ! command -v az >/dev/null 2>&1; then
+  curl -sL https://aka.ms/InstallAzureCLIDeb | bash
+fi
+
 # Configure nginx round-robin proxy to Azure H100 private VNet pool
 rm -f /etc/nginx/sites-enabled/default
 cat >/etc/nginx/conf.d/hackathon-vllm.conf <<'NGINX_EOF'
 ${nginx_conf}
 NGINX_EOF
+chown '${ADMIN_USER}:${ADMIN_USER}' /etc/nginx/conf.d/hackathon-vllm.conf
+cat >/etc/sudoers.d/hackathon-nginx <<'SUDO_EOF'
+${ADMIN_USER} ALL=(root) NOPASSWD: /usr/sbin/nginx -t, /usr/bin/systemctl reload nginx
+SUDO_EOF
+chmod 440 /etc/sudoers.d/hackathon-nginx
+visudo -cf /etc/sudoers.d/hackathon-nginx
 nginx -t
 systemctl enable --now nginx
 systemctl reload nginx
@@ -497,6 +523,9 @@ ensure_web_nsg() {
   local cidr="$1"
   az_cmd network nsg create --resource-group "$AZURE_RESOURCE_GROUP" --name nsg-web --location "$AZURE_LOCATION" --output none
   az_cmd network nsg rule create --resource-group "$AZURE_RESOURCE_GROUP" --nsg-name nsg-web \
+    --name allow-ssh-vnet --priority 95 --direction Inbound --access Allow --protocol Tcp \
+    --source-address-prefixes VirtualNetwork --destination-port-ranges 22 --output none
+  az_cmd network nsg rule create --resource-group "$AZURE_RESOURCE_GROUP" --nsg-name nsg-web \
     --name allow-ssh --priority 100 --direction Inbound --access Allow --protocol Tcp \
     --source-address-prefixes "$cidr" --destination-port-ranges 22 --output none
   az_cmd network nsg rule create --resource-group "$AZURE_RESOURCE_GROUP" --nsg-name nsg-web \
@@ -554,7 +583,7 @@ create_workspace_vm() {
   local h100_ips=("$@")
   local ci_file
   ci_file="$(make_tmp_file)"
-  render_workspace_cloud_init "$ci_file" "${h100_ips[@]}"
+  render_workspace_cloud_init "$ci_file" ${h100_ips[@]+"${h100_ips[@]}"}
 
   log "Creating Central Workspace VM vm-hackathon-workspace ($WORKSPACE_SKU)..."
   az_cmd vm create \
@@ -773,6 +802,77 @@ EOF
   log "init-key complete. You can now log out the admin account ('az logout') and run 'provision'."
 }
 
+push_operator_creds_to_workspace() {
+  local ws_ip="$1"
+  local remote_state="/home/${ADMIN_USER}/.config/hackathon/azure-cloud"
+  if [ "$DRY_RUN" = "true" ]; then
+    log "[dry-run] Would copy azure.env + SSH key (0600) to ${ADMIN_USER}@${ws_ip}:${remote_state}/ via scp"
+    return 0
+  fi
+
+  local ssh_bin="${SSH_BIN:-ssh}"
+  local scp_bin="${SCP_BIN:-scp}"
+  local ssh_opts=(-o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5 -i "$SSH_KEY_PATH")
+
+  local remote_env
+  remote_env="$(make_tmp_file)"
+  sed "s|^SSH_KEY_PATH=.*|SSH_KEY_PATH=${remote_state}/hackathon_ed25519|" "$STATE_DIR/azure.env" >"$remote_env"
+  chmod 600 "$remote_env"
+
+  log "Waiting for SSH on vm-hackathon-workspace (${ws_ip}) to copy operator credentials..."
+  local ready=0 _
+  for _ in $(seq 1 30); do
+    if "$ssh_bin" "${ssh_opts[@]}" "${ADMIN_USER}@${ws_ip}" "mkdir -p '${remote_state}' && chmod 700 '${remote_state}'" >/dev/null 2>&1; then
+      ready=1
+      break
+    fi
+    sleep "${SSH_WAIT_SLEEP:-5}"
+  done
+  [ "$ready" -eq 1 ] || die "SSH to ${ADMIN_USER}@${ws_ip} timed out after 30 attempts."
+
+  "$scp_bin" -q "${ssh_opts[@]}" \
+    "$remote_env" \
+    "${ADMIN_USER}@${ws_ip}:${remote_state}/azure.env"
+  "$scp_bin" -q "${ssh_opts[@]}" \
+    "$SSH_KEY_PATH" "${SSH_KEY_PATH}.pub" \
+    "${ADMIN_USER}@${ws_ip}:${remote_state}/"
+  "$ssh_bin" "${ssh_opts[@]}" "${ADMIN_USER}@${ws_ip}" \
+    "chmod 600 '${remote_state}/azure.env' '${remote_state}/hackathon_ed25519' && chmod 644 '${remote_state}/hackathon_ed25519.pub'"
+  log "Copied scoped Service Principal credentials + SSH key to Workspace VM (${remote_state}, mode 0600)."
+}
+
+cmd_bootstrap_workspace() {
+  if [ "$DRY_RUN" = "true" ]; then
+    AZURE_TENANT_ID="${AZURE_TENANT_ID:-dry-tenant}"
+    AZURE_SUBSCRIPTION_ID="${AZURE_SUBSCRIPTION_ID:-dry-sub}"
+    AZURE_CLIENT_ID="${AZURE_CLIENT_ID:-dry-client}"
+    AZURE_CLIENT_SECRET="${AZURE_CLIENT_SECRET:-dry-secret}"
+    HACKATHON_LLM_API_KEY="${HACKATHON_LLM_API_KEY:-hk-dryrun}"
+    SSH_KEY_PATH="${SSH_KEY_PATH:-$STATE_DIR/hackathon_ed25519}"
+  else
+    load_env_file
+  fi
+
+  sp_login
+  local cidr
+  cidr="$(detect_allowed_cidr)"
+  ensure_network "$cidr"
+  ensure_web_nsg "$cidr"
+
+  local ws_ip
+  ws_ip="$(create_workspace_vm)"
+  push_operator_creds_to_workspace "$ws_ip"
+
+  log "Workspace VM base ready!"
+  log "  Next step — SSH into Workspace VM and run operator scripts from there:"
+  log "    ssh -i $SSH_KEY_PATH ${ADMIN_USER}@${ws_ip}"
+  log "    cd /srv/hackathon"
+  log "    bash scripts/operator.sh status"
+  log "    bash scripts/operator.sh h100-up --count 1 --model ${MODEL_ID}"
+  log "    bash scripts/operator.sh web-up --domain <your-domain>"
+  log "    bash scripts/operator.sh team-bundle"
+}
+
 cmd_provision() {
   if [ "$DRY_RUN" = "true" ]; then
     AZURE_TENANT_ID="${AZURE_TENANT_ID:-dry-tenant}"
@@ -960,56 +1060,59 @@ cmd_verify_local() {
   log "=== verify-local complete ==="
 }
 
-# ---- Parse arguments ----
-[ $# -ge 1 ] || { usage >&2; exit 2; }
-CMD="$1"
-shift
+# ---- Parse arguments (only when executed directly, not when sourced by scripts/operator.sh) ----
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  [ $# -ge 1 ] || { usage >&2; exit 2; }
+  CMD="$1"
+  shift
 
-case "$CMD" in
-  -h|--help) usage; exit 0 ;;
-  init-key|provision|all|scale-h100|web|verify-local|teardown) ;;
-  *) usage >&2; die "Unknown command: $CMD" ;;
-esac
-
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --state-dir) STATE_DIR="$2"; shift 2 ;;
-    --rg) AZURE_RESOURCE_GROUP="$2"; shift 2 ;;
-    --location) AZURE_LOCATION="$2"; shift 2 ;;
-    --sp-name) SP_NAME="$2"; shift 2 ;;
-    --admin-user) ADMIN_USER="$2"; shift 2 ;;
-    --repo-url) REPO_URL="$2"; shift 2 ;;
-    --repo-branch) REPO_BRANCH="$2"; shift 2 ;;
-    --workspace-sku) WORKSPACE_SKU="$2"; shift 2 ;;
-    --h100-sku) H100_SKU="$2"; shift 2 ;;
-    --h100-count) H100_COUNT="$2"; shift 2 ;;
-    --spot) H100_SPOT="true"; shift ;;
-    --model) MODEL_ID="$2"; shift 2 ;;
-    --vllm-image) VLLM_IMAGE="$2"; shift 2 ;;
-    --max-model-len) MAX_MODEL_LEN="$2"; shift 2 ;;
-    --hf-token) HF_TOKEN="$2"; shift 2 ;;
-    --with-web) WITH_WEB="true"; shift ;;
-    --web-sku) WEB_SKU="$2"; shift 2 ;;
-    --web-domain) WEB_DOMAIN="$2"; shift 2 ;;
-    --model-domain) MODEL_DOMAIN="$2"; shift 2 ;;
-    --allowed-cidr) ALLOWED_CIDR="$2"; shift 2 ;;
-    --model-api) LOCAL_MODEL_API="$2"; shift 2 ;;
-    --web-url) LOCAL_WEB_URL="$2"; shift 2 ;;
-    --dry-run) DRY_RUN="true"; shift ;;
+  case "$CMD" in
     -h|--help) usage; exit 0 ;;
-    *) die "Unknown option: $1" ;;
+    init-key|bootstrap-workspace|provision|all|scale-h100|web|verify-local|teardown) ;;
+    *) usage >&2; die "Unknown command: $CMD" ;;
   esac
-done
 
-[[ "$H100_COUNT" =~ ^[1-9][0-9]*$ ]] || die "--h100-count must be a positive integer (got: $H100_COUNT)"
-[[ "$MAX_MODEL_LEN" =~ ^[1-9][0-9]*$ ]] || die "--max-model-len must be a positive integer (got: $MAX_MODEL_LEN)"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --state-dir) STATE_DIR="$2"; shift 2 ;;
+      --rg) AZURE_RESOURCE_GROUP="$2"; shift 2 ;;
+      --location) AZURE_LOCATION="$2"; shift 2 ;;
+      --sp-name) SP_NAME="$2"; shift 2 ;;
+      --admin-user) ADMIN_USER="$2"; shift 2 ;;
+      --repo-url) REPO_URL="$2"; shift 2 ;;
+      --repo-branch) REPO_BRANCH="$2"; shift 2 ;;
+      --workspace-sku) WORKSPACE_SKU="$2"; shift 2 ;;
+      --h100-sku) H100_SKU="$2"; shift 2 ;;
+      --h100-count) H100_COUNT="$2"; shift 2 ;;
+      --spot) H100_SPOT="true"; shift ;;
+      --model) MODEL_ID="$2"; shift 2 ;;
+      --vllm-image) VLLM_IMAGE="$2"; shift 2 ;;
+      --max-model-len) MAX_MODEL_LEN="$2"; shift 2 ;;
+      --hf-token) HF_TOKEN="$2"; shift 2 ;;
+      --with-web) WITH_WEB="true"; shift ;;
+      --web-sku) WEB_SKU="$2"; shift 2 ;;
+      --web-domain) WEB_DOMAIN="$2"; shift 2 ;;
+      --model-domain) MODEL_DOMAIN="$2"; shift 2 ;;
+      --allowed-cidr) ALLOWED_CIDR="$2"; shift 2 ;;
+      --model-api) LOCAL_MODEL_API="$2"; shift 2 ;;
+      --web-url) LOCAL_WEB_URL="$2"; shift 2 ;;
+      --dry-run) DRY_RUN="true"; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "Unknown option: $1" ;;
+    esac
+  done
 
-case "$CMD" in
-  init-key) cmd_init_key ;;
-  provision) cmd_provision ;;
-  all) cmd_init_key && cmd_provision ;;
-  scale-h100) cmd_scale_h100 ;;
-  web) cmd_web ;;
-  verify-local) cmd_verify_local ;;
-  teardown) cmd_teardown ;;
-esac
+  [[ "$H100_COUNT" =~ ^[1-9][0-9]*$ ]] || die "--h100-count must be a positive integer (got: $H100_COUNT)"
+  [[ "$MAX_MODEL_LEN" =~ ^[1-9][0-9]*$ ]] || die "--max-model-len must be a positive integer (got: $MAX_MODEL_LEN)"
+
+  case "$CMD" in
+    init-key) cmd_init_key ;;
+    bootstrap-workspace) cmd_bootstrap_workspace ;;
+    provision) cmd_provision ;;
+    all) cmd_init_key && cmd_provision ;;
+    scale-h100) cmd_scale_h100 ;;
+    web) cmd_web ;;
+    verify-local) cmd_verify_local ;;
+    teardown) cmd_teardown ;;
+  esac
+fi

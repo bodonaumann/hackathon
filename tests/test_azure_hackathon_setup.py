@@ -12,6 +12,7 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SETUP_SH = REPO_ROOT / "scripts" / "azure-hackathon-setup.sh"
+OPERATOR_SH = REPO_ROOT / "scripts" / "operator.sh"
 WIN_PS1 = REPO_ROOT / "scripts" / "setup-windows-hermes.ps1"
 STANDALONE_COMPOSE = REPO_ROOT / "docker" / "docker-compose.standalone.yml"
 DASHBOARD_COMPOSE = REPO_ROOT / "docker" / "docker-compose.dashboard.yml"
@@ -20,6 +21,7 @@ DASHBOARD_COMPOSE = REPO_ROOT / "docker" / "docker-compose.dashboard.yml"
 def _make_mock_az(tmp_path: Path) -> tuple[Path, Path, Path]:
     """Create a stateful fake `az` binary that records every call and captures custom-data."""
     log_path = tmp_path / "az-calls.jsonl"
+    vms_state_path = tmp_path / "az-vms.json"
     ci_dir = tmp_path / "captured-cloud-init"
     ci_dir.mkdir()
     mock_az = tmp_path / "mock-az"
@@ -29,8 +31,17 @@ import json, os, shutil, sys
 from pathlib import Path
 
 log_path = Path({str(log_path)!r})
+vms_state_path = Path({str(vms_state_path)!r})
 ci_dir = Path({str(ci_dir)!r})
 args = sys.argv[1:]
+
+def load_vms():
+    if vms_state_path.is_file():
+        return json.loads(vms_state_path.read_text(encoding="utf-8"))
+    return {{}}
+
+def save_vms(vms):
+    vms_state_path.write_text(json.dumps(vms), encoding="utf-8")
 
 # Capture --custom-data @<file> before the temp file is cleaned up
 for i, tok in enumerate(args):
@@ -46,22 +57,57 @@ rec = {{"args": args, "azure_config_dir": os.environ.get("AZURE_CONFIG_DIR", "")
 with log_path.open("a", encoding="utf-8") as fh:
     fh.write(json.dumps(rec) + "\\n")
 
-cmd = " ".join(args[:3])
 if args[:2] == ["account", "show"]:
     print(json.dumps({{"id": "sub-1111", "tenantId": "tenant-2222"}}))
 elif args[:3] == ["ad", "sp", "create-for-rbac"]:
     print(json.dumps({{"appId": "sp-client-3333", "password": "sp-secret-4444", "tenant": "tenant-2222"}}))
 elif args[:2] == ["vm", "list-usage"]:
     print(json.dumps([{{"name": {{"value": "standardNCadsH100v5Family"}}, "currentValue": 0, "limit": 80}}]))
-elif args[:2] == ["vm", "list-ip-addresses"]:
+elif args[:2] == ["vm", "create"]:
     vm_name = args[args.index("--name") + 1]
+    size = args[args.index("--size") + 1] if "--size" in args else "Standard_D4s_v5"
+    vms = load_vms()
     if vm_name.startswith("vm-hackathon-h100-"):
         idx = int(vm_name.rsplit("-", 1)[-1])
-        print(f"10.42.1.{{9 + idx}}")
+        vms[vm_name] = {{"name": vm_name, "tags": {{"role": "h100"}}, "hardwareProfile": {{"vmSize": size}}, "powerState": "VM running", "privateIps": f"10.42.1.{{9 + idx}}", "publicIps": ""}}
     elif vm_name == "vm-hackathon-workspace":
-        print("20.10.20.30")
+        vms[vm_name] = {{"name": vm_name, "tags": {{"role": "workspace"}}, "hardwareProfile": {{"vmSize": size}}, "powerState": "VM running", "privateIps": "10.42.1.5", "publicIps": "20.10.20.30"}}
     elif vm_name == "vm-hackathon-web":
-        print("20.10.20.40")
+        vms[vm_name] = {{"name": vm_name, "tags": {{"role": "web"}}, "hardwareProfile": {{"vmSize": size}}, "powerState": "VM running", "privateIps": "10.42.1.50", "publicIps": "20.10.20.40"}}
+    save_vms(vms)
+elif args[:2] == ["vm", "deallocate"]:
+    vm_name = args[args.index("--name") + 1]
+    vms = load_vms()
+    if vm_name in vms:
+        vms[vm_name]["powerState"] = "VM deallocated"
+        save_vms(vms)
+elif args[:2] == ["vm", "start"]:
+    vm_name = args[args.index("--name") + 1]
+    vms = load_vms()
+    if vm_name in vms:
+        vms[vm_name]["powerState"] = "VM running"
+        save_vms(vms)
+elif args[:2] == ["vm", "delete"]:
+    vm_name = args[args.index("--name") + 1]
+    vms = load_vms()
+    vms.pop(vm_name, None)
+    save_vms(vms)
+elif args[:2] == ["vm", "list"]:
+    print(json.dumps(list(load_vms().values())))
+elif args[:2] == ["vm", "list-ip-addresses"]:
+    vm_name = args[args.index("--name") + 1]
+    query = args[args.index("--query") + 1] if "--query" in args else ""
+    vms = load_vms()
+    vm = vms.get(vm_name)
+    if vm is not None:
+        print(vm["privateIps"] if "privateIp" in query else vm["publicIps"])
+    elif vm_name.startswith("vm-hackathon-h100-"):
+        idx = int(vm_name.rsplit("-", 1)[-1])
+        print(f"10.42.1.{{9 + idx}}" if "privateIp" in query else "")
+    elif vm_name == "vm-hackathon-workspace":
+        print("10.42.1.5" if "privateIp" in query else "20.10.20.30")
+    elif vm_name == "vm-hackathon-web":
+        print("10.42.1.50" if "privateIp" in query else "20.10.20.40")
 """,
         encoding="utf-8",
     )
@@ -70,14 +116,21 @@ elif args[:2] == ["vm", "list-ip-addresses"]:
 
 
 def test_shell_syntax_and_shellcheck() -> None:
-    res = subprocess.run(
-        ["bash", "-n", str(SETUP_SH)], check=False, capture_output=True, text=True
-    )
-    assert res.returncode == 0, res.stderr
+    for script in (SETUP_SH, OPERATOR_SH):
+        res = subprocess.run(
+            ["bash", "-n", str(script)], check=False, capture_output=True, text=True
+        )
+        assert res.returncode == 0, res.stderr
 
     sc = shutil.which("shellcheck") or str(Path.home() / ".local" / "bin" / "shellcheck")
     if Path(sc).is_file():
-        sc_res = subprocess.run([sc, str(SETUP_SH)], check=False, capture_output=True, text=True)
+        sc_res = subprocess.run(
+            [sc, "-x", str(SETUP_SH), str(OPERATOR_SH)],
+            cwd=str(REPO_ROOT),
+            check=False,
+            capture_output=True,
+            text=True,
+        )
         assert sc_res.returncode == 0, sc_res.stdout + sc_res.stderr
 
 
@@ -328,3 +381,239 @@ def test_standalone_compose_overlay_renders() -> None:
     assert res.returncode == 0, res.stderr
     assert "caddy:2.9-alpine" in res.stdout
     assert "flush_interval -1" in res.stdout
+
+
+def test_bootstrap_workspace_then_operator_full_lifecycle(tmp_path: Path) -> None:
+    state_dir = tmp_path / "azure-state"
+    mock_az, log_path, ci_dir = _make_mock_az(tmp_path)
+    ssh_log = tmp_path / "ssh-calls.jsonl"
+    scp_dir = tmp_path / "scp-captured"
+    scp_dir.mkdir()
+
+    mock_ssh = tmp_path / "mock-ssh"
+    mock_ssh.write_text(
+        f"""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+with Path({str(ssh_log)!r}).open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(sys.argv[1:]) + "\\n")
+""",
+        encoding="utf-8",
+    )
+    mock_ssh.chmod(0o755)
+
+    mock_scp = tmp_path / "mock-scp"
+    mock_scp.write_text(
+        f"""#!/usr/bin/env python3
+import shutil, sys
+from pathlib import Path
+dst_dir = Path({str(scp_dir)!r})
+args = [a for a in sys.argv[1:] if not a.startswith("-") and ":" not in a]
+for a in args:
+    p = Path(a)
+    if p.is_file():
+        name = "azure.env" if "AZURE_CLIENT_ID=" in p.read_text(errors="ignore") else p.name
+        shutil.copyfile(p, dst_dir / name)
+""",
+        encoding="utf-8",
+    )
+    mock_scp.chmod(0o755)
+
+    mock_curl = tmp_path / "mock-curl"
+    mock_curl.write_text('#!/usr/bin/env bash\necho \'{"data":[{"id":"Qwen/Qwen3-32B-FP8"}]}\'\n')
+    mock_curl.chmod(0o755)
+
+    nginx_conf = tmp_path / "nginx" / "hackathon-vllm.conf"
+    reload_flag = tmp_path / "nginx-reloads.log"
+    hermes_home = tmp_path / "hermes-home"
+
+    env = {
+        **os.environ,
+        "AZ_BIN": str(mock_az),
+        "SSH_BIN": str(mock_ssh),
+        "SCP_BIN": str(mock_scp),
+        "CURL_BIN": str(mock_curl),
+        "SSH_WAIT_SLEEP": "0",
+        "NGINX_CONF_PATH": str(nginx_conf),
+        "NGINX_RELOAD_CMD": f"echo reloaded >> {reload_flag}",
+        "HERMES_HOME_DIR": str(hermes_home),
+    }
+
+    # Stage 1: init-key
+    r_init = subprocess.run(
+        [
+            "bash",
+            str(SETUP_SH),
+            "init-key",
+            "--state-dir",
+            str(state_dir),
+            "--rg",
+            "rg-op-test",
+            "--location",
+            "westeurope",
+        ],
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert r_init.returncode == 0, r_init.stdout + r_init.stderr
+
+    # Stage 2: bootstrap-workspace (ONLY Workspace VM created; secret NEVER in cloud-init; copied via scp)
+    r_boot = subprocess.run(
+        [
+            "bash",
+            str(SETUP_SH),
+            "bootstrap-workspace",
+            "--state-dir",
+            str(state_dir),
+            "--allowed-cidr",
+            "203.0.113.5/32",
+        ],
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert r_boot.returncode == 0, r_boot.stdout + r_boot.stderr
+
+    calls_after_boot = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines()]
+    boot_vm_creates = [c for c in calls_after_boot if c["args"][:2] == ["vm", "create"]]
+    assert len(boot_vm_creates) == 1
+    assert boot_vm_creates[0]["args"][boot_vm_creates[0]["args"].index("--name") + 1] == "vm-hackathon-workspace"
+
+    ws_ci = (ci_dir / "vm-hackathon-workspace.sh").read_text(encoding="utf-8")
+    assert subprocess.run(["bash", "-n", str(ci_dir / "vm-hackathon-workspace.sh")], check=False).returncode == 0
+    assert "InstallAzureCLIDeb" in ws_ci
+    assert "return 503" in ws_ci
+    assert "sp-secret-4444" not in ws_ci, "SP secret must NEVER appear in VM cloud-init"
+    copied_env = (scp_dir / "azure.env").read_text(encoding="utf-8")
+    assert "SSH_KEY_PATH=/home/hackathon/.config/hackathon/azure-cloud/hackathon_ed25519" in copied_env
+
+    # Stage 3a: operator.sh h100-up (from Workspace VM)
+    r_h100 = subprocess.run(
+        [
+            "bash",
+            str(OPERATOR_SH),
+            "h100-up",
+            "--state-dir",
+            str(state_dir),
+            "--count",
+            "2",
+            "--model",
+            "Qwen/Qwen3-32B-FP8",
+            "--no-wait",
+        ],
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert r_h100.returncode == 0, r_h100.stdout + r_h100.stderr
+    assert "server 10.42.1.10:8000" in nginx_conf.read_text(encoding="utf-8")
+    assert "server 10.42.1.11:8000" in nginx_conf.read_text(encoding="utf-8")
+    assert reload_flag.is_file()
+    assert "default: Qwen/Qwen3-32B-FP8" in (hermes_home / "config.yaml").read_text(encoding="utf-8")
+    assert stat.S_IMODE((hermes_home / ".env").stat().st_mode) == 0o600
+
+    # Stage 3b: operator.sh status
+    r_status = subprocess.run(
+        ["bash", str(OPERATOR_SH), "status", "--state-dir", str(state_dir)],
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert r_status.returncode == 0, r_status.stdout + r_status.stderr
+    assert "vm-hackathon-h100-1" in r_status.stdout
+    assert "HEALTHY" in r_status.stdout
+
+    # Stage 3c: operator.sh h100-stop -> deallocates GPUs + resets nginx to 503
+    r_stop = subprocess.run(
+        ["bash", str(OPERATOR_SH), "h100-stop", "--state-dir", str(state_dir)],
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert r_stop.returncode == 0, r_stop.stdout + r_stop.stderr
+    assert "return 503" in nginx_conf.read_text(encoding="utf-8")
+
+    # Stage 3d: operator.sh h100-start -> starts GPUs + restores nginx pool
+    r_start = subprocess.run(
+        ["bash", str(OPERATOR_SH), "h100-start", "--state-dir", str(state_dir), "--no-wait"],
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert r_start.returncode == 0, r_start.stdout + r_start.stderr
+    assert "server 10.42.1.10:8000" in nginx_conf.read_text(encoding="utf-8")
+    assert "server 10.42.1.11:8000" in nginx_conf.read_text(encoding="utf-8")
+
+    # Stage 3e: operator.sh web-up + web-deploy (over private VNet SSH) + team-bundle
+    r_web = subprocess.run(
+        [
+            "bash",
+            str(OPERATOR_SH),
+            "web-up",
+            "--state-dir",
+            str(state_dir),
+            "--domain",
+            "demo.example.com",
+        ],
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert r_web.returncode == 0, r_web.stdout + r_web.stderr
+    endpoints = json.loads((state_dir / "team-handoff" / "endpoints.json").read_text(encoding="utf-8"))
+    assert endpoints["web_url"] == "https://demo.example.com"
+
+    r_dep = subprocess.run(
+        ["bash", str(OPERATOR_SH), "web-deploy", "--state-dir", str(state_dir)],
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert r_dep.returncode == 0, r_dep.stdout + r_dep.stderr
+    ssh_calls = [json.loads(ln) for ln in ssh_log.read_text(encoding="utf-8").splitlines()]
+    assert any("hackathon@10.42.1.50" in call and any("build_site.py" in a for a in call) for call in ssh_calls)
+
+    r_bundle = subprocess.run(
+        ["bash", str(OPERATOR_SH), "team-bundle", "--state-dir", str(state_dir)],
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert r_bundle.returncode == 0, r_bundle.stdout + r_bundle.stderr
+    assert "scp -r" in r_bundle.stderr
+
+    # Stage 3f: teardown --keep-workspace deletes H100s + Web only (no group delete)
+    r_keep = subprocess.run(
+        ["bash", str(OPERATOR_SH), "teardown", "--state-dir", str(state_dir), "--keep-workspace"],
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert r_keep.returncode == 0, r_keep.stdout + r_keep.stderr
+    calls_keep = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines()]
+    vm_deletes = [c["args"][c["args"].index("--name") + 1] for c in calls_keep if c["args"][:2] == ["vm", "delete"]]
+    assert set(vm_deletes) == {"vm-hackathon-h100-1", "vm-hackathon-h100-2", "vm-hackathon-web"}
+    assert not any(c["args"][:2] == ["group", "delete"] for c in calls_keep)
+
+    # Stage 3g: full teardown deletes RG
+    r_all = subprocess.run(
+        ["bash", str(OPERATOR_SH), "teardown", "--state-dir", str(state_dir)],
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert r_all.returncode == 0, r_all.stdout + r_all.stderr
+    calls_final = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines()]
+    assert any(c["args"][:2] == ["group", "delete"] and "rg-op-test" in c["args"] for c in calls_final)

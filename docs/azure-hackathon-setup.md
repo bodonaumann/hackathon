@@ -1,75 +1,76 @@
 # Hackathon Azure Cloud Setup Guide (Plain-English Instructions)
 
-This guide walks you step by step through setting up a brand-new Azure cloud account for the hackathon—from the admin login you receive at the start, all the way to H100 GPU servers running the AI model, Windows laptops running the Hermes app, and a web server hosting the live dashboard page.
+This guide walks you step by step through setting up a brand-new Azure cloud account for the hackathon using a **Workspace-VM-first operator flow**:
 
-Everything is automated by two scripts in this repository:
-- `scripts/azure-hackathon-setup.sh` — sets up Azure (API key, VMs, GPUs, network, and web server).
-- `scripts/setup-windows-hermes.ps1` — sets up each teammate's Windows laptop with the Hermes app.
+1. **Create a scoped Azure API key** (via CLI or the Azure web portal).
+2. **Create the Central Workspace VM** using that key—this machine becomes your control-plane base.
+3. **SSH into the Workspace VM and run `scripts/operator.sh`** to spin up/pause H100 GPU VMs, launch and redeploy the Web VM, check live health, and build the Windows handoff bundle for your team.
+
+Three scripts in this repository automate the entire lifecycle:
+- `scripts/azure-hackathon-setup.sh` — laptop bootstrap (`init-key`, `bootstrap-workspace`, plus one-shot `provision` fallback).
+- `scripts/operator.sh` — Workspace-VM operator CLI (`status`, `h100-up`, `h100-stop`, `h100-start`, `web-up`, `web-deploy`, `team-bundle`, `teardown`).
+- `scripts/setup-windows-hermes.ps1` — Windows laptop installer for the Hermes app + CLI.
 
 ---
 
 ## Big Picture: What Gets Created
 
-When you finish, your Azure account will have four clean pieces working together:
-
 ```
-  Windows Team Laptops (Hermes App)
-          │
-          │  Safe encrypted tunnel (or HTTPS)
-          ▼
-  1. Central Workspace VM  (vm-hackathon-workspace)
+  Your Laptop (once)
+     │  Step 1: create scoped Azure API key
+     │  Step 2: bootstrap-workspace (creates ONLY the Workspace VM)
+     ▼
+  Central Workspace VM  (vm-hackathon-workspace — THE OPERATOR BASE)
      • Holds the shared repository (/srv/hackathon)
-     • Has Hermes CLI ready to use
-     • Balances requests across all H100 GPU VMs
-          │
-          │  Private Azure network only (NOT open to the internet)
-          ▼
-  2. H100 GPU VM(s)  (vm-hackathon-h100-1, -2, ...)
-     • Runs the AI model on NVIDIA H100 GPU(s) via vLLM
-     • Protected by a shared model API key
+     • Has Azure CLI (az), Hermes CLI, nginx load balancer, and scoped SP key (0600)
+     • Runs scripts/operator.sh to manage everything inside Azure's private VNet:
+          ├──▶ H100 GPU VM(s)  (vm-hackathon-h100-1, -2, ... — NO public IP)
+          │       • Runs the AI model via vLLM on private port 8000
+          │       • Protected by shared bearer key (HACKATHON_LLM_API_KEY)
+          └──▶ Web Page VM  (vm-hackathon-web — ports 80/443 public, SSH VNet-only)
+                  • Serves the dashboard via Caddy (auto-HTTPS) -> nginx -> API -> Flowable + Postgres 17
 
-  3. Web Page VM  (vm-hackathon-web)
-     • Serves the hackathon web dashboard over HTTPS (ports 80/443)
-     • Runs Postgres, Flowable, FastAPI, nginx, and automatic HTTPS (Caddy)
+  Windows Team Laptops (Hermes App)
+     • Connect via encrypted SSH tunnel -> Workspace VM nginx -> private H100 GPU pool
 ```
 
-**Why this layout is safe and simple:**
-- You only use the **Azure admin account** once (Step 1) to create a limited **Azure API key** (Service Principal) that can only touch one folder (`rg-hackathon`). Every VM is created with that limited key, not the admin login.
-- The expensive **H100 GPU machines have no public IP address** and block internet traffic to port `8000`. Only the Workspace VM can talk to them privately.
-- All passwords and keys are saved outside this git repo (in `~/.config/hackathon/azure-cloud/`), so they can never be committed by accident.
+**Why running operator scripts from the Workspace VM is better:**
+- You only touch your laptop once (to create the token and the Workspace VM). After that, everything runs directly on Azure inside `tmux`—closing your laptop will never break a long H100 setup or deploy.
+- The Workspace VM sits inside the **private Azure VNet (`10.42.1.0/24`)**, so `operator.sh` can probe H100 `vllm` endpoints directly, update local `nginx` immediately, and deploy updates to the Web VM over private SSH—with zero GPU ports exposed to the internet.
+- The Azure API key (Service Principal) is scoped **only** to Resource Group `rg-hackathon`, is **never** put inside VM cloud-init metadata, and is copied over SSH (`chmod 600`) outside git.
 
 ---
 
 ## Before You Start
 
-On your Linux/macOS operator machine (or WSL on Windows), make sure you have:
+On your laptop (Linux, macOS, or Windows WSL):
 1. **Azure CLI (`az`)** — install on Ubuntu/Debian with:
    ```bash
    curl -sL https://aka.ms/InstallAzureCLIDeb | sudo bash
    ```
-2. **Python 3**, **`curl`**, and **`ssh-keygen`** (already installed on almost every Linux/macOS/WSL machine).
-3. The **Azure admin login** given to you for the hackathon.
+2. **Python 3**, **`curl`**, **`ssh` / `scp`**, and **`ssh-keygen`**.
+3. The **Azure admin account** provided for the hackathon.
 
-### Important: Check H100 GPU Quota First
+### Check H100 GPU Quota Early
 
-Brand-new Azure accounts sometimes start with `0` H100 quota in certain regions. Check this right after logging in so you can pick a region that already has H100 capacity (commonly `westeurope`, `swedencentral`, or `eastus2`):
+New Azure subscriptions sometimes start with `0` H100 quota in certain regions. Check which region already has H100 capacity (commonly `westeurope`, `swedencentral`, or `eastus2`):
 
 ```bash
 az login --use-device-code
 az vm list-usage --location westeurope -o table | grep -iE 'ncads|h100|ncc'
 ```
 
-Look for a non-zero `Limit` (each single-H100 VM uses 40 vCPUs). If `westeurope` shows `0`, check `swedencentral` or `eastus2`, and use that region with `--location` below.
+Each single-H100 VM needs `40` vCPUs. Pick a region with a non-zero `Limit` for `--location` below.
 
 ---
 
 ## Step 1: Create the Azure API Key (Using the Admin Account)
 
-You can create the Azure API key (called a **Service Principal** in Azure) either automatically with one CLI command (**Option 1A**) or by clicking through the Azure web portal (**Option 1B**). Both produce the exact same `~/.config/hackathon/azure-cloud/azure.env` file used in Step 2.
+Create the scoped Azure API key (Service Principal) either via **Option 1A (CLI)** or **Option 1B (Azure Portal web page)**. Both produce `~/.config/hackathon/azure-cloud/azure.env`.
 
 ### Option 1A — Automatic via CLI (Fastest)
 
-From the root of this repository, run:
+From the root of this repository on your laptop:
 
 ```bash
 bash scripts/azure-hackathon-setup.sh init-key \
@@ -77,16 +78,9 @@ bash scripts/azure-hackathon-setup.sh init-key \
   --location westeurope
 ```
 
-**What this does in plain English:**
-1. Checks your admin `az login` and enables Azure VM & networking features.
-2. Creates a dedicated Resource Group (`rg-hackathon`) to keep all hackathon machines in one tidy place.
-3. Creates a limited **Azure API key** (Service Principal named `sp-hackathon-ops`) that only has permission inside `rg-hackathon`.
-4. Generates a dedicated **SSH key** (`hackathon_ed25519`) for logging into the VMs.
-5. Generates a random **Model API key** (`HACKATHON_LLM_API_KEY`) so only your team can talk to the AI model.
-6. Saves all of these safely to `~/.config/hackathon/azure-cloud/azure.env` (readable only by you).
-7. Tests the new API key immediately to confirm it works on its own.
+This creates Resource Group `rg-hackathon`, creates the RG-scoped Service Principal (`sp-hackathon-ops`), generates a dedicated SSH key (`hackathon_ed25519`) and random model key (`HACKATHON_LLM_API_KEY`), writes `~/.config/hackathon/azure-cloud/azure.env` (`chmod 600`), and verifies the key works.
 
-Once this finishes, you do not need the admin login anymore. You can sign out of it:
+You can now sign out of the admin account:
 
 ```bash
 az logout
@@ -97,46 +91,37 @@ az logout
 If you prefer using your browser (or have MFA/browser-only admin access), follow these steps on **[https://portal.azure.com](https://portal.azure.com)**:
 
 1. **Sign in & copy your Subscription ID**
-   - Go to [https://portal.azure.com](https://portal.azure.com) and sign in with the hackathon admin account.
-   - In the top search bar, type **Subscriptions** and open it.
-   - Click your hackathon subscription and copy the **Subscription ID** (you will need this as `AZURE_SUBSCRIPTION_ID`).
-   - While inside the subscription, open **Settings -> Resource providers** in the left menu, search for `Microsoft.Compute` and `Microsoft.Network`, and click **Register** on each if its status is not already `Registered`.
+   - Open [https://portal.azure.com](https://portal.azure.com) and sign in with the hackathon admin account.
+   - Search **Subscriptions** in the top bar -> click your hackathon subscription -> copy **Subscription ID** (`AZURE_SUBSCRIPTION_ID`).
+   - In the left menu of the subscription, open **Settings -> Resource providers**, search `Microsoft.Compute` and `Microsoft.Network`, and click **Register** on each if not already `Registered`.
 
 2. **Create the Resource Group (`rg-hackathon`)**
-   - In the top search bar, type **Resource groups** and open it.
-   - Click **+ Create**.
-   - Choose your **Subscription**, set **Resource group** to `rg-hackathon`, and choose your **Region** (e.g. `West Europe` or whichever region has H100 quota).
-   - Click **Review + create**, then **Create**.
+   - Search **Resource groups** -> click **+ Create**.
+   - Select your **Subscription**, set **Resource group** to `rg-hackathon`, choose your **Region** (e.g. `West Europe`), click **Review + create** -> **Create**.
 
 3. **Create the App Registration (the API identity)**
-   - In the top search bar, type **Microsoft Entra ID** and open it.
-   - In the left menu, click **Manage -> App registrations**, then click **+ New registration**.
+   - Search **Microsoft Entra ID** -> open it.
+   - Left menu: **Manage -> App registrations** -> click **+ New registration**.
    - **Name:** `sp-hackathon-ops`
-   - **Supported account types:** leave as **Accounts in this organizational directory only (Single tenant)**.
-   - **Redirect URI:** leave blank.
-   - Click **Register**.
-   - On the **Overview** page that opens, copy two values:
-     - **Application (client) ID** -> this is `AZURE_CLIENT_ID`
-     - **Directory (tenant) ID** -> this is `AZURE_TENANT_ID`
+   - **Supported account types:** **Accounts in this organizational directory only (Single tenant)**
+   - **Redirect URI:** leave blank -> click **Register**.
+   - On the **Overview** page, copy:
+     - **Application (client) ID** -> `AZURE_CLIENT_ID`
+     - **Directory (tenant) ID** -> `AZURE_TENANT_ID`
 
 4. **Create the Client Secret (the actual API token)**
-   - Still inside `sp-hackathon-ops`, click **Manage -> Certificates & secrets** in the left menu.
-   - Select the **Client secrets** tab and click **+ New client secret**.
-   - **Description:** `hackathon-key`
-   - **Expires:** `30 days` (or `90 days`)
-   - Click **Add**.
-   - **Immediately copy the `Value` column** (not the `Secret ID` column—Azure hides the Value forever once you leave this page!). This is `AZURE_CLIENT_SECRET`.
+   - Still inside `sp-hackathon-ops`, click **Manage -> Certificates & secrets** -> **Client secrets** tab -> **+ New client secret**.
+   - **Description:** `hackathon-key`, **Expires:** `30 days` (or `90 days`) -> click **Add**.
+   - **Immediately copy the `Value` column** (NOT the `Secret ID` column—Azure hides `Value` once you leave this page!). This is `AZURE_CLIENT_SECRET`.
 
 5. **Give the API token permission on `rg-hackathon` only**
-   - In the top search bar, go back to **Resource groups** and open **`rg-hackathon`**.
-   - In the left menu, click **Access control (IAM)**.
-   - Click **+ Add -> Add role assignment**.
-   - Open the **Privileged administrator roles** tab (or search **Contributor**), select **Contributor**, and click **Next**.
-   - Click **+ Select members**, search for `sp-hackathon-ops`, click it in the list, and click **Select**.
-   - Click **Review + assign** (twice) to save.
+   - Go back to **Resource groups** -> open **`rg-hackathon`**.
+   - Left menu: **Access control (IAM)** -> **+ Add -> Add role assignment**.
+   - Select **Contributor** (under **Privileged administrator roles**) -> click **Next**.
+   - Click **+ Select members**, search `sp-hackathon-ops`, select it -> click **Review + assign** twice.
 
-6. **Save the token on your machine for Step 2**
-   Replace the four `<...>` placeholders with the values you copied from the web portal and run:
+6. **Save the token on your laptop**
+   Replace the four `<...>` values with what you copied from Azure Portal:
 
    ```bash
    mkdir -p ~/.config/hackathon/azure-cloud
@@ -156,141 +141,149 @@ If you prefer using your browser (or have MFA/browser-only admin access), follow
    chmod 600 ~/.config/hackathon/azure-cloud/azure.env
    ```
 
-   You can now jump straight to **Step 2 (`provision`)**—you never need to log in as admin in the terminal.
-
 > **Optional — HuggingFace Token (only if using a gated model):**
-> Public models like `Qwen/Qwen3-32B-FP8` need no token. If you pick a gated model (e.g. Llama), go to [https://huggingface.co/settings/tokens](https://huggingface.co/settings/tokens), click **+ Create new token**, select **Read**, copy the `hf_...` token, and pass `--hf-token <hf_...>` in Step 2.
+> Public models like `Qwen/Qwen3-32B-FP8` need no token. For gated models (e.g. Llama), go to [https://huggingface.co/settings/tokens](https://huggingface.co/settings/tokens) -> **+ Create new token** -> **Read**, copy `hf_...`, and pass `--hf-token <hf_...>` to `operator.sh h100-up`.
 
 ---
 
-## Step 2: Spin Up the Workspace VM, H100 GPU VM(s), and Web VM
+## Step 2: Create the Central Workspace VM Base (From Your Laptop)
 
-Now run `provision`. It logs into Azure **using only the API key from Step 1** and builds everything automatically:
+Using **only** the API key from Step 1, spin up the Workspace VM alone (fast, cheap, no GPUs yet):
 
 ```bash
-bash scripts/azure-hackathon-setup.sh provision \
-  --h100-count 1 \
-  --h100-sku Standard_NC40ads_H100_v5 \
-  --model Qwen/Qwen3-32B-FP8 \
-  --with-web \
-  --web-domain hackathon.yourdomain.com
+bash scripts/azure-hackathon-setup.sh bootstrap-workspace
 ```
 
-*(If you want to preview every Azure command first without creating anything, add `--dry-run`.)*
-*(If you prefer to run Step 1 and Step 2 together as one single command, replace `provision` with `all`.)*
+*(Preview without touching Azure: add `--dry-run`. Want a direct HTTPS domain for Windows laptops later instead of an SSH tunnel? Add `--model-domain llm.yourdomain.com`.)*
 
-**Useful options you can change:**
-- **More GPUs:** change `--h100-count 1` to `2`, `3`, etc.
-- **Different AI model:** change `--model` to any HuggingFace model supported by vLLM (add `--hf-token <token>` if the model is gated).
-- **Confidential H100 VMs (hardware encrypted):** use `--h100-sku Standard_NCC40ads_H100_v5`.
-- **Cheaper Spot H100 VMs:** add `--spot` (lower cost, though Azure can pause them if capacity gets tight).
-- **No domain name for the web page yet:** simply leave out `--web-domain`; the page will be served on plain HTTP (`http://<WEB_IP>`).
-- **Direct HTTPS for laptops (no SSH tunnel needed):** add `--model-domain llm.yourdomain.com` and point its DNS A-record to the Workspace VM IP.
+**What this does:**
+1. Creates the private Azure VNet (`10.42.0.0/16`) and tight firewall rules (NSGs).
+2. Creates `vm-hackathon-workspace` (`Standard_D4s_v5`) with Azure CLI (`az`), `uv`, Python 3.12, `git`, `nginx`, `tmux`, `/srv/hackathon`, and `hermes` CLI pre-installed.
+3. Waits for SSH and copies your scoped `azure.env` + SSH keypair (`chmod 600`) securely onto the Workspace VM via `scp` (never through cloud-init metadata).
 
-**What happens on the machines after creation (takes ~5–10 minutes on first boot):**
-- Each **H100 VM** installs NVIDIA drivers + Docker and starts `vllm` serving your chosen model on private port `8000`.
-- The **Central Workspace VM** clones this repo into `/srv/hackathon`, installs `uv` and `hermes` CLI, connects Hermes to the local load balancer, and configures `nginx` to split traffic across all H100 VMs.
-- The **Web VM** builds the dashboard site and starts the full Docker stack.
-- A ready-to-share folder is created on your machine at `~/.config/hackathon/azure-cloud/team-handoff/`.
-
-### Logging into the Central Workspace VM & Using Hermes CLI
+Now SSH into the Workspace VM—**this is your operator control center for the rest of the hackathon:**
 
 ```bash
-# The exact SSH command is printed at the end of Step 2:
 ssh -i ~/.config/hackathon/azure-cloud/hackathon_ed25519 hackathon@<WORKSPACE_PUBLIC_IP>
-
-# Inside the Workspace VM:
 cd /srv/hackathon
-hermes chat
 ```
 
-### Adding More H100 Machines Later
+*(Tip: run `tmux` inside the Workspace VM so long GPU startups keep running even if your laptop sleeps.)*
 
-Need more GPU power mid-hackathon? Run one command—it spins up extra H100 VMs and updates the Workspace load balancer automatically. **Team members do not have to change anything on their laptops:**
+---
+
+## Step 3: Run Operator Scripts FROM the Workspace VM (`scripts/operator.sh`)
+
+All commands below run **inside `vm-hackathon-workspace`** in `/srv/hackathon` (every command also supports `--dry-run`):
+
+### 3.1 Check current status
 
 ```bash
-bash scripts/azure-hackathon-setup.sh scale-h100 --h100-count 3
+bash scripts/operator.sh status
+```
+
+Shows every Azure VM, power state, direct private-VNet H100 `/v1/models` health, local `nginx` pool health, Hermes CLI version, and Web VM health.
+
+### 3.2 Spin up (or scale) H100 GPU VM(s)
+
+```bash
+bash scripts/operator.sh h100-up \
+  --count 1 \
+  --sku Standard_NC40ads_H100_v5 \
+  --model Qwen/Qwen3-32B-FP8
+```
+
+- **Need more GPUs later?** Re-run with `--count 2` or `--count 3`—it adds the extra H100s and hot-reloads local `nginx` automatically (zero laptop changes needed).
+- **Confidential H100:** `--sku Standard_NCC40ads_H100_v5`.
+- **Cheaper Spot GPUs:** add `--spot`.
+- **What `h100-up` does automatically:** creates private-only H100 VM(s) (no public IP, port `8000` blocked from internet), updates `/etc/nginx/conf.d/hackathon-vllm.conf` + reloads `nginx`, updates `~/.hermes/config.yaml`, waits until vLLM `/v1/models` answers `200 OK` over the private VNet, runs a `hermes chat -Q` smoke check, and refreshes the Windows team bundle!
+
+### 3.3 Save Money Overnight: Pause & Resume H100 GPUs
+
+```bash
+# Pause H100s overnight (stops GPU billing immediately, keeps downloaded model weights on disk):
+bash scripts/operator.sh h100-stop
+
+# Resume H100s in the morning (~60 seconds, no model re-download):
+bash scripts/operator.sh h100-start
+```
+
+### 3.4 Launch & Redeploy the Page-Serving Web VM
+
+```bash
+# First time — create the Web VM serving the dashboard:
+bash scripts/operator.sh web-up --domain hackathon.yourdomain.com
+# (Leave out --domain to serve plain HTTP on the Web VM's IP.)
+
+# Any time your team pushes new commits to main — redeploy in 1 command over private VNet SSH:
+bash scripts/operator.sh web-deploy
+```
+
+If you used `--domain`, create a DNS **A record** pointing `hackathon.yourdomain.com` -> `<WEB_PUBLIC_IP>` (printed by `web-up`). Caddy automatically gets a free Let's Encrypt HTTPS certificate.
+
+### 3.5 Generate the Windows Team Handoff Bundle
+
+```bash
+bash scripts/operator.sh team-bundle
+```
+
+Writes `~/.config/hackathon/azure-cloud/team-handoff/` (`endpoints.json`, `connect-windows.ps1`, `setup-windows-hermes.ps1`, mode `0600`) and prints the exact `scp` command for teammates.
+
+### 3.6 Clean Up When Done
+
+```bash
+# Option A: Delete H100 GPUs + Web VM, keep the cheap Workspace VM:
+bash scripts/operator.sh teardown --keep-workspace
+
+# Option B: Delete EVERYTHING in rg-hackathon (stops all Azure billing):
+bash scripts/operator.sh teardown
 ```
 
 ---
 
-## Step 3: Set Up Each Team Member's Windows Laptop (Hermes App)
+## Step 4: Set Up Each Team Member's Windows Laptop (Hermes App)
 
-Send each teammate two things securely (for example via encrypted chat or USB—never put them in git):
-1. The folder `~/.config/hackathon/azure-cloud/team-handoff/` (contains `connect-windows.ps1` and `setup-windows-hermes.ps1`).
-2. The SSH key file `~/.config/hackathon/azure-cloud/hackathon_ed25519` *(not needed if you used `--model-domain`)*.
+Give each teammate `~/.config/hackathon/azure-cloud/hackathon_ed25519` securely (never commit to git). On their **Windows laptop (PowerShell)**:
 
-**On each Windows laptop (open PowerShell):**
-
-1. Save `hackathon_ed25519` into `%USERPROFILE%\.ssh\hackathon_ed25519` (for example `C:\Users\<Name>\.ssh\hackathon_ed25519`).
-2. Open PowerShell inside the `team-handoff` folder and run:
+1. Save `hackathon_ed25519` into `%USERPROFILE%\.ssh\hackathon_ed25519`.
+2. Download the handoff folder from the Workspace VM:
    ```powershell
-   powershell -ExecutionPolicy Bypass -File .\connect-windows.ps1
+   scp -r -i "$env:USERPROFILE\.ssh\hackathon_ed25519" hackathon@<WORKSPACE_PUBLIC_IP>:~/.config/hackathon/azure-cloud/team-handoff .
    ```
-   *(Or run `scripts\setup-windows-hermes.ps1` directly with `-WorkspaceHost`, `-ModelId`, and `-ApiKey`.)*
-
-**What this does automatically on Windows:**
-- Installs `uv` and `hermes-agent` if they are not already installed.
-- Writes `%USERPROFILE%\.hermes\config.yaml` and `%USERPROFILE%\.hermes\.env` (locked so only that Windows user can read the key).
-- Starts an encrypted SSH tunnel in the background (`127.0.0.1:8000` on the laptop -> Workspace VM -> private H100 GPU pool).
-- Tests `/v1/models` to confirm the laptop can reach the H100 model.
-- Opens the Hermes App!
-
-**How to open Hermes on Windows any time later:**
-1. If you rebooted your laptop, restart the tunnel first:
+3. Run the setup script:
    ```powershell
-   powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\.hermes\start-hackathon-tunnel.ps1" -Background
+   powershell -ExecutionPolicy Bypass -File .\team-handoff\connect-windows.ps1
    ```
-2. Launch Hermes in whichever mode you like:
-   - **Hermes Web App (easiest & fastest):** `hermes dashboard` (opens `http://127.0.0.1:9119` in your browser)
-   - **Hermes Desktop App (native window, needs Node.js):** `hermes desktop` (or `hermes gui`)
-   - **Hermes Terminal CLI:** `hermes chat`
+
+This installs `uv` + `hermes-agent`, writes `%USERPROFILE%\.hermes\config.yaml` and `.env` (locked to that Windows user), opens the encrypted SSH tunnel (`127.0.0.1:8000` -> Workspace VM -> private H100 pool), checks `/v1/models`, and launches Hermes!
+
+**Launching Hermes on Windows later:**
+- Restart tunnel after reboot: `powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\.hermes\start-hackathon-tunnel.ps1" -Background`
+- **Hermes Web App (fastest):** `hermes dashboard` (`http://127.0.0.1:9119`)
+- **Hermes Desktop App (Electron GUI, requires Node.js):** `hermes desktop` (or `hermes gui`)
+- **Hermes CLI:** `hermes chat`
 
 ---
 
-## Step 4: Set Up the VM That Serves the Web Page
+## Step 5: Manual Web VM Setup (Alternative to `operator.sh web-up`)
 
-The hackathon page runs four Docker containers (`postgres`, `flowable`, FastAPI `api`, and `nginx` serving the built dashboard) plus `caddy` (from `docker/docker-compose.standalone.yml`) for automatic HTTPS certificates.
+If you ever want to set up the dashboard web server by hand on any clean Ubuntu 24.04 VM:
 
-You have **two ways** to set it up:
-
-### Way A — Automatic (Recommended, 1 Command)
-
-If you already passed `--with-web` in Step 2, your Web VM is already running!
-If you skipped it and want to create the Web VM now (using the Azure API key from Step 1):
-
-```bash
-bash scripts/azure-hackathon-setup.sh web \
-  --web-sku Standard_D2s_v5 \
-  --web-domain hackathon.yourdomain.com
-```
-
-Then go to your DNS provider and create an **A record**:
-- **Host:** `hackathon.yourdomain.com`
-- **Value:** `<WEB_PUBLIC_IP>` (printed by the script)
-
-Wait 1–2 minutes for DNS to update, then open `https://hackathon.yourdomain.com`. Caddy fetches a free Let's Encrypt HTTPS certificate automatically.
-
-### Way B — Manual Setup on Any Fresh Ubuntu 24.04 VM
-
-If you prefer to set up the web server by hand on any Ubuntu 24.04 VM (Azure or anywhere else):
-
-1. **Create a small Linux VM** (2 vCPU, 8 GB RAM, 64 GB disk—e.g. `Standard_D2s_v5`) and open firewall ports **80** (HTTP) and **443** (HTTPS) to the internet, plus port **22** (SSH) to your own IP.
-2. **SSH into the VM and install Docker + `uv`:**
+1. Create a small VM (e.g. `Standard_D2s_v5`, 2 vCPU / 8 GB RAM / 64 GB disk) with ports **80** and **443** open to the internet and **22** restricted to your IP/VNet.
+2. Install Docker + Compose plugin + `uv`:
    ```bash
    curl -fsSL https://get.docker.com | sudo sh
    sudo usermod -aG docker "$USER"
    curl -LsSf https://astral.sh/uv/install.sh | sh
-   # Log out and back in once so docker group permissions take effect
    ```
-3. **Download this repo and build the static web page:**
+3. Clone repo & build the static dashboard bundle:
    ```bash
    git clone https://github.com/bodonaumann/hackathon.git /srv/hackathon
    cd /srv/hackathon
    uv sync
    uv run python scripts/build_site.py
    ```
-4. **Create the secret configuration file (`/etc/hackathon/demo.env`):**
+4. Create `/etc/hackathon/demo.env` (`chmod 600`):
    ```bash
    sudo mkdir -p /etc/hackathon
    sudo tee /etc/hackathon/demo.env >/dev/null <<EOF
@@ -303,80 +296,37 @@ If you prefer to set up the web server by hand on any Ubuntu 24.04 VM (Azure or 
    INTERNAL_BPMN_TOKEN=$(python3 -c 'import secrets; print(secrets.token_hex(24))')
    ADMIN_TOKEN=$(python3 -c 'import secrets; print(secrets.token_hex(24))')
    DEMO_GENERATOR_ENABLED=true
-   # Put your domain name here for automatic HTTPS, or ':80' if using only an IP address:
    WEB_SITE_ADDRESS=hackathon.yourdomain.com
    EOF
    sudo chmod 600 /etc/hackathon/demo.env
    ```
-5. **Start the web page stack:**
+   *(Set `WEB_SITE_ADDRESS=:80` if using only an IP address without HTTPS.)*
+5. Start the stack and verify:
    ```bash
-   cd /srv/hackathon
    docker compose \
      -f docker/docker-compose.dashboard.yml \
      -f docker/docker-compose.standalone.yml \
      --env-file /etc/hackathon/demo.env \
      up -d --build
-   ```
-6. **Check that the page is healthy** (first boot takes ~45 seconds while Flowable starts):
-   ```bash
-   curl -fsS https://hackathon.yourdomain.com/healthz
-   # Expected: ok
 
+   curl -fsS https://hackathon.yourdomain.com/healthz
    curl -fsS https://hackathon.yourdomain.com/api/health
-   # Expected: {"status":"ok","db":"ok","flowable":"ok",...}
-   ```
-7. **How to publish updates later when your team pushes new code:**
-   ```bash
-   cd /srv/hackathon
-   git pull
-   uv run python scripts/build_site.py
-   docker compose \
-     -f docker/docker-compose.dashboard.yml \
-     -f docker/docker-compose.standalone.yml \
-     --env-file /etc/hackathon/demo.env \
-     up -d --build
    ```
 
 ---
 
-## Step 5: Test Everything on the Repository Machine (Before Hackathon Day)
+## Step 6: Local Verification on the Repository Machine & Troubleshooting
 
-You can verify that the workspace repo, cloud-init scripts, standalone Web Docker config, live Hermes CLI -> AI model connection, and live dashboard all work right now on the repository machine:
-
-```bash
-bash scripts/azure-hackathon-setup.sh verify-local
-```
-
-You can also run the automated test suite (which tests the entire `init-key` -> `provision` -> `scale-h100` -> `teardown` Azure flow safely using a mock `az` CLI):
+Prove the workspace repo, cloud-init scripts, standalone Compose overlay, live Hermes CLI -> model connection, and live dashboard health right on the repository machine (no Azure login required):
 
 ```bash
+bash scripts/operator.sh status --local
 uv run pytest tests/test_azure_hackathon_setup.py
 ```
 
----
-
-## Step 6: Clean Up After the Hackathon (Stop Billing!)
-
-H100 GPUs are expensive if left running. When the hackathon finishes, delete the entire Resource Group (every VM, GPU, disk, and IP) with one command:
-
-```bash
-bash scripts/azure-hackathon-setup.sh teardown
-```
-
----
-
-## Quick Troubleshooting
-
-- **Azure says "QuotaExceeded" when creating an H100 VM:**
-  Your subscription does not have H100 vCPUs enabled in that region yet. Try `--location swedencentral` or `--location eastus2`, or ask the Azure admin to approve `Standard NCads H100 v5 Family` vCPU quota in Azure Portal -> Quotas.
-- **Hermes cannot connect right after `provision` finishes:**
-  The H100 VM needs ~5–10 minutes on first boot to install NVIDIA drivers and download the model weights. Check progress from the Workspace VM:
-  ```bash
-  ssh -i ~/.config/hackathon/azure-cloud/hackathon_ed25519 hackathon@<H100_PRIVATE_IP> \
-    'sudo tail -n 40 /var/log/cloud-init-output.log; sudo docker logs --tail 20 hackathon-vllm'
-  ```
-- **Windows says "running scripts is disabled on this system":**
-  Run with `-ExecutionPolicy Bypass`:
-  `powershell -ExecutionPolicy Bypass -File .\connect-windows.ps1`
-- **Web page HTTPS shows a certificate error:**
-  Make sure your DNS A-record points to `<WEB_PUBLIC_IP>` and ports `80` and `443` are open in Azure NSG `nsg-web`. Check Caddy logs on the Web VM with `docker compose -f docker/docker-compose.dashboard.yml -f docker/docker-compose.standalone.yml logs caddy`.
+**Common issues & quick fixes:**
+- **`QuotaExceeded` on H100:** Check `az vm list-usage --location <region>` and pick a region with `Standard NCads H100 v5 Family` quota (or request quota in Azure Portal -> Quotas).
+- **H100 takes 5–10 min on first boot:** First boot installs NVIDIA drivers and downloads model weights. Check from Workspace VM:
+  `ssh -i ~/.config/hackathon/azure-cloud/hackathon_ed25519 hackathon@<H100_PRIVATE_IP> 'sudo tail -n 30 /var/log/cloud-init-output.log; sudo docker logs --tail 20 hackathon-vllm'`
+- **Windows blocks `.ps1` execution:** Always pass `-ExecutionPolicy Bypass` to `powershell`.
+- **HTTPS certificate error on Web VM:** Confirm your DNS A-record points to `<WEB_PUBLIC_IP>` and ports `80`/`443` are open in `nsg-web`.
