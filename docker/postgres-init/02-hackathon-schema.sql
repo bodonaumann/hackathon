@@ -1,12 +1,224 @@
--- Canonical PostgreSQL 17 schema for hackathon live time-series & fraud control plane.
--- Mounted at /docker-entrypoint-initdb.d:ro for fresh DB boot; mirrors PostgresStore.init_schema()
--- in src/hackathon/store/postgres_store.py (which also runs idempotent IF NOT EXISTS / ADD COLUMN
--- migrations on API startup).
+-- Canonical PostgreSQL 17 schema for hackathon (`public` schema).
+-- Mounted at /docker-entrypoint-initdb.d:ro for fresh DB boot.
 --
--- Note: Flowable 7.1.0 manages its own 62 ACT_* / FLW_* engine tables inside schema `flowable`
--- (created by 01-flowable-schema.sql) via Liquibase on Flowable container startup.
+-- Contains two complementary sections inside `public`:
+--   Part A: Canonical 7-table Swiss credit-card dataset schema based on the
+--           7 CSVs in full_dataset.zip (`SPEC.md` [DATA-1] / [DATA-2]),
+--           preserving raw CSV monetary units (Rappen BIGINT on
+--           accounts.current_balance_amt and account_statements.*_amt;
+--           CHF NUMERIC elsewhere) plus CHF-normalized views.
+--   Part B: Live time-series, additive rollups & fraud control plane (11 tables),
+--           mirroring PostgresStore.init_schema() in
+--           src/hackathon/store/postgres_store.py (which also runs idempotent
+--           IF NOT EXISTS / ADD COLUMN migrations on API startup).
+--
+-- Note: Flowable 7.1.0 manages its own 62 ACT_* / FLW_* engine tables inside
+-- schema `flowable` (created by 01-flowable-schema.sql) via Liquibase on boot.
+--
+-- CSV import notes (Part A):
+--   - Load order for FKs: merchant_categories -> txn_type_codes -> customers ->
+--     accounts -> cards -> account_statements -> cleared_transactions.
+--   - Empty cells ("") map to SQL NULL; 0/1 flags map directly to BOOLEAN.
+--   - 2-digit birth years (DD-MON-YY) need a century guard on import (e.g. '83' -> 1983).
+--   - cleared_transactions.txn_time uses dot separators (HH.MM.SS) in CSV; replace '.' with ':'.
 
--- 1. Append-only raw event log (7-day retention pruned by LiveRuntime)
+-- =============================================================================
+-- PART A: Canonical 7-Table Swiss Card Dataset Schema (from full_dataset.zip)
+-- =============================================================================
+
+-- A1. Merchant Category Codes lookup (merchant_categories.csv)
+CREATE TABLE IF NOT EXISTS merchant_categories (
+    mcc TEXT PRIMARY KEY,
+    category_name TEXT NOT NULL,
+    mcc_group TEXT NOT NULL,
+    group_name TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_merchant_categories_group
+    ON merchant_categories (mcc_group);
+
+-- A2. Transaction Type Codes lookup (txn_type_codes.csv)
+-- Note: accounts.institution_code ('ABC1') differs from txn_type_codes.institution_code ('ABC'),
+-- so txn_type_code alone is the primary key referenced by cleared_transactions.
+CREATE TABLE IF NOT EXISTS txn_type_codes (
+    institution_code TEXT NOT NULL,
+    txn_type_code TEXT PRIMARY KEY,
+    description TEXT NOT NULL,
+    type_group TEXT NOT NULL,
+    debit_credit_code TEXT NOT NULL CHECK (debit_credit_code IN ('DEBT', 'CRED'))
+);
+
+-- A3. Customers (customers.csv)
+CREATE TABLE IF NOT EXISTS customers (
+    customer_id TEXT PRIMARY KEY,
+    first_name TEXT NOT NULL,
+    family_name TEXT NOT NULL,
+    birth_date DATE,
+    language_code TEXT,
+    gender_code TEXT,
+    branch_code TEXT,
+    main_contact_id TEXT
+);
+
+-- A4. Credit Card Accounts (accounts.csv)
+-- Monetary units: credit_limit_amt, cash_limit_amt, highest_payment_amt in CHF;
+--                 current_balance_amt in Rappen (1/100 CHF; may be negative on credit balance).
+CREATE TABLE IF NOT EXISTS accounts (
+    institution_code TEXT NOT NULL,
+    account_type_code TEXT NOT NULL,
+    account_id TEXT PRIMARY KEY,
+    customer_id TEXT NOT NULL REFERENCES customers (customer_id),
+    credit_limit_amt NUMERIC(14, 2) NOT NULL,
+    cash_limit_amt NUMERIC(14, 2) NOT NULL,
+    current_cycle_nbr INTEGER NOT NULL,
+    preferred_cycle_day SMALLINT NOT NULL CHECK (preferred_cycle_day BETWEEN 1 AND 31),
+    number_active_cards SMALLINT NOT NULL CHECK (number_active_cards >= 0),
+    current_balance_amt BIGINT NOT NULL,
+    auto_status_code TEXT,
+    manual_status_code TEXT,
+    direct_debit_flag BOOLEAN NOT NULL DEFAULT FALSE,
+    open_date DATE,
+    payment_history TEXT,
+    highest_payment_date DATE,
+    highest_payment_amt NUMERIC(14, 2),
+    guarantee_type_code TEXT,
+    fixed_payment_code TEXT,
+    travel_insurance_flag BOOLEAN NOT NULL DEFAULT FALSE,
+    segment_code TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_accounts_customer
+    ON accounts (customer_id);
+CREATE INDEX IF NOT EXISTS idx_accounts_segment
+    ON accounts (segment_code);
+
+-- A5. Payment Cards (cards.csv)
+-- Monetary units: spending_limit_amt, cash_limit_amt, available_amt, transferable_credit_amt in CHF.
+CREATE TABLE IF NOT EXISTS cards (
+    card_id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES accounts (account_id),
+    customer_id TEXT NOT NULL REFERENCES customers (customer_id),
+    product TEXT NOT NULL,
+    card_organization_code TEXT NOT NULL,
+    card_number_hash TEXT NOT NULL UNIQUE,
+    pan TEXT NOT NULL UNIQUE,
+    card_status TEXT NOT NULL,
+    plastic_status_code TEXT,
+    plastic_id TEXT NOT NULL,
+    plastic_issue_nbr SMALLINT NOT NULL CHECK (plastic_issue_nbr >= 0),
+    plastic_style_code TEXT NOT NULL,
+    production_status_code TEXT NOT NULL,
+    issue_date DATE,
+    valid_from_date DATE,
+    valid_to_date DATE,
+    embosser_name TEXT,
+    currency_code TEXT NOT NULL,
+    spending_limit_amt NUMERIC(14, 2) NOT NULL,
+    cash_limit_amt NUMERIC(14, 2) NOT NULL,
+    available_amt NUMERIC(14, 2) NOT NULL,
+    transferable_credit_amt NUMERIC(14, 2) NOT NULL DEFAULT 0,
+    holder_first_name TEXT,
+    holder_family_name TEXT,
+    holder_birth_date DATE,
+    branch_code TEXT,
+    secure3d_enrolled BOOLEAN NOT NULL DEFAULT FALSE,
+    is_virtual BOOLEAN NOT NULL DEFAULT FALSE,
+    money_send_flag BOOLEAN NOT NULL DEFAULT FALSE,
+    CHECK (valid_to_date IS NULL OR valid_from_date IS NULL OR valid_to_date >= valid_from_date)
+);
+CREATE INDEX IF NOT EXISTS idx_cards_account
+    ON cards (account_id);
+CREATE INDEX IF NOT EXISTS idx_cards_customer
+    ON cards (customer_id);
+
+-- A6. Monthly Billing Statements (account_statements.csv)
+-- Monetary units: ALL *_amt columns in Rappen (1/100 CHF; balances may be negative on credit balance).
+CREATE TABLE IF NOT EXISTS account_statements (
+    statement_id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES accounts (account_id),
+    statement_date DATE NOT NULL,
+    period_start_date DATE NOT NULL,
+    period_end_date DATE NOT NULL,
+    payment_due_date DATE,
+    currency_code TEXT NOT NULL,
+    opening_balance_amt BIGINT NOT NULL,
+    total_debits_amt BIGINT NOT NULL,
+    total_credits_amt BIGINT NOT NULL,
+    closing_balance_amt BIGINT NOT NULL,
+    closing_min_payment_amt BIGINT NOT NULL,
+    credit_limit_amt BIGINT NOT NULL,
+    fixed_payment_code TEXT,
+    statement_type_code TEXT NOT NULL,
+    CHECK (period_end_date >= period_start_date)
+);
+CREATE INDEX IF NOT EXISTS idx_statements_account_period
+    ON account_statements (account_id, period_end_date DESC);
+
+-- A7. Cleared Transactions (cleared_transactions.csv)
+-- Monetary units: txn_amount in txn_currency major units; posting_amount and markup_amt in CHF.
+CREATE TABLE IF NOT EXISTS cleared_transactions (
+    transaction_id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES accounts (account_id),
+    txn_type_code TEXT NOT NULL REFERENCES txn_type_codes (txn_type_code),
+    txn_date DATE NOT NULL,
+    txn_currency TEXT NOT NULL,
+    txn_amount NUMERIC(14, 2) NOT NULL,
+    posting_currency TEXT NOT NULL,
+    posting_amount NUMERIC(14, 2) NOT NULL,
+    card_number_hash TEXT REFERENCES cards (card_number_hash),
+    debit_credit_code TEXT NOT NULL CHECK (debit_credit_code IN ('DEBT', 'CRED')),
+    mcc TEXT REFERENCES merchant_categories (mcc),
+    on_statement_flag BOOLEAN NOT NULL DEFAULT TRUE,
+    txn_time TIME,
+    txn_description TEXT,
+    posting_date DATE,
+    markup_pct NUMERIC(6, 4),
+    markup_amt NUMERIC(14, 2),
+    exchange_rate NUMERIC(12, 6),
+    authorization_code TEXT,
+    merchant_id TEXT,
+    merchant_name TEXT,
+    merchant_city TEXT,
+    merchant_country TEXT,
+    terminal_id TEXT,
+    dcc_flag BOOLEAN NOT NULL DEFAULT FALSE
+);
+CREATE INDEX IF NOT EXISTS idx_cleared_txns_account_posting
+    ON cleared_transactions (account_id, posting_date);
+CREATE INDEX IF NOT EXISTS idx_cleared_txns_account_txn_date
+    ON cleared_transactions (account_id, txn_date);
+CREATE INDEX IF NOT EXISTS idx_cleared_txns_card_hash
+    ON cleared_transactions (card_number_hash) WHERE card_number_hash IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_cleared_txns_mcc
+    ON cleared_transactions (mcc) WHERE mcc IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_cleared_txns_type
+    ON cleared_transactions (txn_type_code);
+
+-- A8. CHF-normalized convenience views over Rappen-denominated tables ([DATA-2])
+CREATE OR REPLACE VIEW accounts_chf AS
+SELECT
+    a.*,
+    ROUND(a.current_balance_amt / 100.0, 2)::NUMERIC(14, 2) AS current_balance_chf
+FROM accounts AS a;
+
+CREATE OR REPLACE VIEW account_statements_chf AS
+SELECT
+    s.*,
+    ROUND(s.opening_balance_amt / 100.0, 2)::NUMERIC(14, 2) AS opening_balance_chf,
+    ROUND(s.total_debits_amt / 100.0, 2)::NUMERIC(14, 2) AS total_debits_chf,
+    ROUND(s.total_credits_amt / 100.0, 2)::NUMERIC(14, 2) AS total_credits_chf,
+    ROUND(s.closing_balance_amt / 100.0, 2)::NUMERIC(14, 2) AS closing_balance_chf,
+    ROUND(s.closing_min_payment_amt / 100.0, 2)::NUMERIC(14, 2) AS closing_min_payment_chf,
+    ROUND(s.credit_limit_amt / 100.0, 2)::NUMERIC(14, 2) AS credit_limit_chf,
+    (s.opening_balance_amt + s.total_debits_amt - s.total_credits_amt = s.closing_balance_amt)
+        AS statement_math_ok
+FROM account_statements AS s;
+
+-- =============================================================================
+-- PART B: Live Time-Series, Rollups & Fraud Control Plane (PostgresStore)
+-- Note: Live streaming tables intentionally omit FKs to `accounts` so synthetic
+--       live generators can stream events without pre-loading batch CSV tables.
+-- =============================================================================
+
+-- 1. Append-only raw event log (24h retention pruned by LiveRuntime)
 CREATE TABLE IF NOT EXISTS raw_events (
     seq_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     event_id TEXT NOT NULL UNIQUE,

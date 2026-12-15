@@ -23,7 +23,12 @@ import pytest
 import uvicorn
 
 from hackathon.contract import load_dataset
-from hackathon.contract.schema import TXN_ROLE_MAP, TXN_SEMANTIC_MAP
+from hackathon.contract.schema import (
+    EXPECTED_TABLES,
+    STATEMENT_MONEY_COLS,
+    TXN_ROLE_MAP,
+    TXN_SEMANTIC_MAP,
+)
 from hackathon.live_contracts import ALLOWED_FRAUD_SIGNATURES, TxnEvent
 from hackathon.model import CustomerClassifier
 from hackathon.server import LiveRuntime, ServerConfig, create_app
@@ -359,6 +364,204 @@ def test_postgres_init_sql_and_dockerfile_api_hardening() -> None:
         "idx_fraud_surge_ts",
     ):
         assert idx in schema_sql, f"Missing index {idx} in {schema_sql_path}"
+
+
+def _extract_sql_table_columns(schema_sql: str, table_name: str) -> dict[str, str]:
+    """Parse `CREATE TABLE IF NOT EXISTS <table> ( ... );` into ordered `{col: ddl_rest}`."""
+    m = re.search(
+        rf"CREATE TABLE IF NOT EXISTS {re.escape(table_name)}\s*\((.*?)\);",
+        schema_sql,
+        re.DOTALL,
+    )
+    assert m is not None, f"Missing CREATE TABLE IF NOT EXISTS {table_name} block"
+    cols: dict[str, str] = {}
+    for raw_line in m.group(1).splitlines():
+        line = re.sub(r"--.*$", "", raw_line).strip().rstrip(",")
+        if not line:
+            continue
+        first_tok = line.split()[0].upper()
+        if first_tok in {"PRIMARY", "FOREIGN", "UNIQUE", "CHECK", "CONSTRAINT"}:
+            continue
+        col_name, rest = line.split(None, 1)
+        cols[col_name] = rest
+    return cols
+
+
+def test_postgres_canonical_7_table_csv_schema_and_chf_views() -> None:
+    """02-hackathon-schema.sql must define all 7 canonical CSV tables, FKs, raw units, and CHF views."""
+    schema_sql = (DOCKER_DIR / "postgres-init" / "02-hackathon-schema.sql").read_text(
+        encoding="utf-8"
+    )
+
+    # 1. Exact column-name & order parity with EXPECTED_TABLES from the 7 CSVs
+    for csv_name, expected_cols in EXPECTED_TABLES.items():
+        tbl = csv_name.removesuffix(".csv")
+        cols = _extract_sql_table_columns(schema_sql, tbl)
+        assert tuple(cols.keys()) == expected_cols, (
+            f"Column mismatch for {tbl}: expected {expected_cols}, got {tuple(cols.keys())}"
+        )
+
+    # 2. Monetary units: raw Rappen BIGINT on accounts.current_balance_amt & statements, CHF NUMERIC elsewhere
+    accounts_cols = _extract_sql_table_columns(schema_sql, "accounts")
+    assert accounts_cols["current_balance_amt"].startswith("BIGINT")
+    for chf_col in ("credit_limit_amt", "cash_limit_amt", "highest_payment_amt"):
+        assert accounts_cols[chf_col].startswith("NUMERIC")
+
+    stmt_cols = _extract_sql_table_columns(schema_sql, "account_statements")
+    for rappen_col in STATEMENT_MONEY_COLS:
+        assert stmt_cols[rappen_col].startswith("BIGINT"), (
+            f"account_statements.{rappen_col} must be BIGINT Rappen, got {stmt_cols[rappen_col]}"
+        )
+
+    cards_cols = _extract_sql_table_columns(schema_sql, "cards")
+    for chf_col in (
+        "spending_limit_amt",
+        "cash_limit_amt",
+        "available_amt",
+        "transferable_credit_amt",
+    ):
+        assert cards_cols[chf_col].startswith("NUMERIC")
+
+    txn_cols = _extract_sql_table_columns(schema_sql, "cleared_transactions")
+    for chf_col in ("txn_amount", "posting_amount", "markup_amt"):
+        assert txn_cols[chf_col].startswith("NUMERIC")
+
+    # 3. Leading-zero-bearing identifiers & codes must stay TEXT (never INT/BIGINT)
+    assert accounts_cols["account_type_code"].startswith("TEXT")
+    assert stmt_cols["currency_code"].startswith("TEXT")
+    for text_code in (
+        "transaction_id",
+        "txn_type_code",
+        "txn_currency",
+        "posting_currency",
+        "mcc",
+        "authorization_code",
+        "merchant_id",
+    ):
+        assert txn_cols[text_code].startswith("TEXT"), (
+            f"cleared_transactions.{text_code} must be TEXT, got {txn_cols[text_code]}"
+        )
+
+    # 4. Referential integrity FKs across the 7 CSV tables
+    assert "REFERENCES customers (customer_id)" in accounts_cols["customer_id"]
+    assert "REFERENCES accounts (account_id)" in cards_cols["account_id"]
+    assert "REFERENCES customers (customer_id)" in cards_cols["customer_id"]
+    assert "UNIQUE" in cards_cols["card_number_hash"]
+    assert "REFERENCES accounts (account_id)" in stmt_cols["account_id"]
+    assert "REFERENCES accounts (account_id)" in txn_cols["account_id"]
+    assert "REFERENCES txn_type_codes (txn_type_code)" in txn_cols["txn_type_code"]
+    assert "REFERENCES cards (card_number_hash)" in txn_cols["card_number_hash"]
+    assert "REFERENCES merchant_categories (mcc)" in txn_cols["mcc"]
+
+    # 5. CHF-normalized views over Rappen tables
+    assert "CREATE OR REPLACE VIEW accounts_chf AS" in schema_sql
+    assert "current_balance_chf" in schema_sql
+    assert "CREATE OR REPLACE VIEW account_statements_chf AS" in schema_sql
+    for col in (
+        "opening_balance_chf",
+        "total_debits_chf",
+        "total_credits_chf",
+        "closing_balance_chf",
+        "closing_min_payment_chf",
+        "credit_limit_chf",
+        "statement_math_ok",
+    ):
+        assert col in schema_sql, f"Missing view column {col} in 02-hackathon-schema.sql"
+
+
+def test_postgres_canonical_7_table_schema_live_load(tmp_path: Path) -> None:
+    """When DATABASE_URL is set, apply 02-hackathon-schema.sql idempotently and load 7 synth CSVs."""
+    if not DATABASE_URL:
+        pytest.skip("DATABASE_URL not set; skipping live PG17 7-table schema round-trip")
+
+    schema_sql = (DOCKER_DIR / "postgres-init" / "02-hackathon-schema.sql").read_text(
+        encoding="utf-8"
+    )
+    out_dir = tmp_path / "synth_pg_schema"
+    generate_dataset(
+        customers_n=12,
+        months=3,
+        end_ym="2026-11",
+        seed=77,
+        out_dir=out_dir,
+        scenario="baseline",
+    )
+
+    temp_schema = f"test_csv_schema_{uuid.uuid4().hex[:10]}"
+    load_order = (
+        "merchant_categories",
+        "txn_type_codes",
+        "customers",
+        "accounts",
+        "cards",
+        "account_statements",
+        "cleared_transactions",
+    )
+    with psycopg.connect(DATABASE_URL, autocommit=False) as conn:
+        try:
+            with conn.cursor() as cur:
+                cur.execute(f"CREATE SCHEMA {temp_schema}")
+                cur.execute(f"SET LOCAL search_path TO {temp_schema}")
+                # Execute DDL twice to guarantee idempotency
+                cur.execute(schema_sql)
+                cur.execute(schema_sql)
+
+                expected_counts: dict[str, int] = {}
+                for tbl in load_order:
+                    csv_path = out_dir / f"{tbl}.csv"
+                    with csv_path.open("r", encoding="utf-8-sig", newline="") as fh:
+                        reader = csv.DictReader(fh)
+                        cols = list(reader.fieldnames or [])
+                        rows = list(reader)
+                    expected_counts[tbl] = len(rows)
+                    placeholders = ", ".join(["%s"] * len(cols))
+                    col_list = ", ".join(cols)
+                    sql = f"INSERT INTO {tbl} ({col_list}) VALUES ({placeholders})"
+                    converted: list[tuple[Any, ...]] = []
+                    for r in rows:
+                        vals: list[Any] = []
+                        for c in cols:
+                            v = r[c]
+                            if v == "":
+                                vals.append(None)
+                            elif c == "txn_time":
+                                vals.append(v.replace(".", ":"))
+                            elif c in ("birth_date", "holder_birth_date"):
+                                # Guard 2-digit birth year century (e.g. '83' -> 1983, '04' -> 2004)
+                                dd, mon, yy = v.split("-")
+                                yyyy = f"19{yy}" if int(yy) > 26 else f"20{yy}"
+                                vals.append(f"{dd}-{mon}-{yyyy}")
+                            else:
+                                vals.append(v)
+                        converted.append(tuple(vals))
+                    if converted:
+                        cur.executemany(sql, converted)
+
+                for tbl, exp_n in expected_counts.items():
+                    cur.execute(f"SELECT COUNT(*) FROM {tbl}")
+                    got_n = cur.fetchone()[0]
+                    assert got_n == exp_n, f"{tbl}: expected {exp_n}, got {got_n}"
+
+                # Verify CHF views and double-entry statement math
+                cur.execute(
+                    "SELECT COUNT(*), SUM(CASE WHEN statement_math_ok THEN 1 ELSE 0 END) "
+                    "FROM account_statements_chf"
+                )
+                total_s, ok_s = cur.fetchone()
+                assert total_s == expected_counts["account_statements"]
+                assert ok_s == total_s
+
+                cur.execute(
+                    "SELECT COUNT(*) FROM accounts_chf "
+                    "WHERE current_balance_chf = ROUND(current_balance_amt / 100.0, 2)"
+                )
+                assert cur.fetchone()[0] == expected_counts["accounts"]
+            conn.rollback()
+        finally:
+            conn.rollback()
+            with conn.cursor() as cur:
+                cur.execute(f"DROP SCHEMA IF EXISTS {temp_schema} CASCADE")
+            conn.commit()
 
     dockerfile_path = DOCKER_DIR / "Dockerfile.api"
     assert dockerfile_path.is_file(), f"Missing {dockerfile_path}"
