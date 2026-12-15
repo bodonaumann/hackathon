@@ -2,6 +2,8 @@
 
 Six-segment transaction-type customer segmentation (`High-Value / High-Engagement`, `Frequent Shoppers`, `Travel-Oriented`, `Dining & Everyday Spend`, `Declining Activity`, `Revolver`) backed by orthogonal payment behavior, spend persona discovery, and temporal drift diagnostics built to generalize from synthetic Swiss card datasets to unseen production data.
 
+**[View the four visual reports](docs/reports/README.md)** · [PDF](docs/reports/ML_Reports.pdf) · Synthetic data only
+
 ## Setup
 
 Requires Python 3.12+ and [`uv`](https://docs.astral.sh/uv/):
@@ -78,3 +80,16 @@ Live public demo: **https://hackathon.naumann.cloud**
 - `SPEC.md` — WHAT the system does (data contract, 3-axis taxonomy, adaptive weighting, eval bars).
 - `AGENTS.md` — coordination & engineering rules.
 - `.claude/skills/` — HOW-to skills adapted from `flap`.
+
+## Offline model comparison
+
+Run `uv run python -m hackathon.eval.comparison` from the project root.
+Use `--seed 2026 --accounts 250 --repeats 5 --out out/comparison.json` to reproduce the
+default experiment. Run `uv run pytest tests/test_ml_comparison.py` for focused checks.
+See SPEC.md [EVAL-2] for interpretation. No database, live endpoint or customer data required.
+
+### Pulse Bank comparison
+
+Run `uv run python -m hackathon.eval.pulse` to write `out/pulse.json`.
+Seeds 2026–2028 reproduce the initial comparison. Seeds 2029–2031 are a separate check.
+The offline experiment never writes to the live API or changes alerts. See [EVAL-3].

@@ -319,3 +319,42 @@ Every model revision is scored blind (ground truth withheld from training/fittin
 - **Semantic-zoom SPC canvas overlay (all 5 presets `LIVE 60s` → `12m`):** `foldTickIntoRing()` accumulates `fraud_count` (`1` if `is_fraud_suspect` else `0`) and `fraud_chf` (`amount_chf` if `is_fraud_suspect` else `0`) matching `EventStore` rollup semantics; `replaceRingFromPoints()` and `/api/series` (including LRU cache hits) hydrate `fraud_count`, `fraud_chf`, `baseline_fraud_rate`, `ucl_warn`, and `ucl_crit`. Canvas renders amber/crimson shaded surge bands for buckets breaching `ucl_warn`/`ucl_crit`, crimson fraud-volume sub-bars, a fraud-rate sparkline, dashed horizontal **"Usual Fraud Ceiling (UCL)"** reference line, and crimson diamond markers for flagged fraud signatures (`recent_fraud`, `tick`, `FRAUD_SIGNATURE` alerts) with `textContent`-escaped hover tooltips showing signature names, `fraud_score`, and chain drivers.
 - **Live ticker filter pills & fraud signature feed:** `#liveTickerFilters` provides `All`, `Stress`, and `Fraud` (`TICKER_FILTERS`) buttons with live count badges backed by a dedicated 30-row `fraudFeedRows` ring (`recent_fraud` + live `is_fraud_suspect` ticks) so high-rate benign ticks do not evict recent fraud rows. Fraud rows highlight signature chips and human-readable drivers strictly via `textContent` / DOM creation (zero XSS).
 - **Presenter fraud-wave trigger & offline/print/CSP safety:** Inside `#presenterBar` (`sessionStorage` `X-Admin-Token` only — zero `localStorage` or URL params), `#liveFraudMixSelect` (`mixed` + all 7 `ALLOWED_FRAUD_SIGNATURES`) and `#liveTriggerFraudWaveBtn` POST `{signature_mix, duration_s: 60, intensity: 6.0}` (`FRAUD_WAVE_DEFAULT_DURATION_S = 60`, `FRAUD_WAVE_DEFAULT_INTENSITY = 6.0`) to `/api/control/fraud-wave`, `#liveStopFraudWaveBtn` ("Disable Fraud Wave") POSTs `{}` to `/api/control/fraud-wave/stop` to cancel active waves and reset surge state to `NORMAL`, while `#liveScenarioSelect` includes `"fraud-wave"` via `ALLOWED_SCENARIOS`. Zero external CDN URLs, zero `eval`/`new Function`, zero `localStorage`; standalone offline `dashboard.html` keeps `#tab-live` and `#fraudSurgeBanner` hidden with zero network calls; `@media print` hides `#liveTriggerFraudWaveBtn`, `#liveStopFraudWaveBtn`, `#liveFraudMixSelect`, `.live-ticker-filters`, and `#fraudSurgeFilterBtn` while preserving the frozen canvas snapshot.
+
+## [EVAL-2] Offline model comparison
+
+- Use the five benchmark scenarios with 12 synthetic months and a common seed.
+  Evaluate account-level spend personas on the classifier's weighted feature space.
+  Compare the existing hybrid, raw BIC-selected GMM, K-Means (same k, 10 initializations)
+  and HDBSCAN (minimum cluster size floor(sqrt(n)), an exploratory size heuristic).
+- Report silhouette and Davies–Bouldin for assigned rows only, null if undefined.
+  Coverage is the assigned fraction. ARI compares all accounts to hidden spend personas,
+  counting noise as one label. Stability averages pairwise ARI on shared accounts across
+  five seeded 80% subsamples without replacement, refitting scaling, weights and models.
+  Skip pairs without two assigned clusters per side. Upstream feature extraction is fixed.
+- Use three consecutive stream seeds, 100 accounts and 10 events/s. Warm the existing
+  standalone detector without peer context and fit Isolation Forest on 3,000 initial events.
+  Calibrate on 1,500 later events using the observed rule alert rate as a quantile budget.
+  Use log absolute amount, change in log amount, log time gap and FX flag. First observations
+  use zero change and gap. No labels or detector output enter the feature matrix.
+- Score the next 3,000 events per seed after default wave injection. Evaluate event-level
+  precision, recall, F1 and counts with isolated generator labels. Also rank the forest's
+  top N events offline where N equals the rule alert count in that test window. This
+  retrospective operating point is unavailable in advance. extra_tp counts additional
+  true events found at that budget. The generator encodes known patterns and results
+  are specific to this simulation. No live scoring or automated decisions change.
+
+## [EVAL-3] Pulse-style anomaly ranking
+
+Use EVAL-2 windows and event-level labels. Compare standalone rules and the original
+Isolation Forest with 300-tree Isolation Forest (seed 42), novelty LOF (20 neighbours),
+and PCA reconstruction error retaining 95% variance. The latter three use the Pulse Bank
+hyperparameters and RobustScaler fitted on the first 3,000 events only. Each score is
+converted to a percentile within the test window. Use the median, breaking ties by the
+number at or above the 90th percentile, then by event order. Top N uses the rule alert
+count per stream and is retrospective. Extra counts true positives outside the rule set.
+Use the original four features, a 12-feature causal adaptation and an exploratory
+eight-feature extension. The extension adds past-relative amount and timing, city change
+and city change divided by one plus log gap. Merchant name proxies for counterparty.
+Daily counts only include events up to the current one. Calendar features are constant
+in these short windows. Assess exploratory changes separately on seeds 2029–2031.
+The optional original statement replay is a separate in-sample diagnostic.
