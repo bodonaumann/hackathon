@@ -330,6 +330,36 @@ def test_postgres_init_sql_and_dockerfile_api_hardening() -> None:
     init_sql = init_sql_path.read_text(encoding="utf-8")
     assert "CREATE SCHEMA IF NOT EXISTS flowable;" in init_sql
 
+    schema_sql_path = DOCKER_DIR / "postgres-init" / "02-hackathon-schema.sql"
+    assert schema_sql_path.is_file(), f"Missing {schema_sql_path}"
+    schema_sql = schema_sql_path.read_text(encoding="utf-8")
+    for tbl in (
+        "raw_events",
+        "rollup_10s",
+        "rollup_1m",
+        "rollup_1h",
+        "rollup_1d",
+        "rollup_cycle",
+        "account_live_state",
+        "portfolio_snapshots",
+        "alert_cases",
+        "bpmn_runs",
+        "fraud_surge_events",
+    ):
+        assert f"CREATE TABLE IF NOT EXISTS {tbl} (" in schema_sql, f"Missing table {tbl} in {schema_sql_path}"
+    for idx in (
+        "idx_raw_ts_brin",
+        "idx_raw_acct_ts",
+        "idx_raw_fraud_ts",
+        "idx_rollup_10s_dim",
+        "idx_rollup_cycle_dim",
+        "idx_snapshots_ts",
+        "idx_alerts_ts",
+        "idx_bpmn_ts",
+        "idx_fraud_surge_ts",
+    ):
+        assert idx in schema_sql, f"Missing index {idx} in {schema_sql_path}"
+
     dockerfile_path = DOCKER_DIR / "Dockerfile.api"
     assert dockerfile_path.is_file(), f"Missing {dockerfile_path}"
     dockerfile = dockerfile_path.read_text(encoding="utf-8")
