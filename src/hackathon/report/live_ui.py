@@ -299,7 +299,7 @@ def render_live_css() -> str:
 
 @media print {
   #panel-live:not(.live-enabled) { display: none !important; }
-  #panel-tasks, #panel-inspector, #authModalBackdrop { display: none !important; }
+  #panel-tasks, #authModalBackdrop { display: none !important; }
   #fraudSurgeBanner[hidden] { display: none !important; }
   .live-toolbar, .presenter-bar, #liveLockBtn, #jumpToLiveBtn, #liveTickerCard, #liveTip,
   #liveTriggerFraudWaveBtn, #liveStopFraudWaveBtn, #fraudSurgeStopBtn, #liveFraudMixSelect, .live-ticker-filters, #fraudSurgeFilterBtn { display: none !important; }
@@ -332,43 +332,8 @@ def render_live_css() -> str:
 @media (max-width: 960px) {
   .bpmn-scroll-wrap .bpmn-svg { min-width: 680px; }
 }
-.engine-health-strip {
-  display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
-  padding: 9px 12px; margin-bottom: 12px; border-radius: 9px;
-  background: var(--bg); border: 1px solid var(--border); font-size: 12.5px;
-}
-.inspector-toolbar {
-  display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 12px;
-}
-.inspector-toolbar input, .inspector-toolbar select {
-  padding: 6px 10px; border-radius: 8px; border: 1px solid var(--border);
-  background: var(--bg); color: var(--text); font-size: 12.5px;
-}
-.inspector-detail-card {
-  margin-top: 14px; padding: 14px; border-radius: 10px; border: 1px solid var(--border);
-  background: var(--bg); display: flex; flex-direction: column; gap: 12px;
-}
-.inspector-detail-card[hidden] { display: none !important; }
-.inspector-diagram-box {
-  border: 1px solid var(--border); border-radius: 10px; padding: 10px;
-  background: var(--surface); overflow-x: auto;
-}
-.inspector-diagram-head {
-  display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap;
-  margin-bottom: 8px; font-size: 11.5px; color: var(--muted);
-}
-.inspector-diagram-legend { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
-.inspector-diagram-legend span { display: inline-flex; align-items: center; gap: 5px; }
-.inspector-diagram-dot { width: 9px; height: 9px; border-radius: 999px; display: inline-block; }
-.inspector-diagram-svg { width: 100%; min-width: 520px; height: auto; max-height: 280px; display: block; }
-.inspector-meta-grid {
-  display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 8px;
-}
-.inspector-meta-item {
-  padding: 8px 10px; border-radius: 8px; background: var(--surface); border: 1px solid var(--border);
-}
-.inspector-meta-item .k { font-size: 10.5px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
-.inspector-meta-item .v { font-size: 13px; font-weight: 700; margin-top: 2px; word-break: break-word; }
+a.tab-btn { text-decoration: none; display: inline-flex; align-items: center; }
+a.tab-btn[hidden] { display: none !important; }
 .exc-table { width: 100%; border-collapse: collapse; font-size: 12px; margin: 4px 0; }
 .exc-table th, .exc-table td {
   padding: 6px 8px; border-bottom: 1px solid var(--border); text-align: left;
@@ -417,11 +382,6 @@ def render_live_css() -> str:
 }
 .clearing-mini-kpi .k { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
 .clearing-mini-kpi .v { font-size: 18px; font-weight: 800; margin-top: 2px; }
-.inspector-detail-box {
-  margin-top: 12px; padding: 12px; border-radius: 10px; border: 1px solid var(--border);
-  background: var(--bg); font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 12px; white-space: pre-wrap; max-height: 320px; overflow: auto;
-}
 .tab-count-pill {
   display: inline-block; margin-left: 5px; padding: 0 6px; border-radius: 999px;
   font-size: 10px; font-weight: 800; background: var(--accent); color: var(--accent-ink);
@@ -440,9 +400,9 @@ def render_live_tab_button() -> str:
         '<button class="tab-btn" id="tab-tasks" data-tab="tasks" hidden>'
         'Tasks <span class="tab-count-pill" id="tasksTabBadge" hidden>0</span>'
         "</button>"
-        '<button class="tab-btn" id="tab-inspector" data-tab="inspector" hidden>'
-        "Process Inspector"
-        "</button>"
+        '<a class="tab-btn" id="tab-inspector" href="#" target="_blank" rel="noopener noreferrer" hidden>'
+        "Process Inspector &#8599;"
+        "</a>"
     )
 
 
@@ -751,77 +711,6 @@ def render_live_panel_html() -> str:
     </section>
   </div>
 
-  <!-- ==================== TAB 6: PROCESS INSPECTOR (x3kcl) ==================== -->
-  <div class="tab-panel" id="panel-inspector">
-    <section class="card">
-      <div class="card-head">
-        <div>
-          <h2>Process Inspector (x3kcl / Flowable 7.1)</h2>
-          <div class="hint" id="inspectorSourceHint">Inspect live and historic BPMN process instances backed by Process Inspector BFF.</div>
-        </div>
-        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-          <button class="btn-outline" id="inspectorRefreshBtn" type="button">Refresh</button>
-          <a class="btn-outline" id="inspectorOpenExternalBtn" href="#" target="_blank" rel="noopener noreferrer" hidden style="text-decoration:none">Open Full Process Inspector &nearr;</a>
-        </div>
-      </div>
-      <div class="engine-health-strip" id="inspectorEnginesRow"></div>
-      <div class="inspector-toolbar">
-        <input id="inspectorSearchInput" type="search" placeholder="Filter by instance ID or process..." style="flex:1;min-width:190px" />
-        <button class="preset-btn active" type="button" data-insp-status="ALL">All</button>
-        <button class="preset-btn" type="button" data-insp-status="ACTIVE">Active</button>
-        <button class="preset-btn" type="button" data-insp-status="COMPLETED">Completed</button>
-        <select id="inspectorProcessFilter">
-          <option value="ALL">All Processes</option>
-          <option value="clearingExceptionReview">Clearing Exception Review</option>
-          <option value="portfolioMonitor">Portfolio Monitor</option>
-        </select>
-      </div>
-      <div id="inspectorDetailWrap" class="inspector-detail-card" hidden>
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
-          <strong id="inspectorDetailTitle">Instance Detail</strong>
-          <div style="display:flex;gap:8px;align-items:center">
-            <button class="btn-outline" id="inspectorOpenTaskBtn" type="button" hidden>Open Active Task</button>
-            <button class="btn-outline" id="inspectorDetailCloseBtn" type="button">Close Detail</button>
-          </div>
-        </div>
-        <div class="inspector-meta-grid" id="inspectorDetailMeta"></div>
-        <div class="inspector-diagram-box" id="inspectorDetailDiagram" hidden>
-          <div class="inspector-diagram-head">
-            <strong>Process Model (BPMN 2.0)</strong>
-            <div class="inspector-diagram-legend">
-              <span><i class="inspector-diagram-dot" style="background:#16a34a"></i>Completed</span>
-              <span><i class="inspector-diagram-dot" style="background:#f59e0b"></i>Active</span>
-              <span><i class="inspector-diagram-dot" style="background:#64748b"></i>Not visited</span>
-            </div>
-          </div>
-          <div id="inspectorDetailDiagramCanvas"></div>
-        </div>
-        <div id="inspectorDetailVars"></div>
-        <details>
-          <summary class="hint" style="cursor:pointer">Raw JSON payload</summary>
-          <div class="inspector-detail-box" id="inspectorDetailBox"></div>
-        </details>
-      </div>
-      <div class="table-scroll" style="margin-top:10px">
-        <table>
-          <thead>
-            <tr>
-              <th>Instance ID</th>
-              <th>Process</th>
-              <th>Status</th>
-              <th>Started (UTC)</th>
-              <th>Duration</th>
-              <th>Action</th>
-            </tr>
-          </thead>
-          <tbody id="inspectorInstancesBody">
-            <tr><td colspan="6" class="live-empty">Loading process instances...</td></tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
-  </div>
-
   <!-- ==================== LOGIN & USER PROFILE MODAL ==================== -->
   <div class="modal-backdrop" id="authModalBackdrop" hidden>
     <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="authModalTitle">
@@ -928,6 +817,7 @@ def render_live_js() -> str:
   let liveEnabled = false;
   let liveTabActive = false;
   let liveBootstrapped = false;
+  let inspectorPublicUrl = "";
   let liveState = "OFFLINE";
   let clockOffset = 0;
   let watermarkSeqId = 0;
@@ -2627,20 +2517,14 @@ def render_live_js() -> str:
       });
     }
 
-    // Auth session, User Profile, Simulation Speedup, Daily Clearing, Tasks & Process Inspector
+    // Auth session, User Profile, Simulation Speedup, Daily Clearing & Tasks
     let currentUserProfile = null;
     let currentTaskFilter = "all";
-    let cachedInspectorInstances = [];
-    let currentInspStatus = "ALL";
 
     const TXN_TYPE_LABELS = {
       "1010": "Debit Interest", "1020": "Credit Interest", "1030": "Retail Purchase",
       "1040": "Gambling", "1050": "Gaming Credit", "1060": "Late Fee", "1070": "Annual Fee",
       "1080": "Payment", "1090": "Payment Reversal", "1140": "ATM Cash", "1160": "TWINT",
-    };
-    const PROC_LABELS = {
-      "clearingExceptionReview": "Clearing Exception Review",
-      "portfolioMonitor": "Portfolio Monitor",
     };
     const fmtChfSwiss = (n) => {
       const val = Number(n || 0);
@@ -2667,13 +2551,6 @@ def render_live_js() -> str:
       const h = Math.floor(m / 60);
       if (h < 24) return `${h}h ${m % 60}m ago`;
       return `${Math.floor(h / 24)}d ago`;
-    };
-    const fmtDurationMs = (ms) => {
-      if (ms === null || ms === undefined || Number.isNaN(Number(ms))) return "—";
-      const v = Number(ms);
-      if (v < 1000) return `${Math.round(v)} ms`;
-      if (v < 60000) return `${(v / 1000).toFixed(1)} s`;
-      return `${(v / 60000).toFixed(1)} m`;
     };
     const makeAcctLink = (acctId) => {
       const b = document.createElement("button");
@@ -2723,11 +2600,14 @@ def render_live_js() -> str:
         // Hide legacy token clutter once signed in via session cookie
         legacyWrap.hidden = signedIn;
       }
-      // Tasks tab, Process Inspector tab, and all operator findings remain hidden until signed in
+      // Tasks tab, Full Process Inspector link, and all operator findings remain hidden until signed in
       const tasksTab = $("tab-tasks");
       const inspTab = $("tab-inspector");
       if (tasksTab) tasksTab.hidden = !signedIn;
-      if (inspTab) inspTab.hidden = !signedIn;
+      if (inspTab) {
+        if (inspectorPublicUrl) inspTab.href = inspectorPublicUrl;
+        inspTab.hidden = !(signedIn && inspectorPublicUrl);
+      }
       document.querySelectorAll("[data-auth-required='1']").forEach(el => {
         el.hidden = !signedIn;
       });
@@ -2742,10 +2622,8 @@ def render_live_js() -> str:
         if (banner) banner.hidden = true;
         if (tabBadge) tabBadge.hidden = true;
         if ($("tasksListContainer")) $("tasksListContainer").textContent = "";
-        if ($("inspectorInstancesBody")) $("inspectorInstancesBody").textContent = "";
-        if ($("inspectorDetailWrap")) $("inspectorDetailWrap").hidden = true;
         const activePanel = document.querySelector(".tab-panel.active");
-        if (activePanel && (activePanel.id === "panel-tasks" || activePanel.id === "panel-inspector")) {
+        if (activePanel && activePanel.id === "panel-tasks") {
           setTab("live", { updateUrl: true, replaceUrl: true });
         }
       } else {
@@ -2787,306 +2665,6 @@ def render_live_js() -> str:
       if (bd) bd.hidden = true;
     };
 
-    const renderInspectorBpmnDiagram = (dg, det) => {
-      const box = $("inspectorDetailDiagram");
-      const canvas = $("inspectorDetailDiagramCanvas");
-      if (!box || !canvas) return;
-      canvas.textContent = "";
-      const xmlText = dg && typeof dg === "object" ? String(dg.xml || "") : String(dg || "");
-      if (!xmlText || !xmlText.includes("BPMNDiagram")) {
-        box.hidden = true;
-        return;
-      }
-      const doc = new DOMParser().parseFromString(xmlText, "application/xml");
-      if (doc.getElementsByTagName("parsererror").length) {
-        box.hidden = true;
-        return;
-      }
-      const byLocal = (root, name) => Array.from(root.getElementsByTagName("*")).filter(el => el.localName === name);
-      const nodes = {};
-      ["startEvent", "endEvent", "serviceTask", "userTask", "exclusiveGateway"].forEach(kind => {
-        byLocal(doc, kind).forEach(el => {
-          const id = el.getAttribute("id");
-          if (id) nodes[id] = { kind, name: el.getAttribute("name") || id };
-        });
-      });
-      const flowNames = {};
-      byLocal(doc, "sequenceFlow").forEach(el => {
-        const id = el.getAttribute("id");
-        if (id) flowNames[id] = el.getAttribute("name") || "";
-      });
-      const completedIds = new Set(Array.isArray(dg && dg.completedActivityIds) ? dg.completedActivityIds : []);
-      const activeIds = new Set(Array.isArray(dg && dg.activeActivityIds) ? dg.activeActivityIds : []);
-      const failedIds = new Set(Array.isArray(dg && dg.deadLetterActivityIds) ? dg.deadLetterActivityIds : []);
-      const curActs = Array.isArray(det && det.currentActivities) ? det.currentActivities : [];
-      curActs.forEach(a => {
-        const aid = a && (a.activityId || a.activity_id || a.id);
-        if (aid) activeIds.add(aid);
-      });
-      const acts = Array.isArray(det && det.activities) ? det.activities : [];
-      acts.forEach(a => {
-        const aid = a && (a.activityId || a.activity_id || a.id);
-        if (!aid) return;
-        if (a.endTime || a.end_time) completedIds.add(aid);
-        else activeIds.add(aid);
-      });
-      if (det && det.currentActivityId) activeIds.add(det.currentActivityId);
-
-      const shapes = [];
-      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-      const trackPt = (x, y) => {
-        if (x < minX) minX = x;
-        if (y < minY) minY = y;
-        if (x > maxX) maxX = x;
-        if (y > maxY) maxY = y;
-      };
-      byLocal(doc, "BPMNShape").forEach(sh => {
-        const ref = sh.getAttribute("bpmnElement");
-        const b = byLocal(sh, "Bounds")[0];
-        if (!ref || !b || !nodes[ref]) return;
-        const x = Number(b.getAttribute("x") || 0);
-        const y = Number(b.getAttribute("y") || 0);
-        const w = Number(b.getAttribute("width") || 100);
-        const h = Number(b.getAttribute("height") || 60);
-        trackPt(x, y);
-        trackPt(x + w, y + h + 22);
-        shapes.push({ ref, node: nodes[ref], x, y, w, h });
-      });
-      if (!shapes.length) {
-        box.hidden = true;
-        return;
-      }
-      const edges = [];
-      byLocal(doc, "BPMNEdge").forEach(ed => {
-        const ref = ed.getAttribute("bpmnElement") || "";
-        const pts = byLocal(ed, "waypoint").map(wp => [Number(wp.getAttribute("x") || 0), Number(wp.getAttribute("y") || 0)]);
-        pts.forEach(([x, y]) => trackPt(x, y));
-        const lblEl = byLocal(ed, "BPMNLabel")[0];
-        const lb = lblEl ? byLocal(lblEl, "Bounds")[0] : null;
-        const labelPos = lb ? { x: Number(lb.getAttribute("x") || 0), y: Number(lb.getAttribute("y") || 0) } : null;
-        if (pts.length >= 2) edges.push({ ref, name: flowNames[ref] || "", pts, labelPos });
-      });
-
-      const existingSvg = document.querySelector("svg");
-      const SVG_NS = existingSvg ? existingSvg.namespaceURI : ["http:", "", "www.w3.org", "2000", "svg"].join("/");
-      const elSvg = (tag, attrs) => {
-        const n = document.createElementNS(SVG_NS, tag);
-        Object.entries(attrs || {}).forEach(([k, v]) => n.setAttribute(k, String(v)));
-        return n;
-      };
-      const pad = 28;
-      const vbX = Math.floor(minX - pad);
-      const vbY = Math.floor(minY - pad);
-      const vbW = Math.ceil(maxX - minX + pad * 2);
-      const vbH = Math.ceil(maxY - minY + pad * 2);
-      const svg = elSvg("svg", {
-        class: "inspector-diagram-svg",
-        viewBox: `${vbX} ${vbY} ${vbW} ${vbH}`,
-        role: "img",
-        "aria-label": "BPMN 2.0 Process Model"
-      });
-      const defs = elSvg("defs");
-      const marker = elSvg("marker", { id: "inspBpmnArrow", viewBox: "0 0 10 10", refX: "9", refY: "5", markerWidth: "6", markerHeight: "6", orient: "auto-start-reverse" });
-      marker.appendChild(elSvg("path", { d: "M 0 1 L 10 5 L 0 9 z", fill: "#94a3b8" }));
-      defs.appendChild(marker);
-      svg.appendChild(defs);
-
-      edges.forEach(ed => {
-        svg.appendChild(elSvg("polyline", {
-          points: ed.pts.map(p => `${p[0]},${p[1]}`).join(" "),
-          fill: "none",
-          stroke: "#94a3b8",
-          "stroke-width": "1.8",
-          "marker-end": "url(#inspBpmnArrow)"
-        }));
-        if (ed.name) {
-          const lx = ed.labelPos ? ed.labelPos.x : ed.pts[1][0];
-          const ly = ed.labelPos ? ed.labelPos.y + 10 : ed.pts[1][1] - 6;
-          const lt = elSvg("text", { x: lx, y: ly, fill: "#94a3b8", "font-size": "11", "font-weight": "600" });
-          lt.textContent = ed.name;
-          svg.appendChild(lt);
-        }
-      });
-
-      const wrapText = (text, maxChars) => {
-        const words = String(text || "").split(/\s+/);
-        const lines = [];
-        let cur = "";
-        words.forEach(w => {
-          if ((cur + " " + w).trim().length > maxChars && cur) {
-            lines.push(cur);
-            cur = w;
-          } else {
-            cur = (cur + " " + w).trim();
-          }
-        });
-        if (cur) lines.push(cur);
-        return lines.slice(0, 3);
-      };
-
-      shapes.forEach(s => {
-        const isFailed = failedIds.has(s.ref);
-        const isActive = !isFailed && activeIds.has(s.ref);
-        const isDone = !isFailed && !isActive && completedIds.has(s.ref);
-        const stroke = isFailed ? "#dc2626" : isActive ? "#f59e0b" : isDone ? "#16a34a" : "#64748b";
-        const fill = isFailed
-          ? "rgba(220,38,38,0.18)"
-          : isActive
-            ? "rgba(245,158,11,0.18)"
-            : isDone
-              ? "rgba(22,163,74,0.16)"
-              : "rgba(148,163,184,0.10)";
-        const cx = s.x + s.w / 2;
-        const cy = s.y + s.h / 2;
-        const g = elSvg("g", { "data-bpmn-id": s.ref });
-        if (s.node.kind === "startEvent" || s.node.kind === "endEvent") {
-          g.appendChild(elSvg("circle", {
-            cx, cy, r: Math.min(s.w, s.h) / 2,
-            fill, stroke,
-            "stroke-width": s.node.kind === "endEvent" ? "3.4" : "2"
-          }));
-          const t = elSvg("text", { x: cx, y: s.y + s.h + 15, "text-anchor": "middle", fill: "currentColor", "font-size": "10.5", "font-weight": "600" });
-          t.textContent = s.node.name;
-          g.appendChild(t);
-        } else if (s.node.kind === "exclusiveGateway") {
-          const pts = `${cx},${s.y} ${s.x + s.w},${cy} ${cx},${s.y + s.h} ${s.x},${cy}`;
-          g.appendChild(elSvg("polygon", { points: pts, fill, stroke, "stroke-width": "2" }));
-          const xTxt = elSvg("text", { x: cx, y: cy + 5, "text-anchor": "middle", fill: stroke, "font-size": "16", "font-weight": "800" });
-          xTxt.textContent = "×";
-          g.appendChild(xTxt);
-          const lbl = elSvg("text", { x: cx, y: s.y - 8, "text-anchor": "middle", fill: "currentColor", "font-size": "10.5", "font-weight": "600" });
-          lbl.textContent = s.node.name;
-          g.appendChild(lbl);
-        } else {
-          g.appendChild(elSvg("rect", {
-            x: s.x, y: s.y, width: s.w, height: s.h, rx: "9",
-            fill, stroke, "stroke-width": isActive ? "2.6" : "2"
-          }));
-          const badge = elSvg("text", { x: s.x + 8, y: s.y + 15, fill: stroke, "font-size": "9", "font-weight": "800" });
-          badge.textContent = s.node.kind === "userTask" ? "USER TASK" : "SERVICE";
-          g.appendChild(badge);
-          const lines = wrapText(s.node.name, Math.max(12, Math.floor(s.w / 7.5)));
-          const startY = cy + 4 - ((lines.length - 1) * 7);
-          lines.forEach((ln, idx) => {
-            const t = elSvg("text", { x: cx, y: startY + idx * 14, "text-anchor": "middle", fill: "currentColor", "font-size": "11.5", "font-weight": "700" });
-            t.textContent = ln;
-            g.appendChild(t);
-          });
-        }
-        svg.appendChild(g);
-      });
-
-      canvas.appendChild(svg);
-      box.hidden = false;
-    };
-
-    const openInspectorDetail = (engId, instId) => {
-      if (!currentAuthUser) return;
-      setTab("inspector", { updateUrl: true, fromUser: true });
-      fetch(`/api/inspector/instances/${encodeURIComponent(engId)}/${encodeURIComponent(instId)}`, {
-        credentials: "same-origin",
-        cache: "no-store"
-      })
-        .then(r => (r.ok ? r.json() : null))
-        .then(d => {
-          if (!d) return;
-          const wrap = $("inspectorDetailWrap");
-          const box = $("inspectorDetailBox");
-          const ttl = $("inspectorDetailTitle");
-          const metaEl = $("inspectorDetailMeta");
-          const varsEl = $("inspectorDetailVars");
-          const det = d.detail || d;
-          if (wrap) wrap.hidden = false;
-          const pKey = det.definitionKey || det.processDefinitionKey || "";
-          const diagUrl = `/api/inspector/instances/${encodeURIComponent(engId)}/${encodeURIComponent(instId)}/diagram${pKey ? `?process_key=${encodeURIComponent(pKey)}` : ""}`;
-          fetch(diagUrl, { credentials: "same-origin", cache: "no-store" })
-            .then(r => (r.ok ? r.json() : null))
-            .then(dg => renderInspectorBpmnDiagram(dg, det))
-            .catch(() => renderInspectorBpmnDiagram(null, det));
-          if (ttl) {
-            const pName = det.definitionName || PROC_LABELS[det.definitionKey] || det.definitionKey || "Process Instance";
-            ttl.textContent = `${pName} · ${instId}`;
-          }
-          const openTaskShortcut = $("inspectorOpenTaskBtn");
-          if (openTaskShortcut) {
-            const isActive = (det.status || (det.endTime ? "COMPLETED" : "ACTIVE")) === "ACTIVE";
-            openTaskShortcut.hidden = !isActive;
-          }
-          if (metaEl) {
-            metaEl.textContent = "";
-            const stVal = det.status || (det.endTime ? "COMPLETED" : "ACTIVE");
-            const metaPairs = [
-              ["Status", stVal],
-              ["Engine", det.engineId || engId],
-              ["Version", det.definitionVersion ? `v${det.definitionVersion}` : "—"],
-              ["Started", fmtIsoUtc(det.startTime)],
-              ["Ended", det.endTime ? fmtIsoUtc(det.endTime) : "Running"],
-              ["Duration", fmtDurationMs(det.durationMs ?? det.durationInMillis)],
-            ];
-            metaPairs.forEach(([k, v]) => {
-              const item = document.createElement("div");
-              item.className = "inspector-meta-item";
-              const ke = document.createElement("div");
-              ke.className = "k";
-              ke.textContent = k;
-              const ve = document.createElement("div");
-              ve.className = "v";
-              ve.textContent = String(v);
-              item.appendChild(ke);
-              item.appendChild(ve);
-              metaEl.appendChild(item);
-            });
-          }
-          if (varsEl) {
-            varsEl.textContent = "";
-            const rawVars = det.variables || [];
-            const rows = Array.isArray(rawVars)
-              ? rawVars.filter(v => v && v.name && !["apiBaseUrl", "internalToken"].includes(v.name))
-              : Object.entries(rawVars)
-                  .filter(([k]) => !["apiBaseUrl", "internalToken"].includes(k))
-                  .map(([name, value]) => ({ name, value }));
-            if (rows.length) {
-              const lbl = document.createElement("div");
-              lbl.className = "hint";
-              lbl.style.marginBottom = "4px";
-              lbl.textContent = "Process Variables";
-              varsEl.appendChild(lbl);
-              const tbl = document.createElement("table");
-              tbl.className = "exc-table";
-              const thead = document.createElement("thead");
-              const thr = document.createElement("tr");
-              ["Variable", "Value"].forEach(h => {
-                const th = document.createElement("th");
-                th.textContent = h;
-                thr.appendChild(th);
-              });
-              thead.appendChild(thr);
-              tbl.appendChild(thead);
-              const tb = document.createElement("tbody");
-              rows.slice(0, 20).forEach(v => {
-                const tr = document.createElement("tr");
-                const td1 = document.createElement("td");
-                td1.className = "mono";
-                td1.textContent = String(v.name);
-                const td2 = document.createElement("td");
-                td2.className = "mono";
-                const rawVal = v.value;
-                td2.textContent = typeof rawVal === "object" && rawVal !== null
-                  ? JSON.stringify(rawVal).slice(0, 180)
-                  : String(rawVal ?? "—");
-                tr.appendChild(td1);
-                tr.appendChild(td2);
-                tb.appendChild(tr);
-              });
-              tbl.appendChild(tb);
-              varsEl.appendChild(tbl);
-            }
-          }
-          if (box) box.textContent = JSON.stringify(d, null, 2);
-        })
-        .catch(() => {});
-    };
-
     const refreshAuthMe = () => {
       fetch("/api/auth/me", { credentials: "same-origin", cache: "no-store" })
         .then(r => (r.ok ? r.json() : null))
@@ -3105,9 +2683,8 @@ def render_live_js() -> str:
           if (currentAuthUser) {
             refreshClearingStatus();
             refreshTasks();
-            refreshInspector();
             const reqTab = window.__requestedInitialTab;
-            if (reqTab === "tasks" || reqTab === "inspector") {
+            if (reqTab === "tasks") {
               setTab(reqTab, { updateUrl: true, replaceUrl: true });
             }
           }
@@ -3246,17 +2823,19 @@ def render_live_js() -> str:
             const assignPill = document.createElement("span");
             assignPill.className = `status-pill ${t.assignee ? "is-active" : ""}`;
             assignPill.textContent = t.assignee ? `Assigned: ${t.assignee}` : "Unassigned";
-            const procLink = document.createElement("button");
-            procLink.type = "button";
-            procLink.className = "btn-outline";
-            procLink.style.fontSize = "11px";
-            procLink.style.padding = "3px 8px";
-            procLink.textContent = "Inspect Process ↗";
-            procLink.addEventListener("click", () =>
-              openInspectorDetail("hackathon-flowable", t.process_instance_id)
-            );
             metaWrap.appendChild(assignPill);
-            if (t.process_instance_id) metaWrap.appendChild(procLink);
+            if (t.process_instance_id && inspectorPublicUrl) {
+              const procLink = document.createElement("a");
+              procLink.href = `${inspectorPublicUrl}/inspect/hackathon-flowable/${encodeURIComponent(t.process_instance_id)}`;
+              procLink.target = "_blank";
+              procLink.rel = "noopener noreferrer";
+              procLink.className = "btn-outline";
+              procLink.style.fontSize = "11px";
+              procLink.style.padding = "3px 8px";
+              procLink.style.textDecoration = "none";
+              procLink.textContent = "Inspect Process ↗";
+              metaWrap.appendChild(procLink);
+            }
 
             head.appendChild(titleWrap);
             head.appendChild(metaWrap);
@@ -3383,7 +2962,6 @@ def render_live_js() -> str:
                   const verbs = { claim: "claimed", unclaim: "released to queue", complete: "completed" };
                   setTaskBanner(`${t.name} ${verbs[action] || action}.`, false);
                   refreshTasks();
-                  refreshInspector();
                 })
                 .catch(err => {
                   setTaskBanner(`Task ${action} failed: ${err.message} (Responder/Operator/Admin required)`, true);
@@ -3419,157 +2997,6 @@ def render_live_js() -> str:
         .catch(() => {});
     };
 
-    const renderInspectorTable = () => {
-      const tbody = $("inspectorInstancesBody");
-      if (!tbody) return;
-      tbody.textContent = "";
-      const q = (($("inspectorSearchInput") && $("inspectorSearchInput").value) || "").trim().toLowerCase();
-      const procFilter = ($("inspectorProcessFilter") && $("inspectorProcessFilter").value) || "ALL";
-      const filtered = cachedInspectorInstances.filter(inst => {
-        const st = String(inst.status || inst.derivedStatus || "ACTIVE").toUpperCase();
-        const pk = String(inst.process_definition_key || inst.processDefinitionKey || "");
-        const id = String(inst.id || inst.processInstanceId || "");
-        if (currentInspStatus !== "ALL" && st !== currentInspStatus) return false;
-        if (procFilter !== "ALL" && pk !== procFilter) return false;
-        if (q && !id.toLowerCase().includes(q) && !pk.toLowerCase().includes(q) && !st.toLowerCase().includes(q)) {
-          return false;
-        }
-        return true;
-      });
-      if (!filtered.length) {
-        const tr = document.createElement("tr");
-        const td = document.createElement("td");
-        td.colSpan = 6;
-        td.className = "live-empty";
-        td.textContent = "No matching Flowable process instances.";
-        tr.appendChild(td);
-        tbody.appendChild(tr);
-        return;
-      }
-      filtered.forEach(inst => {
-        const tr = document.createElement("tr");
-        const instId = inst.id || inst.processInstanceId || "—";
-        const engId = inst.engine_id || inst.engineId || "hackathon-flowable";
-        const defKey = inst.process_definition_key || inst.processDefinitionKey || "";
-        const defLabel = inst.processDefinitionName || PROC_LABELS[defKey] || defKey || "—";
-        const st = String(inst.status || inst.derivedStatus || "ACTIVE").toUpperCase();
-        const startIso = inst.start_time || inst.startTime;
-        const endIso = inst.end_time || inst.endTime;
-        const durMs = inst.duration_ms ?? inst.durationInMillis ?? (
-          startIso && endIso ? (new Date(endIso).getTime() - new Date(startIso).getTime()) : null
-        );
-
-        const tdId = document.createElement("td");
-        tdId.className = "mono";
-        tdId.title = instId;
-        tdId.textContent = instId.length > 18 ? `${instId.slice(0, 8)}…${instId.slice(-6)}` : instId;
-        tr.appendChild(tdId);
-
-        const tdProc = document.createElement("td");
-        tdProc.textContent = defLabel;
-        tr.appendChild(tdProc);
-
-        const tdSt = document.createElement("td");
-        const stPill = document.createElement("span");
-        stPill.className = `status-pill ${st === "COMPLETED" ? "is-completed" : (st === "FAILED" ? "is-failed" : "is-active")}`;
-        stPill.textContent = st;
-        tdSt.appendChild(stPill);
-        tr.appendChild(tdSt);
-
-        const tdStart = document.createElement("td");
-        tdStart.className = "mono";
-        tdStart.textContent = fmtIsoUtc(startIso);
-        tr.appendChild(tdStart);
-
-        const tdDur = document.createElement("td");
-        tdDur.className = "mono";
-        tdDur.textContent = st === "ACTIVE" ? `running (${fmtAge(startIso)})` : fmtDurationMs(durMs);
-        tr.appendChild(tdDur);
-
-        const tdAct = document.createElement("td");
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "btn-outline";
-        btn.textContent = "Inspect";
-        btn.addEventListener("click", () => openInspectorDetail(engId, instId));
-        tdAct.appendChild(btn);
-        tr.appendChild(tdAct);
-        tbody.appendChild(tr);
-      });
-    };
-
-    const refreshInspector = () => {
-      if (!currentAuthUser) return;
-      fetch("/api/inspector/overview", { credentials: "same-origin", cache: "no-store" })
-        .then(r => (r.ok ? r.json() : null))
-        .then(data => {
-          if (!data) return;
-          const hint = $("inspectorSourceHint");
-          if (hint) {
-            hint.textContent = data.source === "process-inspector"
-              ? "Connected to x3kcl/process-inspector BFF inspecting Hackathon Flowable 7.1."
-              : (data.connected
-                  ? "Connected directly to Hackathon Flowable 7.1 REST API."
-                  : "Process Inspector offline.");
-          }
-          const extBtn = $("inspectorOpenExternalBtn");
-          if (extBtn && data.public_url) {
-            extBtn.href = data.public_url;
-            extBtn.hidden = false;
-          }
-          const engRow = $("inspectorEnginesRow");
-          if (engRow) {
-            engRow.textContent = "";
-            (data.engines || []).forEach(eng => {
-              const name = eng.name || eng.id || "Flowable";
-              const up = eng.reachable !== false && eng.status !== "DOWN";
-              const pill = document.createElement("span");
-              pill.className = `status-pill ${up ? "is-completed" : "is-failed"}`;
-              pill.textContent = `${name} · ${up ? "UP" : "DOWN"}`;
-              engRow.appendChild(pill);
-              if (eng.engineVersion) {
-                const vSpan = document.createElement("span");
-                vSpan.className = "mono";
-                vSpan.style.color = "var(--muted)";
-                vSpan.textContent = `Flowable ${eng.engineVersion}`;
-                engRow.appendChild(vSpan);
-              }
-              const dlq = eng.jobLanes ? Number(eng.jobLanes.deadletter || 0) : 0;
-              const starts24h = eng.throughput && eng.throughput.starts24h ? Number(eng.throughput.starts24h.current || 0) : null;
-              const statSpan = document.createElement("span");
-              statSpan.className = "hint";
-              statSpan.textContent = starts24h !== null
-                ? `${starts24h} starts (24h) · ${dlq} dead-letter jobs`
-                : `${dlq} dead-letter jobs`;
-              engRow.appendChild(statSpan);
-            });
-          }
-          cachedInspectorInstances = data.instances || [];
-          renderInspectorTable();
-        })
-        .catch(() => {});
-    };
-
-    if ($("inspectorSearchInput")) $("inspectorSearchInput").addEventListener("input", renderInspectorTable);
-    if ($("inspectorProcessFilter")) $("inspectorProcessFilter").addEventListener("change", renderInspectorTable);
-    document.querySelectorAll("[data-insp-status]").forEach(btn => {
-      btn.addEventListener("click", () => {
-        currentInspStatus = btn.dataset.inspStatus || "ALL";
-        document.querySelectorAll("[data-insp-status]").forEach(b => b.classList.toggle("active", b === btn));
-        renderInspectorTable();
-      });
-    });
-    if ($("inspectorDetailCloseBtn")) {
-      $("inspectorDetailCloseBtn").addEventListener("click", () => {
-        if ($("inspectorDetailWrap")) $("inspectorDetailWrap").hidden = true;
-      });
-    }
-    if ($("inspectorOpenTaskBtn")) {
-      $("inspectorOpenTaskBtn").addEventListener("click", () => {
-        setTab("tasks", { updateUrl: true, fromUser: true });
-      });
-    }
-
     if ($("authUserBtn")) $("authUserBtn").addEventListener("click", openAuthModal);
     if ($("liveOpenLoginBtn")) $("liveOpenLoginBtn").addEventListener("click", openAuthModal);
     if ($("authModalCloseBtn")) $("authModalCloseBtn").addEventListener("click", closeAuthModal);
@@ -3598,7 +3025,6 @@ def render_live_js() -> str:
             closeAuthModal();
             refreshClearingStatus();
             refreshTasks();
-            refreshInspector();
             setCtrlStatus(`Signed in as ${currentAuthUser.username} (${currentAuthUser.role})`, false);
             syncWaveControls();
           })
@@ -3695,7 +3121,6 @@ def render_live_js() -> str:
           );
           refreshClearingStatus();
           refreshTasks();
-          refreshInspector();
         })
         .catch(err => setCtrlStatus("Clearing failed: " + err.message, true));
     };
@@ -3711,7 +3136,6 @@ def render_live_js() -> str:
       });
     });
     if ($("tasksRefreshBtn")) $("tasksRefreshBtn").addEventListener("click", refreshTasks);
-    if ($("inspectorRefreshBtn")) $("inspectorRefreshBtn").addEventListener("click", refreshInspector);
 
     // Hydrate live DB merchant_categories reference data (overrides/extends built-in ISO 18245 map)
     fetch("/api/reference/mccs", { cache: "no-store" })
@@ -3762,7 +3186,7 @@ def render_live_js() -> str:
           .then(r => {
             if (!r.ok) throw new Error("HTTP " + r.status);
             setCtrlStatus("BPMN run triggered", false);
-            setTimeout(() => { refreshTasks(); refreshInspector(); }, 1200);
+            setTimeout(refreshTasks, 1200);
           })
           .catch(err => setCtrlStatus("BPMN trigger failed: " + err.message, true));
       });
@@ -3910,8 +3334,6 @@ def render_live_js() -> str:
       scheduleRender();
     } else if (liveEnabled && tabName === "tasks" && $("tasksRefreshBtn")) {
       $("tasksRefreshBtn").click();
-    } else if (liveEnabled && tabName === "inspector" && $("inspectorRefreshBtn")) {
-      $("inspectorRefreshBtn").click();
     }
   };
 
@@ -3925,7 +3347,14 @@ def render_live_js() -> str:
           : undefined
       };
       fetch("/api/health", opts)
-        .then(r => { if (r && r.ok) enableLiveTab(); })
+        .then(r => (r && r.ok ? r.json().catch(() => ({})) : null))
+        .then(health => {
+          if (!health) return;
+          if (health.inspector_public_url) {
+            inspectorPublicUrl = String(health.inspector_public_url).replace(/\/+$/, "");
+          }
+          enableLiveTab();
+        })
         .catch(() => {});
     } catch (_) {}
   }

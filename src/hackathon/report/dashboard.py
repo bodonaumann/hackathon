@@ -1149,7 +1149,7 @@ function calcJSD(pMap, qMap, keys) {
   return Math.max(0, Math.min(1, jsd));
 }
 
-const VALID_TABS = ["live", "tasks", "inspector", "overview", "customers", "technical"];
+const VALID_TABS = ["live", "tasks", "overview", "customers", "technical"];
 
 function readTabFromUrl() {
   try {
@@ -1181,12 +1181,12 @@ function syncTabUrl(name, replace = false) {
 function setTab(name, { updateUrl = true, replaceUrl = false, fromUser = false } = {}) {
   let target = VALID_TABS.includes(name) ? name : "overview";
   const targetBtn = document.getElementById("tab-" + target);
-  if (["live", "tasks", "inspector"].includes(target) && (!targetBtn || targetBtn.hidden)) {
+  if (["live", "tasks"].includes(target) && (!targetBtn || targetBtn.hidden)) {
     target = "overview";
   }
   if (fromUser) window.__userPickedTab = true;
   activeTab = target;
-  document.querySelectorAll(".tab-btn").forEach(b => {
+  document.querySelectorAll(".tab-btn[data-tab]").forEach(b => {
     const on = b.dataset.tab === target;
     b.classList.toggle("active", on);
     b.setAttribute("aria-selected", on ? "true" : "false");
@@ -1194,7 +1194,7 @@ function setTab(name, { updateUrl = true, replaceUrl = false, fromUser = false }
   document.querySelectorAll(".tab-panel").forEach(p => p.classList.toggle("active", p.id === "panel-" + target));
   const dsSelWrap = document.querySelector(".ds-selector");
   if (dsSelWrap) {
-    dsSelWrap.style.display = ["live", "tasks", "inspector"].includes(target) ? "none" : "";
+    dsSelWrap.style.display = ["live", "tasks"].includes(target) ? "none" : "";
   }
   if (updateUrl) syncTabUrl(target, replaceUrl);
   if (target === "technical") requestAnimationFrame(renderPCA);
@@ -1259,7 +1259,7 @@ function syncPresetButtons() {
 function initControls() {
   window.__userPickedTab = false;
   window.__requestedInitialTab = readTabFromUrl();
-  document.querySelectorAll(".tab-btn").forEach(b => {
+  document.querySelectorAll(".tab-btn[data-tab]").forEach(b => {
     b.onclick = () => setTab(b.dataset.tab, { updateUrl: true, fromUser: true });
   });
   const onUrlNav = () => {

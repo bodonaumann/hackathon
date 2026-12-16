@@ -101,6 +101,11 @@ def test_live_tab_hidden_by_default_and_tabs_1_to_3_intact(rendered_html: str) -
             f"#{gated_id} must be hidden by default until signed in"
         )
 
+    # Process Inspector nav item links directly to full external Process Inspector (no local panel)
+    assert '<a class="tab-btn" id="tab-inspector"' in rendered_html
+    assert 'target="_blank"' in rendered_html
+    assert 'id="panel-inspector"' not in rendered_html
+
     # Live Monitor tab MUST appear first (before Overview, Customer Lookup, Technical Proof)
     pos_live = rendered_html.index('id="tab-live"')
     pos_overview = rendered_html.index('id="tab-overview"')
