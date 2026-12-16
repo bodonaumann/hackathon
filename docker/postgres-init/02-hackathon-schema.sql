@@ -85,6 +85,7 @@ CREATE TABLE IF NOT EXISTS accounts (
     travel_insurance_flag BOOLEAN NOT NULL DEFAULT FALSE,
     segment_code TEXT
 );
+ALTER TABLE accounts ADD COLUMN IF NOT EXISTS tla_id TEXT;
 CREATE INDEX IF NOT EXISTS idx_accounts_customer
     ON accounts (customer_id);
 CREATE INDEX IF NOT EXISTS idx_accounts_segment
@@ -124,6 +125,7 @@ CREATE TABLE IF NOT EXISTS cards (
     money_send_flag BOOLEAN NOT NULL DEFAULT FALSE,
     CHECK (valid_to_date IS NULL OR valid_from_date IS NULL OR valid_to_date >= valid_from_date)
 );
+ALTER TABLE cards ADD COLUMN IF NOT EXISTS kost_path TEXT;
 CREATE INDEX IF NOT EXISTS idx_cards_account
     ON cards (account_id);
 CREATE INDEX IF NOT EXISTS idx_cards_customer

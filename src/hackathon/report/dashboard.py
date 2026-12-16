@@ -99,6 +99,8 @@ HUMAN_LABELS: dict[str, str] = {
 
 DATASET_DESCRIPTIONS: dict[str, str] = {
     "Seed Swiss (500)": "Provided Swiss card issuer test dataset (500 accounts, 12 billing cycles).",
+    "IBM Credit Card": "IBM Synthetic Credit Card Transactions — real multi-card users (Credit/Debit/Prepaid), ISO MCCs, card plastics & commercial/private hierarchies.",
+    "IBM AML Banking": "IBM Anti-Money Laundering Banking (HI-Small) — multi-account corporations & individuals across international banks with 4-level KOST hierarchies & multi-currency FX.",
     "Real UCI + Sparkov (500)": "500 real human credit-card payment histories paired with realistic Sparkov merchant swipes (0% FX).",
     "Real UCI (500)": "500 real credit-card accounts from the public UCI default benchmark (6 months, 0% FX).",
     "Synth · Baseline": "Simulated balanced Swiss card portfolio matching the seed issuer structure.",

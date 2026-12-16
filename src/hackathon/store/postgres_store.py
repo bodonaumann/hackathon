@@ -108,6 +108,7 @@ _CANONICAL_7_TABLE_DDL: tuple[str, ...] = (
         segment_code TEXT
     )
     """,
+    "ALTER TABLE accounts ADD COLUMN IF NOT EXISTS tla_id TEXT",
     "CREATE INDEX IF NOT EXISTS idx_accounts_customer ON accounts (customer_id)",
     "CREATE INDEX IF NOT EXISTS idx_accounts_segment ON accounts (segment_code)",
     """
@@ -144,6 +145,7 @@ _CANONICAL_7_TABLE_DDL: tuple[str, ...] = (
         CHECK (valid_to_date IS NULL OR valid_from_date IS NULL OR valid_to_date >= valid_from_date)
     )
     """,
+    "ALTER TABLE cards ADD COLUMN IF NOT EXISTS kost_path TEXT",
     "CREATE INDEX IF NOT EXISTS idx_cards_account ON cards (account_id)",
     "CREATE INDEX IF NOT EXISTS idx_cards_customer ON cards (customer_id)",
     """
@@ -258,6 +260,7 @@ _CANONICAL_7_TABLE_DDL: tuple[str, ...] = (
         updated_ts_ms BIGINT NOT NULL
     )
     """,
+    "DROP VIEW IF EXISTS accounts_chf",
     """
     CREATE OR REPLACE VIEW accounts_chf AS
     SELECT

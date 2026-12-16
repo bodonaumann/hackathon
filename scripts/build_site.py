@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the multi-dataset interactive dashboard site (Seed + UCI + UCI/Sparkov + 5 shift worlds)."""
+"""Build the multi-dataset interactive dashboard site (Seed + IBM CC + IBM AML + UCI + 5 shift worlds)."""
 
 from __future__ import annotations
 
@@ -7,7 +7,12 @@ import json
 import tempfile
 from pathlib import Path
 
-from hackathon.adapters import fetch_uci_csv, map_uci_credit_card
+from hackathon.adapters import (
+    fetch_uci_csv,
+    map_ibm_aml,
+    map_ibm_credit_card,
+    map_uci_credit_card,
+)
 from hackathon.report import build_multi_dataset_dashboard
 from hackathon.synth.generate import generate_dataset
 
@@ -21,6 +26,42 @@ def main() -> int:
     sources: dict[str, Path] = {}
     if SEED_ZIP.exists():
         sources["Seed Swiss (500)"] = SEED_ZIP
+
+    ibm_cc_raw = DATA_EXT / "ibm_cc"
+    ibm_cc_mapped = DATA_EXT / "ibm_cc_mapped"
+    if (
+        (ibm_cc_raw / "sd254_users.csv").exists()
+        and (ibm_cc_raw / "sd254_cards.csv").exists()
+        and (ibm_cc_raw / "txns_sample.csv").exists()
+    ):
+        if not (ibm_cc_mapped / "accounts.csv").exists():
+            map_ibm_credit_card(
+                ibm_cc_raw / "sd254_users.csv",
+                ibm_cc_raw / "sd254_cards.csv",
+                ibm_cc_raw / "txns_sample.csv",
+                ibm_cc_mapped,
+                max_users=52,
+                months=12,
+                seed=2026,
+            )
+        sources["IBM Credit Card"] = ibm_cc_mapped
+
+    ibm_aml_raw = DATA_EXT / "ibm_aml"
+    ibm_aml_mapped = DATA_EXT / "ibm_aml_mapped"
+    if (
+        (ibm_aml_raw / "HI-Small_accounts.csv").exists()
+        and (ibm_aml_raw / "HI-Small_Trans_sample.csv").exists()
+    ):
+        if not (ibm_aml_mapped / "accounts.csv").exists():
+            map_ibm_aml(
+                ibm_aml_raw / "HI-Small_accounts.csv",
+                ibm_aml_raw / "HI-Small_Trans_sample.csv",
+                ibm_aml_mapped,
+                max_entities=120,
+                months=6,
+                seed=2026,
+            )
+        sources["IBM AML Banking"] = ibm_aml_mapped
 
     uci_raw = DATA_EXT / "UCI_Credit_Card.csv"
     sparkov_raw = DATA_EXT / "sparkov_sample.csv"
