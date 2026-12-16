@@ -237,3 +237,157 @@ def test_dashboard_reuses_profile_context_without_duplicate_extract_features(
     ds = _extract_embedded_data(html)["datasets"]["cached"]
     assert ds["total_accounts"] == 30
     assert len(ds["accounts"]) == 30
+
+
+def test_dashboard_customer_view_and_multi_structure_drilldown(tmp_path: Path) -> None:
+    ds_dir = tmp_path / "multi_struct_ds"
+    generate_dataset(customers_n=25, months=12, end_ym="2026-11", seed=31, out_dir=ds_dir)
+
+    # Mutate accounts/cards so customer 0 owns 2 accounts (PRIVATE/FULL + COMMERCIAL/MINP)
+    # and is ALSO a co-cardholder on account 2 (owned by another customer),
+    # while account 0 has physical + virtual + partner cards.
+    accts_p = ds_dir / "accounts.csv"
+    cards_p = ds_dir / "cards.csv"
+    accts_df = pd.read_csv(accts_p, dtype=str, keep_default_na=False)
+    cards_df = pd.read_csv(cards_p, dtype=str, keep_default_na=False)
+
+    acct0_id = accts_df.loc[0, "account_id"]
+    acct1_id = accts_df.loc[1, "account_id"]
+    acct2_id = accts_df.loc[2, "account_id"]
+    multi_cid = accts_df.loc[0, "customer_id"]
+    orig_acct1_cid = accts_df.loc[1, "customer_id"]
+    acct2_owner_cid = accts_df.loc[2, "customer_id"]
+    assert multi_cid != orig_acct1_cid
+    assert multi_cid != acct2_owner_cid
+
+    # Reassign account 1 to multi_cid with distinct segment/contract
+    accts_df.loc[0, "segment_code"] = "PRIVATE"
+    accts_df.loc[0, "fixed_payment_code"] = "FULL"
+    accts_df.loc[1, "customer_id"] = multi_cid
+    accts_df.loc[1, "segment_code"] = "COMMERCIAL"
+    accts_df.loc[1, "fixed_payment_code"] = "MINP"
+
+    # Update account 1 primary card owner to multi_cid
+    acct1_cards = cards_df.index[cards_df["account_id"] == acct1_id]
+    cards_df.loc[acct1_cards[0], "customer_id"] = multi_cid
+
+    # Add a virtual card on account 0 for multi_cid and a co-holder card on account 2 for multi_cid
+    base_card0 = cards_df[cards_df["account_id"] == acct0_id].iloc[0].copy()
+    base_card0["card_id"] = "0CVIRT0000000001"
+    base_card0["card_number_hash"] = "HASH_VIRT_0001"
+    base_card0["pan"] = "4000000000009001"
+    base_card0["is_virtual"] = "1"
+    base_card0["card_status"] = "READY"
+    base_card0["customer_id"] = multi_cid
+
+    base_card2 = cards_df[cards_df["account_id"] == acct2_id].iloc[0].copy()
+    base_card2["card_id"] = "0CCOHOLD00000002"
+    base_card2["card_number_hash"] = "HASH_COHOLD_0002"
+    base_card2["pan"] = "4000000000009002"
+    base_card2["is_virtual"] = "0"
+    base_card2["card_status"] = "READY"
+    base_card2["customer_id"] = multi_cid
+
+    # Also ensure account 0 has a co-holder card belonging to orig_acct1_cid
+    base_card0_co = cards_df[cards_df["account_id"] == acct0_id].iloc[0].copy()
+    base_card0_co["card_id"] = "0CPARTNER0000003"
+    base_card0_co["card_number_hash"] = "HASH_PARTNER_0003"
+    base_card0_co["pan"] = "4000000000009003"
+    base_card0_co["is_virtual"] = "0"
+    base_card0_co["card_status"] = "READY"
+    base_card0_co["customer_id"] = orig_acct1_cid
+
+    cards_df = pd.concat(
+        [cards_df, pd.DataFrame([base_card0, base_card2, base_card0_co])],
+        ignore_index=True,
+    )
+    accts_df.to_csv(accts_p, index=False)
+    cards_df.to_csv(cards_p, index=False)
+
+    bundle = load_dataset(ds_dir)
+    result = CustomerClassifier(seed=31).fit_predict(bundle)
+    html = render_dashboard_html(datasets={"multi": (bundle, result)})
+    ds = _extract_embedded_data(html)["datasets"]["multi"]
+
+    # 1. Portfolio-level customer & multi-structure metrics
+    port = ds["portfolio"]
+    assert port["total_customers"] >= 25
+    assert port["owner_customers"] == 24  # 25 accounts across 24 unique owners
+    assert port["multi_account_customers"] >= 1
+    assert port["multi_structure_customers"] >= 1
+    assert port["multi_card_accounts"] >= 1
+    assert port["shared_accounts"] >= 2
+    assert port["total_cards"] == len(bundle.cards)
+
+    # 2. Enriched account rows include customer link & structure counts
+    acct_by_id = {a["id"]: a for a in ds["accounts"]}
+    assert acct_by_id[acct0_id]["cid"] == multi_cid
+    assert acct_by_id[acct1_id]["cid"] == multi_cid
+    assert acct_by_id[acct0_id]["cust_accts_n"] == 3
+    assert acct_by_id[acct0_id]["cards_n"] >= 3
+    assert acct_by_id[acct0_id]["holders_n"] >= 2
+    assert acct_by_id[acct0_id]["multi_struct"] is True
+
+    # 3. Customer rollup & multi-structure graph
+    assert "customers" in ds
+    cust_by_id = {c["cid"]: c for c in ds["customers"]}
+    assert multi_cid in cust_by_id
+    mc = cust_by_id[multi_cid]
+    assert mc["owned_n"] == 2
+    assert mc["cohold_n"] == 1
+    assert mc["acct_n"] == 3
+    assert mc["multi_acct"] is True
+    assert mc["multi_struct"] is True
+    assert mc["has_virtual"] is True
+    assert mc["has_coholders"] is True
+    assert len(mc["structures"]) == 3
+    rels = {s["aid"]: s["rel"] for s in mc["structures"]}
+    assert rels == {acct0_id: "OWNER", acct1_id: "OWNER", acct2_id: "CO_HOLDER"}
+    assert "3 Accounts" in mc["struct_tags"]
+    assert "Owner + Co-Holder" in mc["struct_tags"]
+    assert "Private + Commercial" in mc["struct_tags"]
+    assert "Mixed Contracts" in mc["struct_tags"]
+    assert "Physical + Virtual" in mc["struct_tags"]
+
+    # Owned totals roll up exact sum of owned accounts
+    expected_spend = round(acct_by_id[acct0_id]["spend"] + acct_by_id[acct1_id]["spend"], 1)
+    expected_limit = round(acct_by_id[acct0_id]["limit"] + acct_by_id[acct1_id]["limit"], 0)
+    assert mc["spend"] == pytest.approx(expected_spend, abs=0.2)
+    assert mc["limit"] == pytest.approx(expected_limit, abs=1.0)
+
+    # Structure cards carry cardholder & virtual/status details
+    s0 = next(s for s in mc["structures"] if s["aid"] == acct0_id)
+    card_ids_s0 = {card["id"] for card in s0["cards"]}
+    assert "0CVIRT0000000001" in card_ids_s0
+    assert "0CPARTNER0000003" in card_ids_s0
+    partner_card = next(card for card in s0["cards"] if card["id"] == "0CPARTNER0000003")
+    assert partner_card["cid"] == orig_acct1_cid
+    assert partner_card["role"] == "CO_HOLDER"
+
+    # Secondary-only co-holder customer is visible too
+    assert orig_acct1_cid in cust_by_id
+    co_c = cust_by_id[orig_acct1_cid]
+    assert co_c["owned_n"] == 0
+    assert co_c["cohold_n"] >= 1
+    assert "Co-Holder Only" in co_c["struct_tags"]
+
+    # 4. Dashboard HTML includes Customer View toggle, Multi-Structure preset, & Drill-Down UI
+    assert 'id="explorerViewToggle"' in html
+    assert 'data-view="customers"' in html
+    assert 'data-view="accounts"' in html
+    assert 'data-preset="multi"' in html
+    assert 'id="customerDetailView"' in html
+    assert 'id="customerStructTree"' in html
+    assert 'id="customerStructuresList"' in html
+    assert "window.openCustomerDrilldown" in html
+    assert "window.openCustomerByAccount" in html
+    assert "window.openCustomerByAccount(aid)" in html
+
+    # 5. Sampling preserves exact full-dataset portfolio customer/structure metrics
+    html_sampled = render_dashboard_html(datasets={"multi": (bundle, result)}, max_accounts=10)
+    ds_sampled = _extract_embedded_data(html_sampled)["datasets"]["multi"]
+    assert len(ds_sampled["accounts"]) == 10
+    assert ds_sampled["portfolio"]["total_customers"] == port["total_customers"]
+    assert ds_sampled["portfolio"]["multi_account_customers"] == port["multi_account_customers"]
+    assert ds_sampled["portfolio"]["multi_structure_customers"] == port["multi_structure_customers"]
+

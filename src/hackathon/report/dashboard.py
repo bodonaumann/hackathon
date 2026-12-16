@@ -261,6 +261,502 @@ def _select_sample_index(
     return preds.index[preds.index.isin(selected)]
 
 
+_PAY_SEVERITY: dict[str, int] = {
+    "DELINQUENT_DISTRESSED": 4,
+    "CASH_GAMBLING_STRESS": 3,
+    "CHRONIC_REVOLVER": 2,
+    "CONVENIENCE_REVOLVER": 1,
+    "TRANSACTOR": 0,
+}
+
+_TRAJ_SEVERITY: dict[str, int] = {
+    "EMERGING_STRESS": 3,
+    "SILENT_ATTRITION": 2,
+    "STABLE": 1,
+    "GROWING": 0,
+}
+
+
+def _is_truthy(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    return str(val or "").strip().lower() in {"1", "true", "yes", "y", "t"}
+
+
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    try:
+        v = float(val)
+        return default if np.isnan(v) or np.isinf(v) else v
+    except (TypeError, ValueError):
+        return default
+
+
+def _fmt_dt(dt_val: Any, raw_val: Any) -> str:
+    if dt_val is not None and pd.notna(dt_val):
+        try:
+            return pd.Timestamp(dt_val).strftime("%Y-%m-%d")
+        except (TypeError, ValueError):
+            pass
+    s = str(raw_val or "").strip()
+    return "" if s.lower() in {"nan", "nat", "none"} else s
+
+
+def _build_customer_structures(
+    bundle: DatasetBundle,
+    preds: pd.DataFrame,
+    ctx: pd.DataFrame,
+    feat: pd.DataFrame,
+    sample_idx: pd.Index,
+) -> tuple[dict[str, int], dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    """Build full-dataset customer/structure KPIs, per-account link metadata, and customer drill-down graph."""
+    # 1. Customer lookup table
+    cust_info: dict[str, dict[str, str]] = {}
+    if not bundle.customers.empty:
+        has_dob_dt = "birth_date_dt" in bundle.customers.columns
+        for row in bundle.customers.itertuples(index=False):
+            cid = str(getattr(row, "customer_id", "")).strip()
+            if not cid:
+                continue
+            fn = str(getattr(row, "first_name", "") or "").strip()
+            ln = str(getattr(row, "family_name", "") or "").strip()
+            full_name = f"{fn} {ln}".strip() or cid
+            dob = _fmt_dt(
+                getattr(row, "birth_date_dt", None) if has_dob_dt else None,
+                getattr(row, "birth_date", ""),
+            )
+            cust_info[cid] = {
+                "name": full_name,
+                "branch": str(getattr(row, "branch_code", "") or "").strip(),
+                "lang": str(getattr(row, "language_code", "") or "").strip(),
+                "gender": str(getattr(row, "gender_code", "") or "").strip(),
+                "dob": dob,
+            }
+
+    # 2. Per-card organic spend & txn count from cleared_transactions
+    card_spend_map: dict[str, tuple[float, int]] = {}
+    if (
+        not bundle.transactions.empty
+        and "card_number_hash" in bundle.transactions.columns
+        and "txn_role" in bundle.transactions.columns
+    ):
+        org_txns = bundle.transactions[bundle.transactions["txn_role"] == "organic_spend"]
+        if not org_txns.empty:
+            h_ser = org_txns["card_number_hash"].astype(str).str.strip()
+            valid = org_txns[h_ser != ""]
+            if not valid.empty:
+                grp = valid.groupby(valid["card_number_hash"].astype(str).str.strip())[
+                    "posting_amount"
+                ].agg(["sum", "count"])
+                card_spend_map = {
+                    str(h): (round(_safe_float(r["sum"]), 2), int(r["count"]))
+                    for h, r in grp.iterrows()
+                }
+
+    # 3. Account structural metadata & owner mapping
+    acct_meta: dict[str, dict[str, Any]] = {}
+    owned_by_cust: dict[str, list[str]] = {}
+    if not bundle.accounts.empty:
+        has_open_dt = "open_date_dt" in bundle.accounts.columns
+        has_bal_chf = "current_balance_chf" in bundle.accounts.columns
+        for row in bundle.accounts.itertuples(index=False):
+            aid = str(getattr(row, "account_id", "")).strip()
+            if not aid:
+                continue
+            cid = str(getattr(row, "customer_id", "") or "").strip()
+            bal = _safe_float(
+                getattr(row, "current_balance_chf", 0.0)
+                if has_bal_chf
+                else getattr(row, "current_balance_amt", 0.0)
+            )
+            acct_meta[aid] = {
+                "aid": aid,
+                "cid": cid,
+                "atype": str(getattr(row, "account_type_code", "") or "").strip(),
+                "seg": str(getattr(row, "segment_code", "") or "").strip(),
+                "fp": str(getattr(row, "fixed_payment_code", "") or "").strip(),
+                "inst": str(getattr(row, "institution_code", "") or "").strip(),
+                "dd": _is_truthy(getattr(row, "direct_debit_flag", False)),
+                "ti": _is_truthy(getattr(row, "travel_insurance_flag", False)),
+                "open_date": _fmt_dt(
+                    getattr(row, "open_date_dt", None) if has_open_dt else None,
+                    getattr(row, "open_date", ""),
+                ),
+                "auto_st": str(getattr(row, "auto_status_code", "") or "").strip(),
+                "man_st": str(getattr(row, "manual_status_code", "") or "").strip(),
+                "bal": round(bal, 2),
+                "limit": round(_safe_float(getattr(row, "credit_limit_amt", 0.0)), 0),
+                "cash_limit": round(_safe_float(getattr(row, "cash_limit_amt", 0.0)), 0),
+            }
+            if cid:
+                owned_by_cust.setdefault(cid, []).append(aid)
+                if cid not in cust_info:
+                    cust_info[cid] = {"name": cid, "branch": "", "lang": "", "gender": "", "dob": ""}
+
+    # 4. Cards grouped by account & customer
+    cards_by_acct: dict[str, list[dict[str, Any]]] = {}
+    cards_by_cust: dict[str, list[dict[str, Any]]] = {}
+    holders_by_acct: dict[str, set[str]] = {
+        aid: ({m["cid"]} if m["cid"] else set()) for aid, m in acct_meta.items()
+    }
+    cohold_accts_by_cust: dict[str, list[str]] = {}
+    cohold_seen: dict[str, set[str]] = {}
+
+    if not bundle.cards.empty:
+        for row in bundle.cards.itertuples(index=False):
+            aid = str(getattr(row, "account_id", "") or "").strip()
+            cid = str(getattr(row, "customer_id", "") or "").strip()
+            owner_cid = acct_meta.get(aid, {}).get("cid", "")
+            role = "OWNER" if (cid and cid == owner_cid) else "CO_HOLDER"
+            h_fn = str(getattr(row, "holder_first_name", "") or "").strip()
+            h_ln = str(getattr(row, "holder_family_name", "") or "").strip()
+            holder_name = f"{h_fn} {h_ln}".strip() or cust_info.get(cid, {}).get("name", cid)
+            if cid and cid not in cust_info:
+                cust_info[cid] = {
+                    "name": holder_name or cid,
+                    "branch": str(getattr(row, "branch_code", "") or "").strip(),
+                    "lang": "",
+                    "gender": "",
+                    "dob": "",
+                }
+            chash = str(getattr(row, "card_number_hash", "") or "").strip()
+            c_spend, c_txns = card_spend_map.get(chash, (0.0, 0))
+            card_rec = {
+                "id": str(getattr(row, "card_id", "") or "").strip(),
+                "aid": aid,
+                "cid": cid,
+                "holder": holder_name or cid,
+                "role": role,
+                "prod": str(getattr(row, "product", "") or "").strip(),
+                "org": str(getattr(row, "card_organization_code", "") or "").strip(),
+                "status": str(getattr(row, "card_status", "") or "").strip(),
+                "virt": _is_truthy(getattr(row, "is_virtual", False)),
+                "limit": round(_safe_float(getattr(row, "spending_limit_amt", 0.0)), 0),
+                "avail": round(_safe_float(getattr(row, "available_amt", 0.0)), 0),
+                "spend": c_spend,
+                "txns": c_txns,
+            }
+            if aid:
+                cards_by_acct.setdefault(aid, []).append(card_rec)
+                if cid:
+                    holders_by_acct.setdefault(aid, set()).add(cid)
+            if cid:
+                cards_by_cust.setdefault(cid, []).append(card_rec)
+                if aid and owner_cid and cid != owner_cid:
+                    seen = cohold_seen.setdefault(cid, set())
+                    if aid not in seen:
+                        seen.add(aid)
+                        cohold_accts_by_cust.setdefault(cid, []).append(aid)
+
+    # 5. Exact portfolio-wide customer & structure metrics (never distorted by sampling)
+    all_cids = set(cust_info.keys()) | set(owned_by_cust.keys()) | set(cards_by_cust.keys())
+    owner_cids = {cid for cid, aids in owned_by_cust.items() if aids}
+    coholder_only_cids = {cid for cid in all_cids if cid not in owner_cids and cohold_accts_by_cust.get(cid)}
+    multi_acct_cids: set[str] = set()
+    multi_struct_cids: set[str] = set()
+
+    for cid in all_cids:
+        o_aids = owned_by_cust.get(cid, [])
+        c_aids = cohold_accts_by_cust.get(cid, [])
+        linked_aids = list(dict.fromkeys(o_aids + c_aids))
+        acct_n = len(linked_aids)
+        struct_cards_n = sum(len(cards_by_acct.get(aid, [])) for aid in linked_aids)
+        own_cards_n = len(cards_by_cust.get(cid, []))
+        other_holders = {
+            h for aid in linked_aids for h in holders_by_acct.get(aid, set()) if h != cid
+        }
+        if acct_n > 1:
+            multi_acct_cids.add(cid)
+        if acct_n > 1 or struct_cards_n > 1 or own_cards_n > 1 or len(other_holders) > 0 or len(c_aids) > 0:
+            multi_struct_cids.add(cid)
+
+    portfolio_struct_kpis = {
+        "total_customers": len(all_cids),
+        "owner_customers": len(owner_cids),
+        "coholder_only_customers": len(coholder_only_cids),
+        "multi_account_customers": len(multi_acct_cids),
+        "multi_structure_customers": len(multi_struct_cids),
+        "multi_card_accounts": sum(1 for aids in cards_by_acct.values() if len(aids) > 1),
+        "shared_accounts": sum(1 for hs in holders_by_acct.values() if len(hs) > 1),
+        "total_cards": len(bundle.cards),
+    }
+
+    # 6. Per-account enrichment map for accounts_list
+    acct_link_meta: dict[str, dict[str, Any]] = {}
+    for aid, m in acct_meta.items():
+        cid = m["cid"]
+        c_linked = len(owned_by_cust.get(cid, [])) + len(cohold_accts_by_cust.get(cid, [])) if cid else 0
+        c_cards = len(cards_by_acct.get(aid, []))
+        c_holders = len(holders_by_acct.get(aid, set()))
+        acct_link_meta[aid] = {
+            "cid": cid,
+            "cname": cust_info.get(cid, {}).get("name", cid),
+            "atype": m["atype"],
+            "bal": m["bal"],
+            "cards_n": c_cards,
+            "holders_n": c_holders,
+            "cust_accts_n": c_linked,
+            "multi_struct": bool(c_linked > 1 or c_cards > 1 or c_holders > 1),
+        }
+
+    # 7. Customer drill-down records for all customers linked to sampled accounts
+    sample_aids = {str(aid) for aid in sample_idx}
+    selected_cids: set[str] = set()
+    for aid in sample_aids:
+        m = acct_meta.get(aid)
+        if m and m["cid"]:
+            selected_cids.add(m["cid"])
+        for h in holders_by_acct.get(aid, set()):
+            selected_cids.add(h)
+
+    stress_pay = {"CHRONIC_REVOLVER", "CASH_GAMBLING_STRESS", "DELINQUENT_DISTRESSED"}
+    customers_list: list[dict[str, Any]] = []
+
+    def _acct_pred_summary(aid: str) -> dict[str, Any]:
+        if aid not in preds.index:
+            m = acct_meta.get(aid, {})
+            return {
+                "seg6": "DINING_EVERYDAY",
+                "seg6_c": 0.0,
+                "sec6": "",
+                "pay": "TRANSACTOR",
+                "pay_c": 0.0,
+                "sp": "EVERYDAY_DOMESTIC",
+                "sp_c": 0.0,
+                "tr": "STABLE",
+                "tr_c": 0.0,
+                "out": False,
+                "spend": 0.0,
+                "limit": m.get("limit", 0.0),
+                "util": 0.0,
+                "payr": 1.0,
+                "late": 0.0,
+                "fp": m.get("fp", "FULL"),
+                "why": "",
+            }
+        p_row = preds.loc[aid]
+        c_row = ctx.loc[aid]
+        f_row = feat.loc[aid]
+        return {
+            "seg6": str(p_row["customer_segment"]),
+            "seg6_c": round(float(p_row["segment_conf"]), 3),
+            "sec6": str(p_row["secondary_segments"]),
+            "pay": str(p_row["payment_class"]),
+            "pay_c": round(float(p_row["payment_conf"]), 3),
+            "sp": str(p_row["spend_persona"]),
+            "sp_c": round(float(p_row["spend_conf"]), 3),
+            "tr": str(p_row["trajectory_class"]),
+            "tr_c": round(float(p_row["trajectory_conf"]), 3),
+            "out": bool(p_row["is_outlier"]),
+            "spend": round(float(c_row["mean_cycle_spend_chf"]), 1),
+            "limit": round(float(c_row["credit_limit_amt"]), 0),
+            "util": round(float(f_row["median_utilization"]), 3),
+            "payr": round(float(f_row["median_pay_ratio"]), 3),
+            "late": round(float(f_row["missed_or_late_rate"]), 3),
+            "fp": str(c_row["fixed_payment_code"]),
+            "why": _plain_why(p_row, f_row),
+        }
+
+    for cid in sorted(selected_cids):
+        ci = cust_info.get(cid, {"name": cid, "branch": "", "lang": "", "gender": "", "dob": ""})
+        o_aids = owned_by_cust.get(cid, [])
+        c_aids = cohold_accts_by_cust.get(cid, [])
+        linked_pairs: list[tuple[str, str]] = [(aid, "OWNER") for aid in o_aids] + [
+            (aid, "CO_HOLDER") for aid in c_aids
+        ]
+        if not linked_pairs:
+            continue
+
+        structures: list[dict[str, Any]] = []
+        acct_summaries: list[tuple[str, str, dict[str, Any]]] = []
+        all_cards_in_structs: list[dict[str, Any]] = []
+        other_holders: set[str] = set()
+        seg_codes: set[str] = set()
+        fp_codes_set: set[str] = set()
+
+        for aid, rel in linked_pairs:
+            m = acct_meta.get(aid, {})
+            ps = _acct_pred_summary(aid)
+            acards = [
+                {k: v for k, v in card.items() if k != "aid"}
+                for card in cards_by_acct.get(aid, [])
+            ]
+            all_cards_in_structs.extend(acards)
+            for h in holders_by_acct.get(aid, set()):
+                if h != cid:
+                    other_holders.add(h)
+            if m.get("seg"):
+                seg_codes.add(m["seg"])
+            fp_v = ps["fp"] or m.get("fp", "")
+            if fp_v:
+                fp_codes_set.add(fp_v)
+            owner_cid = m.get("cid", "")
+            structures.append({
+                "aid": aid,
+                "rel": rel,
+                "owner_cid": owner_cid,
+                "owner_name": cust_info.get(owner_cid, {}).get("name", owner_cid),
+                "atype": m.get("atype", ""),
+                "seg": m.get("seg", ""),
+                "fp": fp_v,
+                "inst": m.get("inst", ""),
+                "dd": bool(m.get("dd", False)),
+                "ti": bool(m.get("ti", False)),
+                "open_date": m.get("open_date", ""),
+                "auto_st": m.get("auto_st", ""),
+                "man_st": m.get("man_st", ""),
+                "bal": m.get("bal", 0.0),
+                "limit": ps["limit"],
+                "cash_limit": m.get("cash_limit", 0.0),
+                "spend": ps["spend"],
+                "util": ps["util"],
+                "payr": ps["payr"],
+                "late": ps["late"],
+                "seg6": ps["seg6"],
+                "seg6_c": ps["seg6_c"],
+                "sec6": ps["sec6"],
+                "pay": ps["pay"],
+                "pay_c": ps["pay_c"],
+                "sp": ps["sp"],
+                "sp_c": ps["sp_c"],
+                "tr": ps["tr"],
+                "tr_c": ps["tr_c"],
+                "out": ps["out"],
+                "why": ps["why"],
+                "cards": acards,
+            })
+            acct_summaries.append((aid, rel, ps))
+
+        owned_structs = [s for s in structures if s["rel"] == "OWNER"]
+        primary_pool = owned_structs if owned_structs else structures
+        # Sort primary pool by risk severity then monthly spend descending
+        primary_sorted = sorted(
+            primary_pool,
+            key=lambda s: (
+                _PAY_SEVERITY.get(s["pay"], 0) * 10 + _TRAJ_SEVERITY.get(s["tr"], 0),
+                s["spend"],
+            ),
+            reverse=True,
+        )
+        lead = primary_sorted[0]
+
+        worst_pay = max(
+            (s["pay"] for s in structures),
+            key=lambda x: _PAY_SEVERITY.get(x, 0),
+        )
+        worst_tr = max(
+            (s["tr"] for s in structures),
+            key=lambda x: _TRAJ_SEVERITY.get(x, 0),
+        )
+        all_seg6: list[str] = []
+        for s in sorted(
+            structures,
+            key=lambda x: (
+                _PAY_SEVERITY.get(x["pay"], 0) * 10 + _TRAJ_SEVERITY.get(x["tr"], 0),
+                x["spend"],
+            ),
+            reverse=True,
+        ):
+            if s["seg6"] not in all_seg6:
+                all_seg6.append(s["seg6"])
+
+        own_cards = cards_by_cust.get(cid, [])
+        if owned_structs:
+            tot_spend = round(sum(s["spend"] for s in owned_structs), 1)
+            tot_limit = round(sum(s["limit"] for s in owned_structs), 0)
+            tot_bal = round(sum(s["bal"] for s in owned_structs), 2)
+        else:
+            tot_spend = round(sum(s["spend"] for s in structures), 1)
+            own_card_lim = sum(c["limit"] for c in own_cards)
+            tot_limit = round(own_card_lim if own_card_lim > 0 else sum(s["limit"] for s in structures), 0)
+            tot_bal = round(sum(s["bal"] for s in structures), 2)
+
+        acct_n = len(structures)
+        owned_n = len(o_aids)
+        cohold_n = len(c_aids)
+        own_cards_n = len(own_cards)
+        struct_cards_n = len(all_cards_in_structs)
+        coholders_n = len(other_holders)
+        has_virt = any(c["virt"] for c in all_cards_in_structs)
+        has_phys = any(not c["virt"] for c in all_cards_in_structs)
+        multi_acct = acct_n > 1
+        multi_card = struct_cards_n > 1 or own_cards_n > 1
+        has_coholders = coholders_n > 0 or cohold_n > 0
+        multi_struct = multi_acct or multi_card or has_coholders
+
+        struct_tags: list[str] = []
+        if acct_n > 1:
+            struct_tags.append(f"{acct_n} Accounts")
+        if owned_n > 0 and cohold_n > 0:
+            struct_tags.append("Owner + Co-Holder")
+        elif owned_n == 0 and cohold_n > 0:
+            struct_tags.append("Co-Holder Only")
+        if struct_cards_n > 1:
+            struct_tags.append(f"{struct_cards_n} Cards")
+        if has_phys and has_virt:
+            struct_tags.append("Physical + Virtual")
+        elif has_virt:
+            struct_tags.append("Virtual Card")
+        if coholders_n > 0:
+            struct_tags.append(f"{coholders_n + 1} Holders")
+        if "PRIVATE" in seg_codes and "COMMERCIAL" in seg_codes:
+            struct_tags.append("Private + Commercial")
+        if "FULL" in fp_codes_set and "MINP" in fp_codes_set:
+            struct_tags.append("Mixed Contracts")
+        if len(all_seg6) > 1:
+            struct_tags.append(f"{len(all_seg6)} Segments")
+
+        is_watch = any(
+            s["tr"] in {"EMERGING_STRESS", "SILENT_ATTRITION"} or s["pay"] == "DELINQUENT_DISTRESSED"
+            for s in structures
+        )
+        is_hidden = any(s["fp"] == "FULL" and s["pay"] in stress_pay for s in structures)
+        is_out = any(s["out"] for s in structures)
+
+        customers_list.append({
+            "cid": cid,
+            "name": ci["name"],
+            "branch": ci["branch"],
+            "lang": ci["lang"],
+            "gender": ci["gender"],
+            "dob": ci["dob"],
+            "owned_n": owned_n,
+            "cohold_n": cohold_n,
+            "acct_n": acct_n,
+            "own_cards_n": own_cards_n,
+            "struct_cards_n": struct_cards_n,
+            "coholders_n": coholders_n,
+            "has_virtual": has_virt,
+            "multi_acct": multi_acct,
+            "multi_card": multi_card,
+            "has_coholders": has_coholders,
+            "multi_struct": multi_struct,
+            "struct_tags": struct_tags,
+            "spend": tot_spend,
+            "limit": tot_limit,
+            "bal": tot_bal,
+            "util": round(max(s["util"] for s in structures), 3),
+            "payr": round(min(s["payr"] for s in structures), 3),
+            "late": round(max(s["late"] for s in structures), 3),
+            "seg6": lead["seg6"],
+            "seg6_c": lead["seg6_c"],
+            "all_seg6": all_seg6,
+            "pay": worst_pay,
+            "pay_c": lead["pay_c"],
+            "sp": lead["sp"],
+            "sp_c": lead["sp_c"],
+            "tr": worst_tr,
+            "tr_c": lead["tr_c"],
+            "fp_codes": sorted(fp_codes_set),
+            "watch": is_watch,
+            "hidden": is_hidden,
+            "out": is_out,
+            "why": lead["why"],
+            "structures": structures,
+        })
+
+    return portfolio_struct_kpis, acct_link_meta, customers_list
+
+
 def _serialize_dataset(
     name: str,
     bundle: DatasetBundle,
@@ -306,6 +802,11 @@ def _serialize_dataset(
     silent_good_mask = (fp_norm == "MINP") & (preds["payment_class"] == "TRANSACTOR")
     full_payer_mask = preds["payment_class"] == "TRANSACTOR"
 
+    sample_idx = _select_sample_index(preds, spend_s, max_accounts)
+    struct_kpis, acct_link_meta, customers_list = _build_customer_structures(
+        bundle, preds, ctx, feat, sample_idx
+    )
+
     portfolio = {
         "total_spend": round(float(spend_s.sum()), 1),
         "risk_spend": round(float(spend_s[watch_mask].sum()), 1),
@@ -316,6 +817,7 @@ def _serialize_dataset(
         "hidden_risk_limit": round(float(limit_s[hidden_mask].sum()), 0),
         "silent_good_count": int(silent_good_mask.sum()),
         "silent_good_spend": round(float(spend_s[silent_good_mask].sum()), 1),
+        **struct_kpis,
     }
 
     alluv_df = pd.DataFrame({
@@ -340,13 +842,22 @@ def _serialize_dataset(
         "spend": {f"{pay}|{sp}": round(float(r["sum"]), 1) for (pay, sp), r in hm_grp.iterrows()},
     }
 
-    sample_idx = _select_sample_index(preds, spend_s, max_accounts)
     accounts_list: list[dict[str, Any]] = []
     for aid, row in preds.loc[sample_idx].iterrows():
         c_row = ctx.loc[aid]
         f_row = feat.loc[aid]
+        aid_s = str(aid)
+        lm = acct_link_meta.get(aid_s, {})
         accounts_list.append({
-            "id": str(aid),
+            "id": aid_s,
+            "cid": lm.get("cid", ""),
+            "cname": lm.get("cname", ""),
+            "atype": lm.get("atype", ""),
+            "bal": lm.get("bal", 0.0),
+            "cards_n": lm.get("cards_n", 0),
+            "holders_n": lm.get("holders_n", 0),
+            "cust_accts_n": lm.get("cust_accts_n", 1),
+            "multi_struct": lm.get("multi_struct", False),
             "seg6": str(row["customer_segment"]),
             "seg6_c": round(float(row["segment_conf"]), 3),
             "sec6": str(row["secondary_segments"]),
@@ -380,6 +891,7 @@ def _serialize_dataset(
             name, f"Analyzed credit-card dataset ({len(preds)} accounts)."
         ),
         "total_accounts": len(preds),
+        "total_customers": struct_kpis["total_customers"],
         "sampled": len(accounts_list) < len(preds),
         "portfolio": portfolio,
         "alluvial": alluvial,
@@ -391,6 +903,7 @@ def _serialize_dataset(
         "profiles": result.segment_profiles.to_dict(orient="records"),
         "fingerprints": fingerprints,
         "accounts": accounts_list,
+        "customers": customers_list,
     }
 
 
@@ -779,6 +1292,124 @@ tr:hover td { background: rgba(56,189,248,.06); }
 .dropped-box { margin-top: 10px; font-size: 12px; color: var(--muted); }
 .dropped-box code { background: var(--stat-bg); padding: 2px 6px; border-radius: 5px; color: var(--warn); border: 1px solid var(--border); }
 
+/* ==================== CUSTOMER VIEW & MULTI-STRUCTURE DRILL-DOWN ==================== */
+.explorer-head-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+tr.drill-row { cursor: pointer; }
+tr.drill-row.is-active td { background: rgba(56,189,248,.12); }
+.cust-cell-name { font-weight: 700; font-size: 12.5px; color: var(--text); }
+.cust-cell-sub { font-size: 11px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 5px; align-items: center; margin-top: 2px; }
+.struct-tags { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.struct-tag {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 2px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 700;
+  background: var(--stat-bg); color: var(--muted); border: 1px solid var(--border); white-space: nowrap;
+}
+.struct-tag.multi { background: rgba(56,189,248,.14); color: var(--accent); border-color: rgba(56,189,248,.45); }
+.struct-tag.owner { background: var(--ok-bg); color: var(--ok); border-color: var(--ok-border); }
+.struct-tag.coholder { background: rgba(196,181,253,.14); color: #c4b5fd; border-color: rgba(196,181,253,.45); }
+[data-theme="light"] .struct-tag.coholder { color: #6d28d9; background: rgba(124,58,237,.10); border-color: rgba(124,58,237,.35); }
+.struct-tag.virt { background: rgba(45,212,191,.14); color: #2dd4bf; border-color: rgba(45,212,191,.4); }
+[data-theme="light"] .struct-tag.virt { color: #0f766e; background: rgba(13,148,136,.10); }
+.struct-tag.warn { background: rgba(251,191,36,.14); color: var(--warn); border-color: rgba(251,191,36,.45); }
+.struct-tag.danger { background: rgba(248,113,113,.15); color: var(--danger); border-color: rgba(248,113,113,.45); }
+.drill-link {
+  background: none; border: none; padding: 0; color: var(--accent); font: inherit; font-weight: 700;
+  cursor: pointer; text-decoration: underline; text-underline-offset: 2px;
+}
+.drill-link:hover { opacity: 0.82; }
+
+#customerDetailView {
+  border-left: 4px solid var(--accent);
+  background: linear-gradient(180deg, rgba(56,189,248,.06), transparent 160px), var(--surface);
+  scroll-margin-top: 84px;
+}
+#customerDetailView[hidden] { display: none !important; }
+.cd-top {
+  display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between;
+  gap: 12px; padding-bottom: 14px; border-bottom: 1px solid var(--border); margin-bottom: 14px;
+}
+.cd-title { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 4px; font-size: 18px; font-weight: 800; }
+.cd-meta { display: flex; flex-wrap: wrap; gap: 8px 14px; font-size: 12px; color: var(--muted); }
+.cd-kpis {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 10px; margin-bottom: 16px;
+}
+.cd-kpi {
+  background: var(--stat-bg); border: 1px solid var(--border); border-radius: 10px;
+  padding: 10px 12px;
+}
+.cd-kpi span { display: block; font-size: 11px; font-weight: 600; color: var(--muted); }
+.cd-kpi strong { display: block; font-size: 16px; font-weight: 800; margin-top: 2px; font-variant-numeric: tabular-nums; }
+.cd-kpi small { display: block; font-size: 11px; color: var(--muted); margin-top: 2px; }
+
+.struct-tree-wrap {
+  background: var(--stat-bg); border: 1px solid var(--border); border-radius: 10px;
+  padding: 14px 16px; margin-bottom: 16px; overflow-x: auto;
+}
+.struct-tree-title {
+  font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em;
+  color: var(--accent); margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap;
+}
+.st-root {
+  display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  background: var(--surface); border: 2px solid var(--accent); border-radius: 10px;
+  padding: 8px 12px; font-size: 12.5px; font-weight: 700;
+}
+.st-branches {
+  margin-left: 18px; padding-left: 18px; border-left: 2px solid var(--border);
+  margin-top: 10px; display: flex; flex-direction: column; gap: 10px;
+}
+.st-branch { position: relative; }
+.st-branch::before {
+  content: ""; position: absolute; left: -18px; top: 16px; width: 16px; height: 2px;
+  background: var(--border);
+}
+.st-acct-node {
+  background: var(--surface); border: 1px solid var(--border); border-left: 3px solid var(--accent);
+  border-radius: 9px; padding: 9px 12px;
+}
+.st-acct-node.is-highlight { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(56,189,248,.22); }
+.st-acct-head {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px;
+  font-size: 12px; margin-bottom: 6px;
+}
+.st-cards-row {
+  margin-left: 12px; padding-left: 12px; border-left: 2px dashed var(--border);
+  display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px;
+}
+.st-card-leaf {
+  background: var(--surface2); border: 1px solid var(--border); border-radius: 8px;
+  padding: 5px 9px; font-size: 11px; display: inline-flex; flex-wrap: wrap; align-items: center; gap: 5px;
+}
+.st-card-leaf.is-self { border-color: rgba(56,189,248,.45); }
+
+.struct-cards-list { display: flex; flex-direction: column; gap: 14px; }
+.struct-card {
+  background: var(--surface2); border: 1px solid var(--border); border-radius: 11px;
+  padding: 14px 16px; border-left: 4px solid var(--accent);
+}
+.struct-card.is-highlight { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(56,189,248,.22); }
+.struct-card-head {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+  margin-bottom: 10px;
+}
+.struct-card-metrics {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+  gap: 8px; margin: 10px 0;
+}
+.struct-card-metrics div {
+  background: var(--stat-bg); border: 1px solid var(--border); border-radius: 8px; padding: 6px 9px;
+}
+.struct-card-metrics span { display: block; font-size: 10.5px; color: var(--muted); }
+.struct-card-metrics strong { font-size: 13px; font-variant-numeric: tabular-nums; }
+.struct-card-why {
+  font-size: 12px; color: var(--muted); margin: 8px 0 10px; padding: 7px 10px;
+  background: var(--stat-bg); border-radius: 7px; border: 1px solid var(--border);
+}
+.struct-cards-table { margin-top: 8px; overflow-x: auto; border: 1px solid var(--border); border-radius: 8px; }
+.struct-cards-table table { font-size: 11.5px; }
+.struct-cards-table th, .struct-cards-table td { padding: 5px 8px; }
+
 @media (max-width: 768px) {
   header { position: static; padding: 12px 14px; }
   .subbar { padding: 10px 14px; }
@@ -792,7 +1423,7 @@ tr:hover td { background: rgba(56,189,248,.06); }
 
 @media print {
   header { position: static; }
-  .subbar, .header-right, .toggle-group, .filter-bar, .preset-row, .active-chips, .pager { display: none !important; }
+  .subbar, .header-right, .toggle-group, .filter-bar, .preset-row, .active-chips, .pager, #cdBackBtn, .explorer-head-actions { display: none !important; }
   .print-meta { display: block !important; }
   .tab-panel { display: block !important; }
   .card { break-inside: avoid; box-shadow: none; }
@@ -893,6 +1524,29 @@ __LIVE_CSS__
 
   <!-- ==================== TAB 2: CUSTOMER LOOKUP & ACTIONS ==================== -->
   <div class="tab-panel" id="panel-customers">
+    <section class="card" id="customerDetailView" hidden aria-live="polite">
+      <div class="cd-top">
+        <div>
+          <h2 class="cd-title" id="cdTitle">Customer Detail</h2>
+          <div class="cd-meta" id="cdMeta"></div>
+          <div class="struct-tags" id="cdTags" style="margin-top:8px"></div>
+        </div>
+        <button class="btn-outline" id="cdBackBtn" type="button">&larr; Back to Customer Lookup</button>
+      </div>
+      <div class="cd-kpis" id="cdKpis"></div>
+      <div class="struct-tree-wrap">
+        <div class="struct-tree-title">
+          <span>Customer &rarr; Account Structures &rarr; Cards &amp; Co-Holders Hierarchy</span>
+          <span id="cdTreeNote" style="font-weight:500;text-transform:none;letter-spacing:0;color:var(--muted)"></span>
+        </div>
+        <div id="customerStructTree"></div>
+      </div>
+      <div>
+        <h3 style="margin:0 0 10px;font-size:14.5px">Linked Account Structures &amp; Cards</h3>
+        <div class="struct-cards-list" id="customerStructuresList"></div>
+      </div>
+    </section>
+
     <section class="card">
       <div class="card-head">
         <div>
@@ -915,17 +1569,24 @@ __LIVE_CSS__
           <h2>Customer Watchlist &amp; Lookup</h2>
           <div class="hint" id="explorerCount"></div>
         </div>
-        <button class="btn-outline" id="exportCsvBtn">Download CSV</button>
+        <div class="explorer-head-actions">
+          <div class="toggle-group" id="explorerViewToggle" role="group" aria-label="Explorer view level">
+            <button class="tbtn active" data-view="customers" type="button">Customer View</button>
+            <button class="tbtn" data-view="accounts" type="button">Account View</button>
+          </div>
+          <button class="btn-outline" id="exportCsvBtn">Download CSV</button>
+        </div>
       </div>
       <div class="preset-row" id="presetRow">
         <button class="preset-btn active" data-preset="all">All Customers</button>
+        <button class="preset-btn" data-preset="multi">Multi-Structure</button>
         <button class="preset-btn" data-preset="watch">Needs Attention</button>
         <button class="preset-btn" data-preset="hidden">Full-Pay Struggling</button>
         <button class="preset-btn" data-preset="upgrade">Min-Pay Paying Full</button>
         <button class="preset-btn" data-preset="outlier">Unusual Activity</button>
       </div>
       <div class="filter-bar">
-        <input id="searchInput" type="search" placeholder="Search account ID or reason..." />
+        <input id="searchInput" type="search" placeholder="Search customer, name, account, card, branch, or reason..." />
         <select id="fSeg6"><option value="">All Customer Segments</option></select>
         <select id="fPay"><option value="">All Payment Types</option></select>
         <select id="fSp"><option value="">All Spending Habits</option></select>
@@ -934,22 +1595,23 @@ __LIVE_CSS__
         <input type="checkbox" id="fOut" style="display:none" />
         <input type="checkbox" id="fWatch" style="display:none" />
         <input type="checkbox" id="fHidden" style="display:none" />
+        <input type="checkbox" id="fMulti" style="display:none" />
       </div>
       <div class="active-chips" id="activeChips"></div>
       <div class="sampled-banner" id="sampledBanner"></div>
       <div class="table-scroll">
         <table>
-          <thead>
+          <thead id="explorerHead">
             <tr>
-              <th>Account</th>
+              <th>Customer</th>
+              <th>Structures</th>
               <th>Customer Segment</th>
               <th>How They Pay</th>
-              <th>How They Spend</th>
               <th>Trend</th>
               <th class="num sortable" data-sort="spend">Spend/mo &#8597;</th>
               <th class="num sortable" data-sort="limit">Limit &#8597;</th>
               <th class="num sortable" data-sort="util">Used / Paid / Late &#8597;</th>
-              <th>Why Classified This Way</th>
+              <th>Drill-Down</th>
             </tr>
           </thead>
           <tbody id="explorerBody"></tbody>
@@ -1098,12 +1760,43 @@ let selectedAccountId = null;
 let alluvialMode = "count";
 let hmMode = "count";
 let profileAxis = "customer_segment";
+let explorerView = "customers";
+let activeCustomerId = null;
+let highlightAccountId = null;
 let sortCol = "risk";
 let sortDir = -1;
 const PAGE_SIZE = 100;
 let currentPage = 1;
 let plottedPoints = [];
 let lastFiltered = [];
+
+function getCustomerIndex(ds) {
+  if (!ds._custMap) {
+    const cm = new Map();
+    const a2c = new Map();
+    (ds.customers || []).forEach(c => {
+      cm.set(c.cid, c);
+      (c.structures || []).forEach(s => {
+        if (s.rel === "OWNER" || !a2c.has(s.aid)) a2c.set(s.aid, c.cid);
+      });
+    });
+    (ds.accounts || []).forEach(a => {
+      if (a.cid && !a2c.has(a.id)) a2c.set(a.id, a.cid);
+    });
+    ds._custMap = cm;
+    ds._acctToCid = a2c;
+  }
+  return { custMap: ds._custMap, acctToCid: ds._acctToCid };
+}
+
+function structTagClass(tag) {
+  const t = String(tag || "").toLowerCase();
+  if (t.includes("account") || t.includes("private +") || t.includes("mixed") || t.includes("segment")) return "struct-tag multi";
+  if (t.includes("co-holder") || t.includes("holder")) return "struct-tag coholder";
+  if (t.includes("virtual")) return "struct-tag virt";
+  if (t.includes("card")) return "struct-tag multi";
+  return "struct-tag";
+}
 
 const isLight = () => document.documentElement.getAttribute("data-theme") === "light";
 const colOf = k => (isLight() ? LIGHT_COLORS[k] : DARK_COLORS[k]) || "#94a3b8";
@@ -1207,9 +1900,20 @@ function switchDataset(name) {
   document.getElementById("dsSelect").value = name;
   pcaHighlight = null;
   selectedAccountId = null;
+  activeCustomerId = null;
+  highlightAccountId = null;
   document.getElementById("searchInput").value = "";
   currentPage = 1;
   renderAll();
+}
+
+function setExplorerView(view) {
+  explorerView = view === "accounts" ? "accounts" : "customers";
+  document.querySelectorAll("#explorerViewToggle .tbtn").forEach(b => {
+    b.classList.toggle("active", b.dataset.view === explorerView);
+  });
+  currentPage = 1;
+  renderExplorer();
 }
 
 function applyFilter(patch, {jumpToCustomers = true} = {}) {
@@ -1221,11 +1925,23 @@ function applyFilter(patch, {jumpToCustomers = true} = {}) {
   if ("out" in patch) document.getElementById("fOut").checked = !!patch.out;
   if ("watch" in patch) document.getElementById("fWatch").checked = !!patch.watch;
   if ("hidden" in patch) document.getElementById("fHidden").checked = !!patch.hidden;
+  if ("multi" in patch) document.getElementById("fMulti").checked = !!patch.multi;
   if ("q" in patch) document.getElementById("searchInput").value = patch.q || "";
+  if ("view" in patch) {
+    explorerView = patch.view === "accounts" ? "accounts" : "customers";
+    document.querySelectorAll("#explorerViewToggle .tbtn").forEach(b => {
+      b.classList.toggle("active", b.dataset.view === explorerView);
+    });
+  }
   currentPage = 1;
   syncPresetButtons();
   renderExplorer();
   if (jumpToCustomers) {
+    if (activeCustomerId) {
+      activeCustomerId = null;
+      highlightAccountId = null;
+      renderCustomerDetail();
+    }
     setTab("customers");
     document.getElementById("explorerCard").scrollIntoView({behavior: "smooth", block: "start"});
   }
@@ -1234,7 +1950,7 @@ window.applyFilter = applyFilter;
 
 function clearFilters() {
   selectedAccountId = null;
-  applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", out:false, watch:false, hidden:false, q:""}, {jumpToCustomers:false});
+  applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", out:false, watch:false, hidden:false, multi:false, q:""}, {jumpToCustomers:false});
   if (activeTab === "technical") renderPCA();
 }
 
@@ -1247,12 +1963,14 @@ function syncPresetButtons() {
   const fo = document.getElementById("fOut").checked;
   const fw = document.getElementById("fWatch").checked;
   const fh = document.getElementById("fHidden").checked;
+  const fm = document.getElementById("fMulti").checked;
   let active = "";
-  if (!f6 && !fp && !fs && !ft && !fc && !fo && !fw && !fh) active = "all";
-  else if (fw && !f6 && !fp && !fs && !ft && !fc && !fo && !fh) active = "watch";
-  else if (fh && !f6 && !fp && !fs && !ft && !fc && !fo && !fw) active = "hidden";
-  else if (fc === "MINP" && fp === "TRANSACTOR" && !f6 && !fs && !ft && !fo && !fw && !fh) active = "upgrade";
-  else if (fo && !f6 && !fp && !fs && !ft && !fc && !fw && !fh) active = "outlier";
+  if (!f6 && !fp && !fs && !ft && !fc && !fo && !fw && !fh && !fm) active = "all";
+  else if (fm && !f6 && !fp && !fs && !ft && !fc && !fo && !fw && !fh) active = "multi";
+  else if (fw && !f6 && !fp && !fs && !ft && !fc && !fo && !fh && !fm) active = "watch";
+  else if (fh && !f6 && !fp && !fs && !ft && !fc && !fo && !fw && !fm) active = "hidden";
+  else if (fc === "MINP" && fp === "TRANSACTOR" && !f6 && !fs && !ft && !fo && !fw && !fh && !fm) active = "upgrade";
+  else if (fo && !f6 && !fp && !fs && !ft && !fc && !fw && !fh && !fm) active = "outlier";
   document.querySelectorAll("#presetRow .preset-btn").forEach(b => b.classList.toggle("active", b.dataset.preset === active));
 }
 
@@ -1306,6 +2024,10 @@ function initControls() {
   });
 
   document.addEventListener("keydown", e => {
+    if (e.key === "Escape" && activeCustomerId) {
+      closeCustomerDrilldown();
+      return;
+    }
     if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
     if ((e.key === "Enter" || e.key === " ") && e.target.getAttribute("role") === "button") {
       e.preventDefault(); e.target.click(); return;
@@ -1314,14 +2036,17 @@ function initControls() {
     if (n >= 1 && n <= DATA.datasetOrder.length) switchDataset(DATA.datasetOrder[n - 1]);
   });
 
+  document.getElementById("cdBackBtn").onclick = closeCustomerDrilldown;
+
   document.querySelectorAll("#presetRow .preset-btn").forEach(btn => {
     btn.onclick = () => {
       const p = btn.dataset.preset;
-      if (p === "all") applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", out:false, watch:false, hidden:false, q:""}, {jumpToCustomers:false});
-      else if (p === "watch") applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", out:false, watch:true, hidden:false}, {jumpToCustomers:false});
-      else if (p === "hidden") applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", out:false, watch:false, hidden:true}, {jumpToCustomers:false});
-      else if (p === "upgrade") applyFilter({seg6:"", pay:"TRANSACTOR", sp:"", tr:"", fp:"MINP", out:false, watch:false, hidden:false}, {jumpToCustomers:false});
-      else if (p === "outlier") applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", out:true, watch:false, hidden:false}, {jumpToCustomers:false});
+      if (p === "all") applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", out:false, watch:false, hidden:false, multi:false, q:""}, {jumpToCustomers:false});
+      else if (p === "multi") applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", out:false, watch:false, hidden:false, multi:true}, {jumpToCustomers:false});
+      else if (p === "watch") applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", out:false, watch:true, hidden:false, multi:false}, {jumpToCustomers:false});
+      else if (p === "hidden") applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", out:false, watch:false, hidden:true, multi:false}, {jumpToCustomers:false});
+      else if (p === "upgrade") applyFilter({seg6:"", pay:"TRANSACTOR", sp:"", tr:"", fp:"MINP", out:false, watch:false, hidden:false, multi:false}, {jumpToCustomers:false});
+      else if (p === "outlier") applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", out:true, watch:false, hidden:false, multi:false}, {jumpToCustomers:false});
     };
   });
 
@@ -1336,15 +2061,6 @@ function initControls() {
   fillSel("fTr", DATA.axes.trajectory_class);
   document.getElementById("fFp").onchange = () => { currentPage = 1; syncPresetButtons(); renderExplorer(); };
   document.getElementById("searchInput").oninput = () => { currentPage = 1; renderExplorer(); };
-
-  document.querySelectorAll("th.sortable").forEach(th => {
-    th.onclick = () => {
-      const col = th.dataset.sort;
-      if (sortCol === col) sortDir *= -1; else { sortCol = col; sortDir = -1; }
-      currentPage = 1;
-      renderExplorer();
-    };
-  });
 
   document.getElementById("exportCsvBtn").onclick = exportFilteredCsv;
   document.getElementById("prevPageBtn").onclick = () => { if (currentPage > 1) { currentPage--; renderExplorer(); } };
@@ -1367,6 +2083,7 @@ function initControls() {
   bindToggle("alluvialModeToggle", b => { alluvialMode = b.dataset.mode; renderAlluvial(DATA.datasets[currentDs]); });
   bindToggle("hmModeToggle", b => { hmMode = b.dataset.mode; renderHeatmap(DATA.datasets[currentDs]); });
   bindToggle("profileAxisToggle", b => { profileAxis = b.dataset.axis; renderProfiles(); });
+  bindToggle("explorerViewToggle", b => { setExplorerView(b.dataset.view); });
 
   let rTimer = null;
   window.addEventListener("resize", () => {
@@ -1409,10 +2126,17 @@ function renderHeroAndKPIs(ds) {
       (Math.abs(bigDelta) >= 2 ? ` (biggest change: <strong>${esc(lbl(bigSeg))} ${bigDelta>0?"+":""}${bigDelta.toFixed(0)}pp</strong>).` : ".");
   }
 
+  const totCust = p.total_customers || n;
+  const totCards = p.total_cards || n;
+  const multiStructCust = p.multi_structure_customers || 0;
+  const multiAcctCust = p.multi_account_customers || 0;
+  const structLead = `${totCust.toLocaleString()} customers across ${n.toLocaleString()} accounts &amp; ${totCards.toLocaleString()} cards` +
+    (multiStructCust > 0 ? ` (${multiStructCust.toLocaleString()} with multi-structure relationships${multiAcctCust > 0 ? `, ${multiAcctCust.toLocaleString()} multi-account` : ""})` : "");
+
   document.getElementById("heroTakeaway").innerHTML = `
     <div class="hero-eyebrow">${esc(ds.name)} · Plain-English Summary</div>
     <p class="hero-text">
-      Across <strong>${n.toLocaleString()} accounts</strong> (${fmtChf(p.total_spend)}/mo total spend),
+      Across <strong>${structLead}</strong> (${fmtChf(p.total_spend)}/mo total spend),
       <strong>${fullPct}% pay in full</strong>, while <strong>${p.watch_count} accounts (${watchPct}%)</strong> need attention
       for dropping spend or payment stress (<strong>${fmtChf(p.risk_spend)}/mo</strong> at risk).${segSummary}
       <strong>${p.hidden_risk_count} accounts</strong> on a Full-Pay contract are already showing payment stress, and
@@ -1433,15 +2157,15 @@ function renderHeroAndKPIs(ds) {
   }
 
   document.getElementById("kpiGrid").innerHTML = `
-    <div class="kpi">
-      <div class="label">Average Monthly Spend</div>
-      <div class="val">${fmtChf(meanSpend)} ${spendDelta}</div>
-      <div class="sub">Total ${fmtChf(p.total_spend)}/mo across ${n.toLocaleString()} customers</div>
+    <div class="kpi clickable" id="kpiCustomers" role="button" tabindex="0">
+      <div class="label">Customers &amp; Multi-Structures</div>
+      <div class="val">${totCust.toLocaleString()} <span class="delta-pill" style="background:rgba(56,189,248,.14);color:var(--accent)">${multiStructCust.toLocaleString()} multi</span></div>
+      <div class="sub">${n.toLocaleString()} accounts · ${totCards.toLocaleString()} cards · ${fmtChf(meanSpend)}/mo avg · Click to drill down</div>
     </div>
     <div class="kpi ok clickable" id="kpiHealthy" role="button" tabindex="0">
       <div class="label">Paying in Full (Healthy)</div>
       <div class="val">${fullPct}% ${fullDelta}</div>
-      <div class="sub">${p.full_payer_count.toLocaleString()} customers · Click to view</div>
+      <div class="sub">${p.full_payer_count.toLocaleString()} accounts · Click to view</div>
     </div>
     <div class="kpi danger clickable" id="kpiWatch" role="button" tabindex="0">
       <div class="label">Needs Attention (Risk &amp; Churn)</div>
@@ -1454,9 +2178,10 @@ function renderHeroAndKPIs(ds) {
       <div class="sub">${fmtChf(p.hidden_risk_limit)} limit on stressed Full-Pay · Click to view</div>
     </div>`;
 
-  document.getElementById("kpiHealthy").onclick = () => applyFilter({seg6:"", pay:"TRANSACTOR", sp:"", tr:"", fp:"", out:false, watch:false, hidden:false});
-  document.getElementById("kpiWatch").onclick = () => applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", out:false, watch:true, hidden:false});
-  document.getElementById("kpiMismatch").onclick = () => applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", out:false, watch:false, hidden:true});
+  document.getElementById("kpiCustomers").onclick = () => applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", out:false, watch:false, hidden:false, multi: multiStructCust > 0, view:"customers"});
+  document.getElementById("kpiHealthy").onclick = () => applyFilter({seg6:"", pay:"TRANSACTOR", sp:"", tr:"", fp:"", out:false, watch:false, hidden:false, multi:false});
+  document.getElementById("kpiWatch").onclick = () => applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", out:false, watch:true, hidden:false, multi:false});
+  document.getElementById("kpiMismatch").onclick = () => applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", out:false, watch:false, hidden:true, multi:false});
 
   // Technical tab trust strip
   const d = ds.diagnostics, q = ds.cluster_quality;
@@ -1745,6 +2470,253 @@ function renderProfiles() {
   });
 }
 
+function closeCustomerDrilldown() {
+  activeCustomerId = null;
+  highlightAccountId = null;
+  const view = document.getElementById("customerDetailView");
+  if (view) view.hidden = true;
+  renderExplorer();
+}
+
+function renderCustomerDetail() {
+  const view = document.getElementById("customerDetailView");
+  if (!view) return;
+  const ds = DATA.datasets[currentDs];
+  const { custMap } = getCustomerIndex(ds);
+  const c = activeCustomerId ? custMap.get(activeCustomerId) : null;
+  if (!c) {
+    view.hidden = true;
+    return;
+  }
+  view.hidden = false;
+
+  const roleHtml = [];
+  if (c.owned_n > 0) roleHtml.push(`<span class="struct-tag owner">Account Owner (${c.owned_n})</span>`);
+  if (c.cohold_n > 0) roleHtml.push(`<span class="struct-tag coholder">Co-Cardholder (${c.cohold_n})</span>`);
+  if (c.out) roleHtml.push(`<span class="struct-tag danger">Unusual Activity</span>`);
+
+  document.getElementById("cdTitle").innerHTML = `${esc(c.name)} ${roleHtml.join(" ")}`;
+  const metaParts = [
+    `<span>Customer ID: <strong class="mono">${esc(c.cid)}</strong></span>`,
+    c.branch ? `<span>Branch: <strong>${esc(c.branch)}</strong></span>` : "",
+    c.lang ? `<span>Language: <strong>${esc(c.lang)}</strong></span>` : "",
+    c.dob ? `<span>Birth Date: <strong>${esc(c.dob)}</strong></span>` : "",
+    c.gender ? `<span>Gender: <strong>${esc(c.gender)}</strong></span>` : "",
+  ].filter(Boolean);
+  document.getElementById("cdMeta").innerHTML = metaParts.join("");
+
+  const tags = (c.struct_tags && c.struct_tags.length)
+    ? c.struct_tags.map(t => `<span class="${structTagClass(t)}">${esc(t)}</span>`).join("")
+    : `<span class="struct-tag">Single Account · Single Card</span>`;
+  document.getElementById("cdTags").innerHTML = tags;
+
+  const segBadges = (c.all_seg6 && c.all_seg6.length ? c.all_seg6 : [c.seg6]).map(s => badge(s)).join(" ");
+  const spendScope = c.owned_n > 0 ? `Across ${c.owned_n} owned ${c.owned_n === 1 ? "account" : "accounts"}` : `Across ${c.cohold_n} shared co-holder ${c.cohold_n === 1 ? "account" : "accounts"}`;
+  document.getElementById("cdKpis").innerHTML = `
+    <div class="cd-kpi">
+      <span>Linked Structures</span>
+      <strong>${c.acct_n} ${c.acct_n === 1 ? "Account" : "Accounts"} · ${c.struct_cards_n} ${c.struct_cards_n === 1 ? "Card" : "Cards"}</strong>
+      <small>${c.own_cards_n} own ${c.own_cards_n === 1 ? "card" : "cards"}${c.coholders_n > 0 ? ` · ${c.coholders_n} co-${c.coholders_n === 1 ? "holder" : "holders"}` : " · no co-holders"}</small>
+    </div>
+    <div class="cd-kpi">
+      <span>Monthly Spend &amp; Balance</span>
+      <strong>${fmtChf(c.spend)}/mo</strong>
+      <small>Balance: ${fmtChf(c.bal)} · ${esc(spendScope)}</small>
+    </div>
+    <div class="cd-kpi">
+      <span>Credit Limit &amp; Utilization</span>
+      <strong>${fmtChf(c.limit)}</strong>
+      <small>Peak used: ${((c.util || 0) * 100).toFixed(0)}% · Min pay ratio: ${((c.payr || 0) * 100).toFixed(0)}% · Late: ${((c.late || 0) * 100).toFixed(0)}%</small>
+    </div>
+    <div class="cd-kpi">
+      <span>Behavioral Profile</span>
+      <div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:4px">${segBadges} ${badge(c.pay)} ${badge(c.tr)}</div>
+    </div>`;
+
+  document.getElementById("cdTreeNote").textContent = c.multi_struct
+    ? `Multiple structures detected (${c.acct_n} acct · ${c.struct_cards_n} cards${c.coholders_n > 0 ? ` · ${c.coholders_n + 1} holders` : ""}) — click any co-holder to pivot`
+    : "Single account & single card structure";
+
+  const structs = c.structures || [];
+  const treeHtml = `
+    <div class="st-root">
+      <span>Customer: ${esc(c.name)}</span>
+      <span class="mono" style="color:var(--accent)">${esc(c.cid)}</span>
+      ${c.branch ? `<span class="struct-tag">${esc(c.branch)}</span>` : ""}
+    </div>
+    <div class="st-branches">
+      ${structs.map((s, idx) => {
+        const isHi = highlightAccountId && highlightAccountId === s.aid;
+        const relTag = s.rel === "OWNER"
+          ? `<span class="struct-tag owner">Owner</span>`
+          : `<span class="struct-tag coholder">Co-Holder (Owner: <button type="button" class="drill-link" data-jump-cid="${esc(s.owner_cid)}" data-jump-aid="${esc(s.aid)}">${esc(s.owner_name)}</button>)</span>`;
+        const cardsHtml = (s.cards || []).map(card => {
+          const isSelf = card.cid === c.cid;
+          const stCls = card.status === "READY" ? "owner" : (card.status === "BLOCKED" ? "danger" : "warn");
+          const holderEl = isSelf
+            ? `<strong>${esc(card.holder)} (this customer)</strong>`
+            : `<button type="button" class="drill-link" data-jump-cid="${esc(card.cid)}" data-jump-aid="${esc(s.aid)}" title="Open co-holder customer view">${esc(card.holder)}</button>`;
+          return `<div class="st-card-leaf ${isSelf ? "is-self" : ""}">
+            <span class="mono">${esc(card.id)}</span>
+            <span class="struct-tag">${esc(card.prod)}${card.org ? " · " + esc(card.org) : ""}</span>
+            <span class="struct-tag ${card.virt ? "virt" : ""}">${card.virt ? "Virtual" : "Physical"}</span>
+            <span class="struct-tag ${stCls}">${esc(card.status)}</span>
+            <span>${holderEl}</span>
+            <span style="color:var(--muted)">${fmtChf(card.spend)} (${card.txns} txns)</span>
+          </div>`;
+        }).join("");
+        return `<div class="st-branch">
+          <div class="st-acct-node ${isHi ? "is-highlight" : ""}">
+            <div class="st-acct-head">
+              <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px">
+                <strong>Structure #${idx + 1}:</strong>
+                <span class="mono" style="color:var(--accent);font-weight:700">${esc(s.aid)}</span>
+                ${relTag}
+                ${s.seg ? `<span class="struct-tag">${esc(s.seg)}</span>` : ""}
+                ${s.fp ? `<span class="struct-tag">${s.fp === "FULL" ? "Full-Pay" : "Min-Pay"}</span>` : ""}
+                ${s.atype ? `<span class="struct-tag">Type ${esc(s.atype)}</span>` : ""}
+              </div>
+              <div style="display:flex;flex-wrap:wrap;gap:4px">${badge(s.seg6, s.seg6_c)} ${badge(s.pay, s.pay_c)} ${badge(s.tr, s.tr_c)}</div>
+            </div>
+            <div class="st-cards-row">${cardsHtml || `<span class="struct-tag">No cards linked</span>`}</div>
+          </div>
+        </div>`;
+      }).join("")}
+    </div>`;
+  const treeEl = document.getElementById("customerStructTree");
+  treeEl.innerHTML = treeHtml;
+
+  const listEl = document.getElementById("customerStructuresList");
+  listEl.innerHTML = structs.map((s, idx) => {
+    const isHi = highlightAccountId && highlightAccountId === s.aid;
+    const flags = [];
+    if (s.seg) flags.push(`<span class="struct-tag">${esc(s.seg)}</span>`);
+    if (s.fp) flags.push(`<span class="struct-tag">${s.fp === "FULL" ? "Full-Pay Contract" : "Min-Pay Contract"}</span>`);
+    if (s.atype) flags.push(`<span class="struct-tag">Account Type ${esc(s.atype)}</span>`);
+    if (s.inst) flags.push(`<span class="struct-tag">Inst ${esc(s.inst)}</span>`);
+    if (s.dd) flags.push(`<span class="struct-tag owner">Direct Debit</span>`);
+    if (s.ti) flags.push(`<span class="struct-tag multi">Travel Insurance</span>`);
+    if (s.auto_st) flags.push(`<span class="struct-tag danger">Auto: ${esc(s.auto_st)}</span>`);
+    if (s.man_st) flags.push(`<span class="struct-tag warn">Manual: ${esc(s.man_st)}</span>`);
+    if (s.open_date) flags.push(`<span class="struct-tag">Opened ${esc(s.open_date)}</span>`);
+
+    const ownerNote = s.rel === "OWNER"
+      ? `<span class="struct-tag owner">Owned Account</span>`
+      : `<span class="struct-tag coholder">Co-Cardholder · Owner: <button type="button" class="drill-link" data-jump-cid="${esc(s.owner_cid)}" data-jump-aid="${esc(s.aid)}">${esc(s.owner_name)}</button></span>`;
+
+    const cardRows = (s.cards || []).map(card => {
+      const isSelf = card.cid === c.cid;
+      const stCls = card.status === "READY" ? "owner" : (card.status === "BLOCKED" ? "danger" : "warn");
+      const holderCell = isSelf
+        ? `<strong>${esc(card.holder)}</strong> <span class="struct-tag multi">This Customer</span>`
+        : `<button type="button" class="drill-link" data-jump-cid="${esc(card.cid)}" data-jump-aid="${esc(s.aid)}">${esc(card.holder)}</button> <span class="mono" style="color:var(--muted)">${esc(card.cid)}</span>`;
+      return `<tr>
+        <td class="mono">${esc(card.id)}</td>
+        <td>${esc(card.prod)}${card.org ? " · " + esc(card.org) : ""}</td>
+        <td><span class="struct-tag ${card.virt ? "virt" : ""}">${card.virt ? "Virtual" : "Physical"}</span></td>
+        <td><span class="struct-tag ${stCls}">${esc(card.status)}</span></td>
+        <td><span class="struct-tag ${card.role === "OWNER" ? "owner" : "coholder"}">${card.role === "OWNER" ? "Owner" : "Co-Holder"}</span></td>
+        <td>${holderCell}</td>
+        <td class="num">${fmtChf(card.limit)}</td>
+        <td class="num">${fmtChf(card.avail)}</td>
+        <td class="num">${fmtChf(card.spend)} <span style="color:var(--muted)">(${card.txns})</span></td>
+      </tr>`;
+    }).join("");
+
+    return `<div class="struct-card ${isHi ? "is-highlight" : ""}" style="border-left-color:${colOf(s.seg6)}">
+      <div class="struct-card-head">
+        <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px">
+          <strong>Account Structure #${idx + 1}</strong>
+          <span class="mono" style="color:var(--accent);font-weight:700">${esc(s.aid)}</span>
+          ${ownerNote}
+          ${s.out ? '<span class="pill" style="background:#f43f5e22;color:var(--danger)">Unusual</span>' : ""}
+        </div>
+        <div style="display:flex;flex-wrap:wrap;gap:5px">${badge(s.seg6, s.seg6_c)} ${badge(s.pay, s.pay_c)} ${badge(s.sp, s.sp_c)} ${badge(s.tr, s.tr_c)}</div>
+      </div>
+      <div class="struct-tags">${flags.join("")}</div>
+      <div class="struct-card-metrics">
+        <div><span>Monthly Spend</span><strong>${fmtChf(s.spend)}/mo</strong></div>
+        <div><span>Credit Limit</span><strong>${fmtChf(s.limit)}</strong></div>
+        <div><span>Current Balance</span><strong>${fmtChf(s.bal)}</strong></div>
+        <div><span>Cash Limit</span><strong>${fmtChf(s.cash_limit)}</strong></div>
+        <div><span>Used / Paid / Late</span><strong class="mono">${((s.util || 0) * 100).toFixed(0)}% · ${((s.payr || 0) * 100).toFixed(0)}% · ${((s.late || 0) * 100).toFixed(0)}%</strong></div>
+      </div>
+      ${s.why ? `<div class="struct-card-why"><strong>Classification rationale:</strong> ${esc(s.why)}${s.sec6 ? ` · <em>Secondary affinity: ${esc(s.sec6.split(", ").map(lbl).join(", "))}</em>` : ""}</div>` : ""}
+      <div class="struct-cards-table">
+        <table>
+          <thead>
+            <tr>
+              <th>Card ID</th>
+              <th>Product &amp; Network</th>
+              <th>Form</th>
+              <th>Status</th>
+              <th>Role</th>
+              <th>Cardholder</th>
+              <th class="num">Card Limit</th>
+              <th class="num">Available</th>
+              <th class="num">Total Spend (Txns)</th>
+            </tr>
+          </thead>
+          <tbody>${cardRows || `<tr><td colspan="9" style="color:var(--muted)">No cards attached to this account.</td></tr>`}</tbody>
+        </table>
+      </div>
+    </div>`;
+  }).join("");
+
+  const bindJumps = rootEl => {
+    rootEl.querySelectorAll("[data-jump-cid]").forEach(btn => {
+      btn.addEventListener("click", ev => {
+        ev.stopPropagation();
+        const targetCid = btn.dataset.jumpCid;
+        const targetAid = btn.dataset.jumpAid || null;
+        if (targetCid) openCustomerDrilldown(targetCid, targetAid, { jumpToCustomers: false });
+      });
+    });
+  };
+  bindJumps(treeEl);
+  bindJumps(listEl);
+}
+
+function openCustomerDrilldown(cid, focusAid = null, { jumpToCustomers = true } = {}) {
+  const ds = DATA.datasets[currentDs];
+  const { custMap } = getCustomerIndex(ds);
+  if (!custMap.has(cid)) return false;
+  activeCustomerId = cid;
+  highlightAccountId = focusAid;
+  if (jumpToCustomers) setTab("customers", { updateUrl: true, fromUser: true });
+  renderCustomerDetail();
+  renderExplorer();
+  const view = document.getElementById("customerDetailView");
+  if (view && !view.hidden) view.scrollIntoView({ behavior: "smooth", block: "start" });
+  return true;
+}
+window.openCustomerDrilldown = openCustomerDrilldown;
+
+function openCustomerByAccount(aid) {
+  const target = String(aid || "").trim();
+  if (!target) return false;
+  const curIdx = getCustomerIndex(DATA.datasets[currentDs]);
+  let foundCid = curIdx.acctToCid.get(target);
+  if (!foundCid) {
+    for (const dsName of DATA.datasetOrder) {
+      if (dsName === currentDs) continue;
+      const idx = getCustomerIndex(DATA.datasets[dsName]);
+      const cid = idx.acctToCid.get(target);
+      if (cid) {
+        switchDataset(dsName);
+        foundCid = cid;
+        break;
+      }
+    }
+  }
+  if (foundCid) {
+    return openCustomerDrilldown(foundCid, target, { jumpToCustomers: true });
+  }
+  applyFilter({ q: target }, { jumpToCustomers: true });
+  return false;
+}
+window.openCustomerByAccount = openCustomerByAccount;
+
 function renderExplorer() {
   const ds = DATA.datasets[currentDs];
   const q = document.getElementById("searchInput").value.trim().toLowerCase();
@@ -1756,18 +2728,53 @@ function renderExplorer() {
   const fo = document.getElementById("fOut").checked;
   const fw = document.getElementById("fWatch").checked;
   const fh = document.getElementById("fHidden").checked;
+  const fm = document.getElementById("fMulti").checked;
+  const isCustView = explorerView === "customers" && Array.isArray(ds.customers) && ds.customers.length > 0;
 
-  const filtered = ds.accounts.filter(a =>
-    (!f6 || a.seg6 === f6) &&
-    (!fp || a.pay === fp) &&
-    (!fs || a.sp === fs) &&
-    (!ft || a.tr === ft) &&
-    (!fcon || a.fp === fcon) &&
-    (!fo || a.out) &&
-    (!fw || isWatch(a)) &&
-    (!fh || isHiddenRisk(a)) &&
-    (!q || a.id.toLowerCase().includes(q) || lbl(a.seg6).toLowerCase().includes(q) || (a.why || "").toLowerCase().includes(q) || a.drv.toLowerCase().includes(q))
-  );
+  let filtered = [];
+  if (isCustView) {
+    filtered = ds.customers.filter(c => {
+      const structs = c.structures || [];
+      const matchSeg6 = !f6 || c.seg6 === f6 || (c.all_seg6 || []).includes(f6);
+      const matchPay = !fp || c.pay === fp || structs.some(s => s.pay === fp);
+      const matchSp = !fs || c.sp === fs || structs.some(s => s.sp === fs);
+      const matchTr = !ft || c.tr === ft || structs.some(s => s.tr === ft);
+      const matchFp = !fcon || (c.fp_codes || []).includes(fcon);
+      const matchOut = !fo || c.out;
+      const matchWatch = !fw || c.watch;
+      const matchHidden = !fh || c.hidden;
+      const matchMulti = !fm || c.multi_struct;
+      const matchQ = !q ||
+        c.cid.toLowerCase().includes(q) ||
+        (c.name || "").toLowerCase().includes(q) ||
+        (c.branch || "").toLowerCase().includes(q) ||
+        lbl(c.seg6).toLowerCase().includes(q) ||
+        (c.why || "").toLowerCase().includes(q) ||
+        (c.struct_tags || []).some(t => t.toLowerCase().includes(q)) ||
+        structs.some(s =>
+          s.aid.toLowerCase().includes(q) ||
+          (s.cards || []).some(card =>
+            card.id.toLowerCase().includes(q) ||
+            (card.holder || "").toLowerCase().includes(q) ||
+            (card.prod || "").toLowerCase().includes(q)
+          )
+        );
+      return matchSeg6 && matchPay && matchSp && matchTr && matchFp && matchOut && matchWatch && matchHidden && matchMulti && matchQ;
+    });
+  } else {
+    filtered = ds.accounts.filter(a =>
+      (!f6 || a.seg6 === f6) &&
+      (!fp || a.pay === fp) &&
+      (!fs || a.sp === fs) &&
+      (!ft || a.tr === ft) &&
+      (!fcon || a.fp === fcon) &&
+      (!fo || a.out) &&
+      (!fw || isWatch(a)) &&
+      (!fh || isHiddenRisk(a)) &&
+      (!fm || a.multi_struct) &&
+      (!q || a.id.toLowerCase().includes(q) || (a.cid || "").toLowerCase().includes(q) || (a.cname || "").toLowerCase().includes(q) || lbl(a.seg6).toLowerCase().includes(q) || (a.why || "").toLowerCase().includes(q) || a.drv.toLowerCase().includes(q))
+    );
+  }
   lastFiltered = filtered;
 
   const riskScore = x => (x.pay === "DELINQUENT_DISTRESSED" ? 3 : x.tr === "EMERGING_STRESS" ? 2 : x.tr === "SILENT_ATTRITION" ? 1 : 0);
@@ -1775,23 +2782,26 @@ function renderExplorer() {
     if (sortCol === "spend") return sortDir * (a.spend - b.spend);
     if (sortCol === "limit") return sortDir * (a.limit - b.limit);
     if (sortCol === "util") return sortDir * ((a.util || 0) - (b.util || 0));
-    return (riskScore(b) - riskScore(a)) || (b.spend - a.spend);
+    if (sortCol === "structs" && isCustView) return sortDir * ((a.acct_n * 10 + a.struct_cards_n) - (b.acct_n * 10 + b.struct_cards_n));
+    return (riskScore(b) - riskScore(a)) || ((b.acct_n || 1) - (a.acct_n || 1)) || (b.spend - a.spend);
   });
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   if (currentPage > totalPages) currentPage = totalPages;
   const startIdx = (currentPage - 1) * PAGE_SIZE;
   const shown = filtered.slice(startIdx, startIdx + PAGE_SIZE);
-  const filtSpend = filtered.reduce((s, a) => s + a.spend, 0);
-  const filtLimit = filtered.reduce((s, a) => s + a.limit, 0);
+  const filtSpend = filtered.reduce((s, x) => s + x.spend, 0);
+  const filtLimit = filtered.reduce((s, x) => s + x.limit, 0);
   const rangeTxt = filtered.length ? `${startIdx + 1}–${startIdx + shown.length}` : "0";
+  const unitLbl = isCustView ? "customers" : "accounts";
+  const multiCnt = filtered.filter(x => x.multi_struct).length;
   document.getElementById("explorerCount").textContent =
-    `Showing ${rangeTxt} of ${filtered.length.toLocaleString()} matching customers · Monthly spend: ${fmtChf(filtSpend)} · Credit limits: ${fmtChf(filtLimit)}`;
+    `Showing ${rangeTxt} of ${filtered.length.toLocaleString()} matching ${unitLbl} (${multiCnt.toLocaleString()} multi-structure) · Monthly spend: ${fmtChf(filtSpend)} · Credit limits: ${fmtChf(filtLimit)} · Click any row to drill into Customer View`;
 
   const sBanner = document.getElementById("sampledBanner");
   if (ds.sampled) {
     sBanner.style.display = "block";
-    sBanner.textContent = `Showing stratified sample of ${ds.accounts.length.toLocaleString()} of ${dsTotalAccounts(ds).toLocaleString()} customers (all priority watchlist & unusual accounts included; portfolio KPIs reflect all ${dsTotalAccounts(ds).toLocaleString()}).`;
+    sBanner.textContent = `Showing stratified sample of ${ds.accounts.length.toLocaleString()} of ${dsTotalAccounts(ds).toLocaleString()} accounts (all priority watchlist & unusual accounts included; portfolio KPIs reflect all ${dsTotalAccounts(ds).toLocaleString()}).`;
   } else {
     sBanner.style.display = "none";
   }
@@ -1802,6 +2812,7 @@ function renderExplorer() {
   if (fs) chips.push(["Spend: " + lbl(fs), {sp:""}]);
   if (ft) chips.push(["Trend: " + lbl(ft), {tr:""}]);
   if (fcon) chips.push(["Contract: " + (fcon === "FULL" ? "Full-Pay" : "Min-Pay"), {fp:""}]);
+  if (fm) chips.push(["Multi-structure", {multi:false}]);
   if (fo) chips.push(["Unusual activity", {out:false}]);
   if (fw) chips.push(["Needs attention", {watch:false}]);
   if (fh) chips.push(["Full-Pay struggling", {hidden:false}]);
@@ -1816,22 +2827,106 @@ function renderExplorer() {
   const cb = document.getElementById("clearFiltersBtn");
   if (cb) cb.onclick = clearFilters;
 
-  document.getElementById("explorerBody").innerHTML = shown.map(a => {
-    const secHtml = a.sec6
-      ? `<div><span class="sec-tag" title="Secondary affinity">+ ${esc(a.sec6.split(", ").map(lbl).join(" · "))}</span></div>`
-      : "";
-    return `<tr>
-    <td class="mono">${esc(a.id)} ${a.out ? '<span class="pill" style="background:#f43f5e22;color:var(--danger)">Unusual</span>' : ''}</td>
-    <td>${badge(a.seg6, a.seg6_c)}${secHtml}</td>
-    <td>${badge(a.pay, a.pay_c)}</td>
-    <td>${badge(a.sp, a.sp_c)}</td>
-    <td>${badge(a.tr, a.tr_c)}</td>
-    <td class="num">${fmtChf(a.spend)}</td>
-    <td class="num">${fmtChf(a.limit)}</td>
-    <td class="num mono" title="Limit Used / Bill Paid / Late Cycles">${((a.util||0)*100).toFixed(0)}% · ${((a.payr||0)*100).toFixed(0)}% · ${((a.late||0)*100).toFixed(0)}%</td>
-    <td style="white-space:normal;line-height:1.35" title="Technical z-scores: ${esc(a.drv)}">${esc(a.why || a.drv)}</td>
-  </tr>`;
-  }).join("");
+  const headEl = document.getElementById("explorerHead");
+  if (isCustView) {
+    headEl.innerHTML = `<tr>
+      <th>Customer</th>
+      <th class="sortable" data-sort="structs">Structures &#8597;</th>
+      <th>Customer Segment(s)</th>
+      <th>How They Pay</th>
+      <th>Trend</th>
+      <th class="num sortable" data-sort="spend">Spend/mo &#8597;</th>
+      <th class="num sortable" data-sort="limit">Limit &#8597;</th>
+      <th class="num sortable" data-sort="util">Used / Paid / Late &#8597;</th>
+      <th>Action</th>
+    </tr>`;
+  } else {
+    headEl.innerHTML = `<tr>
+      <th>Account &amp; Owner</th>
+      <th>Structure</th>
+      <th>Customer Segment</th>
+      <th>How They Pay</th>
+      <th>How They Spend</th>
+      <th>Trend</th>
+      <th class="num sortable" data-sort="spend">Spend/mo &#8597;</th>
+      <th class="num sortable" data-sort="limit">Limit &#8597;</th>
+      <th class="num sortable" data-sort="util">Used / Paid / Late &#8597;</th>
+      <th>Why Classified This Way</th>
+    </tr>`;
+  }
+  headEl.querySelectorAll("th.sortable").forEach(th => {
+    th.onclick = () => {
+      const col = th.dataset.sort;
+      if (sortCol === col) sortDir *= -1; else { sortCol = col; sortDir = -1; }
+      currentPage = 1;
+      renderExplorer();
+    };
+  });
+
+  const bodyEl = document.getElementById("explorerBody");
+  if (isCustView) {
+    bodyEl.innerHTML = shown.map(c => {
+      const tagsHtml = (c.struct_tags && c.struct_tags.length)
+        ? c.struct_tags.slice(0, 4).map(t => `<span class="${structTagClass(t)}">${esc(t)}</span>`).join("")
+        : `<span class="struct-tag">1 Acct · 1 Card</span>`;
+      const extraSegs = (c.all_seg6 || []).slice(1).map(s => `<span class="sec-tag">+ ${esc(lbl(s))}</span>`).join(" ");
+      const roleNote = c.owned_n === 0 && c.cohold_n > 0
+        ? `<span class="struct-tag coholder">Co-Holder</span>`
+        : (c.owned_n > 0 && c.cohold_n > 0 ? `<span class="struct-tag multi">Owner + Co-Holder</span>` : "");
+      return `<tr class="drill-row ${activeCustomerId === c.cid ? "is-active" : ""}" data-cid="${esc(c.cid)}" tabindex="0">
+        <td>
+          <div class="cust-cell-name">${esc(c.name)} ${c.out ? '<span class="pill" style="background:#f43f5e22;color:var(--danger)">Unusual</span>' : ""}</div>
+          <div class="cust-cell-sub"><span class="mono">${esc(c.cid)}</span>${c.branch ? `<span>· ${esc(c.branch)}</span>` : ""} ${roleNote}</div>
+        </td>
+        <td><div class="struct-tags">${tagsHtml}</div></td>
+        <td>${badge(c.seg6, c.seg6_c)}${extraSegs ? `<div>${extraSegs}</div>` : ""}</td>
+        <td>${badge(c.pay, c.pay_c)}</td>
+        <td>${badge(c.tr, c.tr_c)}</td>
+        <td class="num">${fmtChf(c.spend)}</td>
+        <td class="num">${fmtChf(c.limit)}</td>
+        <td class="num mono" title="Peak Limit Used / Min Bill Paid / Max Late Cycles">${((c.util||0)*100).toFixed(0)}% · ${((c.payr||0)*100).toFixed(0)}% · ${((c.late||0)*100).toFixed(0)}%</td>
+        <td><button type="button" class="drill-link" data-open-cid="${esc(c.cid)}">Inspect &rarr;</button></td>
+      </tr>`;
+    }).join("");
+    bodyEl.querySelectorAll("tr.drill-row").forEach(tr => {
+      const open = () => openCustomerDrilldown(tr.dataset.cid, null, { jumpToCustomers: false });
+      tr.onclick = open;
+      tr.onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(); } };
+    });
+  } else {
+    bodyEl.innerHTML = shown.map(a => {
+      const secHtml = a.sec6
+        ? `<div><span class="sec-tag" title="Secondary affinity">+ ${esc(a.sec6.split(", ").map(lbl).join(" · "))}</span></div>`
+        : "";
+      const stPills = [];
+      if ((a.cust_accts_n || 1) > 1) stPills.push(`<span class="struct-tag multi">${a.cust_accts_n} Accts</span>`);
+      if ((a.cards_n || 0) > 1) stPills.push(`<span class="struct-tag multi">${a.cards_n} Cards</span>`);
+      if ((a.holders_n || 1) > 1) stPills.push(`<span class="struct-tag coholder">${a.holders_n} Holders</span>`);
+      if (!stPills.length) stPills.push(`<span class="struct-tag">1 Card</span>`);
+      return `<tr class="drill-row ${highlightAccountId === a.id ? "is-active" : ""}" data-cid="${esc(a.cid || "")}" data-aid="${esc(a.id)}" tabindex="0">
+        <td>
+          <div class="mono" style="font-weight:700">${esc(a.id)} ${a.out ? '<span class="pill" style="background:#f43f5e22;color:var(--danger)">Unusual</span>' : ''}</div>
+          ${a.cid ? `<div class="cust-cell-sub"><button type="button" class="drill-link" data-open-cid="${esc(a.cid)}" data-open-aid="${esc(a.id)}">${esc(a.cname || a.cid)}</button></div>` : ""}
+        </td>
+        <td><div class="struct-tags">${stPills.join("")}</div></td>
+        <td>${badge(a.seg6, a.seg6_c)}${secHtml}</td>
+        <td>${badge(a.pay, a.pay_c)}</td>
+        <td>${badge(a.sp, a.sp_c)}</td>
+        <td>${badge(a.tr, a.tr_c)}</td>
+        <td class="num">${fmtChf(a.spend)}</td>
+        <td class="num">${fmtChf(a.limit)}</td>
+        <td class="num mono" title="Limit Used / Bill Paid / Late Cycles">${((a.util||0)*100).toFixed(0)}% · ${((a.payr||0)*100).toFixed(0)}% · ${((a.late||0)*100).toFixed(0)}%</td>
+        <td style="white-space:normal;line-height:1.35" title="Technical z-scores: ${esc(a.drv)}">${esc(a.why || a.drv)}</td>
+      </tr>`;
+    }).join("");
+    bodyEl.querySelectorAll("tr.drill-row").forEach(tr => {
+      const open = () => {
+        if (tr.dataset.cid) openCustomerDrilldown(tr.dataset.cid, tr.dataset.aid || null, { jumpToCustomers: false });
+      };
+      tr.onclick = open;
+      tr.onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(); } };
+    });
+  }
 
   document.getElementById("pageInfo").textContent = `Page ${currentPage} of ${totalPages}`;
   document.getElementById("prevPageBtn").disabled = currentPage <= 1;
@@ -1839,21 +2934,32 @@ function renderExplorer() {
 }
 
 function exportFilteredCsv() {
-  const cols = ["account_id","customer_segment","segment_conf","secondary_segments","payment_class","payment_conf","spend_persona","spend_conf","trajectory_class","trajectory_conf","is_outlier","mean_cycle_spend_chf","credit_limit_chf","median_utilization","median_pay_ratio","full_pay_rate","missed_or_late_rate","pay_ratio_delta","spend_velocity_ratio","fixed_payment_code","segment_code","product","plain_reason","top_drivers"];
+  const ds = DATA.datasets[currentDs];
+  const isCustView = explorerView === "customers" && Array.isArray(ds.customers) && ds.customers.length > 0;
   const escCsv = v => {
     let s = String(v ?? "");
     if (typeof v === "string" && /^[=+\-@\t\r]/.test(s)) s = "'" + s;
     return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
   };
-  const lines = [cols.join(",")];
-  lastFiltered.forEach(a => {
-    lines.push([a.id,a.seg6,a.seg6_c,a.sec6||"",a.pay,a.pay_c,a.sp,a.sp_c,a.tr,a.tr_c,a.out,a.spend,a.limit,a.util,a.payr,a.fpr,a.late,a.pdel,a.svel,a.fp,a.seg,a.prod,a.why||"",a.drv].map(escCsv).join(","));
-  });
+  let lines = [];
+  if (isCustView) {
+    const cols = ["customer_id","customer_name","branch_code","language_code","owned_accounts","coholder_accounts","total_linked_accounts","own_cards","total_structure_cards","coholders","multi_structure","structure_tags","primary_segment","all_segments","worst_payment_class","spend_persona","worst_trajectory_class","monthly_spend_chf","credit_limit_chf","current_balance_chf","peak_utilization","min_pay_ratio","max_late_rate","plain_reason"];
+    lines = [cols.join(",")];
+    lastFiltered.forEach(c => {
+      lines.push([c.cid,c.name,c.branch,c.lang,c.owned_n,c.cohold_n,c.acct_n,c.own_cards_n,c.struct_cards_n,c.coholders_n,c.multi_struct,(c.struct_tags||[]).join("; "),c.seg6,(c.all_seg6||[]).join("; "),c.pay,c.sp,c.tr,c.spend,c.limit,c.bal,c.util,c.payr,c.late,c.why||""].map(escCsv).join(","));
+    });
+  } else {
+    const cols = ["account_id","customer_id","customer_name","account_type_code","cards_count","holders_count","customer_linked_accounts","multi_structure","customer_segment","segment_conf","secondary_segments","payment_class","payment_conf","spend_persona","spend_conf","trajectory_class","trajectory_conf","is_outlier","mean_cycle_spend_chf","credit_limit_chf","current_balance_chf","median_utilization","median_pay_ratio","full_pay_rate","missed_or_late_rate","pay_ratio_delta","spend_velocity_ratio","fixed_payment_code","segment_code","product","plain_reason","top_drivers"];
+    lines = [cols.join(",")];
+    lastFiltered.forEach(a => {
+      lines.push([a.id,a.cid||"",a.cname||"",a.atype||"",a.cards_n||0,a.holders_n||1,a.cust_accts_n||1,!!a.multi_struct,a.seg6,a.seg6_c,a.sec6||"",a.pay,a.pay_c,a.sp,a.sp_c,a.tr,a.tr_c,a.out,a.spend,a.limit,a.bal||0,a.util,a.payr,a.fpr,a.late,a.pdel,a.svel,a.fp,a.seg,a.prod,a.why||"",a.drv].map(escCsv).join(","));
+    });
+  }
   const blob = new Blob([lines.join("\n")], {type: "text/csv;charset=utf-8"});
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;
-  link.download = `${currentDs.replace(/[^a-z0-9_-]+/gi, "_")}_accounts.csv`;
+  link.download = `${currentDs.replace(/[^a-z0-9_-]+/gi, "_")}_${isCustView ? "customers" : "accounts"}.csv`;
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
@@ -2016,11 +3122,13 @@ function renderPCA() {
       const { best, rect } = findNearest(lastEvt);
       if (!best) { tip.style.display = "none"; return; }
       const a = best.a;
+      const custSub = a.cname ? `<div style="font-size:11px;color:var(--muted);margin-bottom:4px">Customer: <strong>${esc(a.cname)}</strong>${a.multi_struct ? ` · ${a.cards_n || 1} cards${a.holders_n > 1 ? ` · ${a.holders_n} holders` : ""}` : ""}</div>` : "";
       tip.innerHTML = `
-        <div class="mono" style="color:var(--accent);font-weight:700;margin-bottom:4px">${esc(a.id)}</div>
+        <div class="mono" style="color:var(--accent);font-weight:700;margin-bottom:2px">${esc(a.id)}</div>
+        ${custSub}
         <div style="display:flex;flex-wrap:wrap;gap:4px;margin-bottom:6px">${badge(a.seg6, a.seg6_c)} ${badge(a.pay, a.pay_c)} ${badge(a.tr, a.tr_c)}</div>
         <div style="margin-bottom:4px">${esc(a.why || "")}</div>
-        <div style="color:var(--muted)">Spend: <strong>${fmtChf(a.spend)}/mo</strong> · Limit: <strong>${fmtChf(a.limit)}</strong></div>`;
+        <div style="color:var(--muted)">Spend: <strong>${fmtChf(a.spend)}/mo</strong> · Limit: <strong>${fmtChf(a.limit)}</strong> · Click to open Customer View</div>`;
       tip.style.display = "block";
       tip.style.left = Math.min(rect.width - 335, Math.max(8, lastEvt.clientX - rect.left + 14)) + "px";
       tip.style.top = Math.max(8, lastEvt.clientY - rect.top - 20) + "px";
@@ -2031,7 +3139,7 @@ function renderPCA() {
     const { best } = findNearest(e);
     if (!best) return;
     selectedAccountId = best.a.id;
-    applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", out:false, watch:false, hidden:false, q: best.a.id});
+    openCustomerByAccount(best.a.id);
   });
 })();
 
@@ -2235,6 +3343,7 @@ function renderAll() {
   renderShiftStrip();
   renderAlluvial(ds);
   renderProfiles();
+  renderCustomerDetail();
   renderExplorer();
   renderHeatmap(ds);
   renderAudit(ds);

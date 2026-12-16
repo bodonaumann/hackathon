@@ -1449,10 +1449,13 @@ def render_live_js() -> str:
       acctBtn.type = "button";
       acctBtn.className = "acct-link-btn";
       acctBtn.textContent = String(ev.account_id || "");
-      acctBtn.title = "Open account in Customer Lookup";
+      acctBtn.title = "Drill down to Customer View for this account";
       acctBtn.addEventListener("click", () => {
-        if (typeof window.applyFilter === "function") {
-          window.applyFilter({ q: String(ev.account_id || "") }, { jumpToCustomers: true });
+        const aid = String(ev.account_id || "");
+        if (typeof window.openCustomerByAccount === "function") {
+          window.openCustomerByAccount(aid);
+        } else if (typeof window.applyFilter === "function") {
+          window.applyFilter({ q: aid }, { jumpToCustomers: true });
         }
       });
       left.appendChild(acctBtn);
@@ -2620,10 +2623,13 @@ def render_live_js() -> str:
       b.type = "button";
       b.className = "acct-link-btn";
       b.textContent = String(acctId || "—");
-      b.title = "Open account in Customer Lookup";
+      b.title = "Drill down to Customer View for this account";
       b.addEventListener("click", () => {
-        if (typeof window.applyFilter === "function") {
-          window.applyFilter({ q: String(acctId || "") }, { jumpToCustomers: true });
+        const aid = String(acctId || "");
+        if (typeof window.openCustomerByAccount === "function") {
+          window.openCustomerByAccount(aid);
+        } else if (typeof window.applyFilter === "function") {
+          window.applyFilter({ q: aid }, { jumpToCustomers: true });
         } else {
           setTab("customers", { updateUrl: true, fromUser: true });
         }
