@@ -836,6 +836,23 @@ def create_app(
             return JSONResponse({"error": str(exc)}, status_code=exc.status_code or 502)
         return JSONResponse(data)
 
+    async def inspector_instance_diagram_endpoint(request: Request) -> JSONResponse:
+        _user, auth_err = _require_authenticated(request)
+        if auth_err is not None:
+            return auth_err
+        engine_id = str(request.path_params.get("engine_id", "")).strip()
+        instance_id = str(request.path_params.get("instance_id", "")).strip()
+        if not engine_id or not instance_id:
+            return JSONResponse({"error": "missing engine_id or instance_id"}, status_code=400)
+        process_key = str(request.query_params.get("process_key", "")).strip()
+        try:
+            data = await rt.inspector_instance_diagram(
+                engine_id, instance_id, process_key=process_key
+            )
+        except KeyError:
+            return JSONResponse({"error": "diagram not found"}, status_code=404)
+        return JSONResponse(data)
+
     routes = [
         Route("/api/health", health_endpoint, methods=["GET"]),
         Route("/api/dataset/summary", dataset_summary_endpoint, methods=["GET"]),
@@ -857,6 +874,11 @@ def create_app(
         Route(
             "/api/inspector/instances/{engine_id}/{instance_id}",
             inspector_instance_endpoint,
+            methods=["GET"],
+        ),
+        Route(
+            "/api/inspector/instances/{engine_id}/{instance_id}/diagram",
+            inspector_instance_diagram_endpoint,
             methods=["GET"],
         ),
         Route("/api/ingest/events", ingest_events_endpoint, methods=["POST"]),

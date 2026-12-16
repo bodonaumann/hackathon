@@ -956,3 +956,54 @@ def test_live_flowable_deploy_and_execute_both_branches() -> None:
     assert "publish_snapshot" not in alert_ids
     assert "triage_alerts" in surge_ids
     assert "publish_snapshot" not in surge_ids
+
+
+def test_bpmn_files_include_complete_bpmndi_coordinates() -> None:
+    """Both Flowable BPMN models must contain BPMN-DI shapes & edges for Process Inspector (bpmn-js)."""
+    bpmndi_ns = "http://www.omg.org/spec/BPMN/20100524/DI"
+    dc_ns = "http://www.omg.org/spec/DD/20100524/DC"
+    di_ns = "http://www.omg.org/spec/DD/20100524/DI"
+    ns = {**NS, "bpmndi": bpmndi_ns, "omgdc": dc_ns, "omgdi": di_ns}
+
+    for bpmn_file in (
+        REPO_ROOT / "workflows" / "portfolio_monitor.bpmn20.xml",
+        REPO_ROOT / "workflows" / "clearing_exception.bpmn20.xml",
+    ):
+        root = ET.fromstring(bpmn_file.read_text(encoding="utf-8"))
+        proc = root.find("bpmn:process", ns)
+        assert proc is not None, bpmn_file.name
+        proc_id = proc.attrib["id"]
+
+        plane = root.find("bpmndi:BPMNDiagram/bpmndi:BPMNPlane", ns)
+        assert plane is not None, f"{bpmn_file.name} missing BPMNDiagram/BPMNPlane"
+        assert plane.attrib.get("bpmnElement") == proc_id
+
+        node_ids = {
+            el.attrib["id"]
+            for tag in (
+                "bpmn:startEvent",
+                "bpmn:serviceTask",
+                "bpmn:userTask",
+                "bpmn:exclusiveGateway",
+                "bpmn:endEvent",
+            )
+            for el in proc.findall(tag, ns)
+        }
+        flow_ids = {el.attrib["id"] for el in proc.findall("bpmn:sequenceFlow", ns)}
+
+        shapes = {
+            sh.attrib["bpmnElement"]: sh for sh in plane.findall("bpmndi:BPMNShape", ns)
+        }
+        edges = {ed.attrib["bpmnElement"]: ed for ed in plane.findall("bpmndi:BPMNEdge", ns)}
+
+        assert node_ids.issubset(shapes.keys()), f"{bpmn_file.name} missing BPMNShape for {node_ids - shapes.keys()}"
+        assert flow_ids.issubset(edges.keys()), f"{bpmn_file.name} missing BPMNEdge for {flow_ids - edges.keys()}"
+
+        for nid, sh in shapes.items():
+            bounds = sh.find("omgdc:Bounds", ns)
+            assert bounds is not None, f"{bpmn_file.name}:{nid} missing Bounds"
+            assert float(bounds.attrib["width"]) > 0 and float(bounds.attrib["height"]) > 0
+
+        for fid, ed in edges.items():
+            wps = ed.findall("omgdi:waypoint", ns)
+            assert len(wps) >= 2, f"{bpmn_file.name}:{fid} needs >= 2 waypoints"

@@ -1053,6 +1053,64 @@ class LiveRuntime:
             }
         raise KeyError(f"Process instance {instance_id} not available")
 
+    async def inspector_instance_diagram(
+        self, engine_id: str, instance_id: str, *, process_key: str = ""
+    ) -> dict[str, Any]:
+        """Return BPMN 2.0 XML (with BPMN-DI coordinates) plus active/completed activity IDs."""
+        diagram = await self._inspector_request(
+            "GET", f"/api/instances/{engine_id}/{instance_id}/diagram"
+        )
+        active_ids: list[str] = []
+        dead_letter_ids: list[str] = []
+        completed_ids: list[str] = []
+        xml = ""
+        source = "local-bpmn-di"
+
+        if isinstance(diagram, dict):
+            raw_xml = str(diagram.get("xml") or "")
+            active_ids = [str(x) for x in (diagram.get("activeActivityIds") or []) if x]
+            dead_letter_ids = [str(x) for x in (diagram.get("deadLetterActivityIds") or []) if x]
+            if "BPMNDiagram" in raw_xml:
+                xml = raw_xml
+                source = "process-inspector"
+            elif not process_key:
+                if f'id="{CLEARING_PROCESS_ID}"' in raw_xml:
+                    process_key = CLEARING_PROCESS_ID
+                elif f'id="{PROCESS_ID}"' in raw_xml:
+                    process_key = PROCESS_ID
+
+        if self.flowable is not None:
+            try:
+                trace = await self.flowable.get_process_trace(instance_id)
+                for act in trace:
+                    aid = str(act.get("activity_id") or "")
+                    if not aid:
+                        continue
+                    if act.get("end_time"):
+                        if aid not in completed_ids:
+                            completed_ids.append(aid)
+                    elif aid not in active_ids:
+                        active_ids.append(aid)
+            except FlowableError:
+                pass
+
+        if not xml:
+            # Fallback to current local BPMN-DI model (covers offline tests & pre-DI historical instances)
+            local_path = (
+                CLEARING_BPMN_PATH if process_key == CLEARING_PROCESS_ID else DEFAULT_BPMN_PATH
+            )
+            if not local_path.is_file():
+                raise KeyError(f"Process diagram for {instance_id} not available")
+            xml = local_path.read_text(encoding="utf-8")
+
+        return {
+            "source": source,
+            "xml": xml,
+            "activeActivityIds": active_ids,
+            "completedActivityIds": completed_ids,
+            "deadLetterActivityIds": dead_letter_ids,
+        }
+
     async def trigger_bpmn(
         self, *, trigger: str = "manual", scenario: str | None = None
     ) -> dict[str, Any]:

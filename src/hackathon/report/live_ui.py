@@ -348,6 +348,19 @@ def render_live_css() -> str:
   margin-top: 14px; padding: 14px; border-radius: 10px; border: 1px solid var(--border);
   background: var(--bg); display: flex; flex-direction: column; gap: 12px;
 }
+.inspector-detail-card[hidden] { display: none !important; }
+.inspector-diagram-box {
+  border: 1px solid var(--border); border-radius: 10px; padding: 10px;
+  background: var(--surface); overflow-x: auto;
+}
+.inspector-diagram-head {
+  display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap;
+  margin-bottom: 8px; font-size: 11.5px; color: var(--muted);
+}
+.inspector-diagram-legend { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.inspector-diagram-legend span { display: inline-flex; align-items: center; gap: 5px; }
+.inspector-diagram-dot { width: 9px; height: 9px; border-radius: 999px; display: inline-block; }
+.inspector-diagram-svg { width: 100%; min-width: 520px; height: auto; max-height: 280px; display: block; }
 .inspector-meta-grid {
   display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 8px;
 }
@@ -772,6 +785,17 @@ def render_live_panel_html() -> str:
           </div>
         </div>
         <div class="inspector-meta-grid" id="inspectorDetailMeta"></div>
+        <div class="inspector-diagram-box" id="inspectorDetailDiagram" hidden>
+          <div class="inspector-diagram-head">
+            <strong>Process Model (BPMN 2.0)</strong>
+            <div class="inspector-diagram-legend">
+              <span><i class="inspector-diagram-dot" style="background:#16a34a"></i>Completed</span>
+              <span><i class="inspector-diagram-dot" style="background:#f59e0b"></i>Active</span>
+              <span><i class="inspector-diagram-dot" style="background:#64748b"></i>Not visited</span>
+            </div>
+          </div>
+          <div id="inspectorDetailDiagramCanvas"></div>
+        </div>
         <div id="inspectorDetailVars"></div>
         <details>
           <summary class="hint" style="cursor:pointer">Raw JSON payload</summary>
@@ -2763,6 +2787,199 @@ def render_live_js() -> str:
       if (bd) bd.hidden = true;
     };
 
+    const renderInspectorBpmnDiagram = (dg, det) => {
+      const box = $("inspectorDetailDiagram");
+      const canvas = $("inspectorDetailDiagramCanvas");
+      if (!box || !canvas) return;
+      canvas.textContent = "";
+      const xmlText = dg && typeof dg === "object" ? String(dg.xml || "") : String(dg || "");
+      if (!xmlText || !xmlText.includes("BPMNDiagram")) {
+        box.hidden = true;
+        return;
+      }
+      const doc = new DOMParser().parseFromString(xmlText, "application/xml");
+      if (doc.getElementsByTagName("parsererror").length) {
+        box.hidden = true;
+        return;
+      }
+      const byLocal = (root, name) => Array.from(root.getElementsByTagName("*")).filter(el => el.localName === name);
+      const nodes = {};
+      ["startEvent", "endEvent", "serviceTask", "userTask", "exclusiveGateway"].forEach(kind => {
+        byLocal(doc, kind).forEach(el => {
+          const id = el.getAttribute("id");
+          if (id) nodes[id] = { kind, name: el.getAttribute("name") || id };
+        });
+      });
+      const flowNames = {};
+      byLocal(doc, "sequenceFlow").forEach(el => {
+        const id = el.getAttribute("id");
+        if (id) flowNames[id] = el.getAttribute("name") || "";
+      });
+      const completedIds = new Set(Array.isArray(dg && dg.completedActivityIds) ? dg.completedActivityIds : []);
+      const activeIds = new Set(Array.isArray(dg && dg.activeActivityIds) ? dg.activeActivityIds : []);
+      const failedIds = new Set(Array.isArray(dg && dg.deadLetterActivityIds) ? dg.deadLetterActivityIds : []);
+      const curActs = Array.isArray(det && det.currentActivities) ? det.currentActivities : [];
+      curActs.forEach(a => {
+        const aid = a && (a.activityId || a.activity_id || a.id);
+        if (aid) activeIds.add(aid);
+      });
+      const acts = Array.isArray(det && det.activities) ? det.activities : [];
+      acts.forEach(a => {
+        const aid = a && (a.activityId || a.activity_id || a.id);
+        if (!aid) return;
+        if (a.endTime || a.end_time) completedIds.add(aid);
+        else activeIds.add(aid);
+      });
+      if (det && det.currentActivityId) activeIds.add(det.currentActivityId);
+
+      const shapes = [];
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+      const trackPt = (x, y) => {
+        if (x < minX) minX = x;
+        if (y < minY) minY = y;
+        if (x > maxX) maxX = x;
+        if (y > maxY) maxY = y;
+      };
+      byLocal(doc, "BPMNShape").forEach(sh => {
+        const ref = sh.getAttribute("bpmnElement");
+        const b = byLocal(sh, "Bounds")[0];
+        if (!ref || !b || !nodes[ref]) return;
+        const x = Number(b.getAttribute("x") || 0);
+        const y = Number(b.getAttribute("y") || 0);
+        const w = Number(b.getAttribute("width") || 100);
+        const h = Number(b.getAttribute("height") || 60);
+        trackPt(x, y);
+        trackPt(x + w, y + h + 22);
+        shapes.push({ ref, node: nodes[ref], x, y, w, h });
+      });
+      if (!shapes.length) {
+        box.hidden = true;
+        return;
+      }
+      const edges = [];
+      byLocal(doc, "BPMNEdge").forEach(ed => {
+        const ref = ed.getAttribute("bpmnElement") || "";
+        const pts = byLocal(ed, "waypoint").map(wp => [Number(wp.getAttribute("x") || 0), Number(wp.getAttribute("y") || 0)]);
+        pts.forEach(([x, y]) => trackPt(x, y));
+        const lblEl = byLocal(ed, "BPMNLabel")[0];
+        const lb = lblEl ? byLocal(lblEl, "Bounds")[0] : null;
+        const labelPos = lb ? { x: Number(lb.getAttribute("x") || 0), y: Number(lb.getAttribute("y") || 0) } : null;
+        if (pts.length >= 2) edges.push({ ref, name: flowNames[ref] || "", pts, labelPos });
+      });
+
+      const existingSvg = document.querySelector("svg");
+      const SVG_NS = existingSvg ? existingSvg.namespaceURI : ["http:", "", "www.w3.org", "2000", "svg"].join("/");
+      const elSvg = (tag, attrs) => {
+        const n = document.createElementNS(SVG_NS, tag);
+        Object.entries(attrs || {}).forEach(([k, v]) => n.setAttribute(k, String(v)));
+        return n;
+      };
+      const pad = 28;
+      const vbX = Math.floor(minX - pad);
+      const vbY = Math.floor(minY - pad);
+      const vbW = Math.ceil(maxX - minX + pad * 2);
+      const vbH = Math.ceil(maxY - minY + pad * 2);
+      const svg = elSvg("svg", {
+        class: "inspector-diagram-svg",
+        viewBox: `${vbX} ${vbY} ${vbW} ${vbH}`,
+        role: "img",
+        "aria-label": "BPMN 2.0 Process Model"
+      });
+      const defs = elSvg("defs");
+      const marker = elSvg("marker", { id: "inspBpmnArrow", viewBox: "0 0 10 10", refX: "9", refY: "5", markerWidth: "6", markerHeight: "6", orient: "auto-start-reverse" });
+      marker.appendChild(elSvg("path", { d: "M 0 1 L 10 5 L 0 9 z", fill: "#94a3b8" }));
+      defs.appendChild(marker);
+      svg.appendChild(defs);
+
+      edges.forEach(ed => {
+        svg.appendChild(elSvg("polyline", {
+          points: ed.pts.map(p => `${p[0]},${p[1]}`).join(" "),
+          fill: "none",
+          stroke: "#94a3b8",
+          "stroke-width": "1.8",
+          "marker-end": "url(#inspBpmnArrow)"
+        }));
+        if (ed.name) {
+          const lx = ed.labelPos ? ed.labelPos.x : ed.pts[1][0];
+          const ly = ed.labelPos ? ed.labelPos.y + 10 : ed.pts[1][1] - 6;
+          const lt = elSvg("text", { x: lx, y: ly, fill: "#94a3b8", "font-size": "11", "font-weight": "600" });
+          lt.textContent = ed.name;
+          svg.appendChild(lt);
+        }
+      });
+
+      const wrapText = (text, maxChars) => {
+        const words = String(text || "").split(/\s+/);
+        const lines = [];
+        let cur = "";
+        words.forEach(w => {
+          if ((cur + " " + w).trim().length > maxChars && cur) {
+            lines.push(cur);
+            cur = w;
+          } else {
+            cur = (cur + " " + w).trim();
+          }
+        });
+        if (cur) lines.push(cur);
+        return lines.slice(0, 3);
+      };
+
+      shapes.forEach(s => {
+        const isFailed = failedIds.has(s.ref);
+        const isActive = !isFailed && activeIds.has(s.ref);
+        const isDone = !isFailed && !isActive && completedIds.has(s.ref);
+        const stroke = isFailed ? "#dc2626" : isActive ? "#f59e0b" : isDone ? "#16a34a" : "#64748b";
+        const fill = isFailed
+          ? "rgba(220,38,38,0.18)"
+          : isActive
+            ? "rgba(245,158,11,0.18)"
+            : isDone
+              ? "rgba(22,163,74,0.16)"
+              : "rgba(148,163,184,0.10)";
+        const cx = s.x + s.w / 2;
+        const cy = s.y + s.h / 2;
+        const g = elSvg("g", { "data-bpmn-id": s.ref });
+        if (s.node.kind === "startEvent" || s.node.kind === "endEvent") {
+          g.appendChild(elSvg("circle", {
+            cx, cy, r: Math.min(s.w, s.h) / 2,
+            fill, stroke,
+            "stroke-width": s.node.kind === "endEvent" ? "3.4" : "2"
+          }));
+          const t = elSvg("text", { x: cx, y: s.y + s.h + 15, "text-anchor": "middle", fill: "currentColor", "font-size": "10.5", "font-weight": "600" });
+          t.textContent = s.node.name;
+          g.appendChild(t);
+        } else if (s.node.kind === "exclusiveGateway") {
+          const pts = `${cx},${s.y} ${s.x + s.w},${cy} ${cx},${s.y + s.h} ${s.x},${cy}`;
+          g.appendChild(elSvg("polygon", { points: pts, fill, stroke, "stroke-width": "2" }));
+          const xTxt = elSvg("text", { x: cx, y: cy + 5, "text-anchor": "middle", fill: stroke, "font-size": "16", "font-weight": "800" });
+          xTxt.textContent = "×";
+          g.appendChild(xTxt);
+          const lbl = elSvg("text", { x: cx, y: s.y - 8, "text-anchor": "middle", fill: "currentColor", "font-size": "10.5", "font-weight": "600" });
+          lbl.textContent = s.node.name;
+          g.appendChild(lbl);
+        } else {
+          g.appendChild(elSvg("rect", {
+            x: s.x, y: s.y, width: s.w, height: s.h, rx: "9",
+            fill, stroke, "stroke-width": isActive ? "2.6" : "2"
+          }));
+          const badge = elSvg("text", { x: s.x + 8, y: s.y + 15, fill: stroke, "font-size": "9", "font-weight": "800" });
+          badge.textContent = s.node.kind === "userTask" ? "USER TASK" : "SERVICE";
+          g.appendChild(badge);
+          const lines = wrapText(s.node.name, Math.max(12, Math.floor(s.w / 7.5)));
+          const startY = cy + 4 - ((lines.length - 1) * 7);
+          lines.forEach((ln, idx) => {
+            const t = elSvg("text", { x: cx, y: startY + idx * 14, "text-anchor": "middle", fill: "currentColor", "font-size": "11.5", "font-weight": "700" });
+            t.textContent = ln;
+            g.appendChild(t);
+          });
+        }
+        svg.appendChild(g);
+      });
+
+      canvas.appendChild(svg);
+      box.hidden = false;
+    };
+
     const openInspectorDetail = (engId, instId) => {
       if (!currentAuthUser) return;
       setTab("inspector", { updateUrl: true, fromUser: true });
@@ -2780,6 +2997,12 @@ def render_live_js() -> str:
           const varsEl = $("inspectorDetailVars");
           const det = d.detail || d;
           if (wrap) wrap.hidden = false;
+          const pKey = det.definitionKey || det.processDefinitionKey || "";
+          const diagUrl = `/api/inspector/instances/${encodeURIComponent(engId)}/${encodeURIComponent(instId)}/diagram${pKey ? `?process_key=${encodeURIComponent(pKey)}` : ""}`;
+          fetch(diagUrl, { credentials: "same-origin", cache: "no-store" })
+            .then(r => (r.ok ? r.json() : null))
+            .then(dg => renderInspectorBpmnDiagram(dg, det))
+            .catch(() => renderInspectorBpmnDiagram(null, det));
           if (ttl) {
             const pName = det.definitionName || PROC_LABELS[det.definitionKey] || det.definitionKey || "Process Instance";
             ttl.textContent = `${pName} · ${instId}`;

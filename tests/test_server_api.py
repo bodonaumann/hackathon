@@ -2105,16 +2105,34 @@ def test_auth_profiles_speedup_clearing_tasks_and_inspector_flow() -> None:
                 assert comp.status_code == 200
                 assert (await op.get("/api/tasks")).json()["count"] == 0
 
-                # Process Inspector overview endpoint works cleanly
+                # Process Inspector overview + BPMN-DI diagram endpoint work cleanly
                 insp = await op.get("/api/inspector/overview")
                 assert insp.status_code == 200
                 assert "engines" in insp.json()
                 assert "instances" in insp.json()
 
+                diag_pm = await op.get(
+                    "/api/inspector/instances/hackathon-flowable/inst-1/diagram?process_key=portfolioMonitor"
+                )
+                assert diag_pm.status_code == 200
+                assert "BPMNDiagram_portfolioMonitor" in diag_pm.json()["xml"]
+
+                diag_clr = await op.get(
+                    "/api/inspector/instances/hackathon-flowable/inst-2/diagram?process_key=clearingExceptionReview"
+                )
+                assert diag_clr.status_code == 200
+                assert "BPMNDiagram_clearingExceptionReview" in diag_clr.json()["xml"]
+
                 # Logout clears session cookie
                 out = await op.post("/api/auth/logout")
                 assert out.status_code == 200
                 assert (await op.get("/api/auth/me")).json()["authenticated"] is False
+
+                # Anonymous diagram fetch rejected with 401
+                anon_diag = await op.get(
+                    "/api/inspector/instances/hackathon-flowable/inst-1/diagram"
+                )
+                assert anon_diag.status_code == 401
 
     asyncio.run(_run())
 
