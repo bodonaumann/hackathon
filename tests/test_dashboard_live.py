@@ -78,6 +78,24 @@ def test_live_tab_hidden_by_default_and_tabs_1_to_3_intact(rendered_html: str) -
     assert "Live Monitor" in rendered_html
     assert 'id="panel-live"' in rendered_html
 
+    # Tasks, Process Inspector, Presenter button, and operator findings MUST stay hidden until signed in
+    for gated_id in (
+        "tab-tasks",
+        "tab-inspector",
+        "liveLockBtn",
+        "liveKpiFraud",
+        "liveKpiHiddenCard",
+        "liveKpiStressCard",
+        "bpmnControlCard",
+        "liveAlertsWrap",
+        "clearingPipelineCard",
+    ):
+        el_match = re.search(rf'<[a-z]+[^>]*\bid="{gated_id}"[^>]*>', rendered_html)
+        assert el_match is not None, f"Missing gated element #{gated_id}"
+        assert re.search(r"\bhidden\b", el_match.group(0)) is not None, (
+            f"#{gated_id} must be hidden by default until signed in"
+        )
+
     # Live Monitor tab MUST appear first (before Overview, Customer Lookup, Technical Proof)
     pos_live = rendered_html.index('id="tab-live"')
     pos_overview = rendered_html.index('id="tab-overview"')

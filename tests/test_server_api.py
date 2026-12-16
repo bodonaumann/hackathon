@@ -1987,6 +1987,12 @@ def test_auth_profiles_speedup_clearing_tasks_and_inspector_flow() -> None:
         async with app.router.lifespan_context(app):
             transport = httpx.ASGITransport(app=app)
 
+            # 0. Anonymous caller is denied (401) on Tasks, Process Inspector, and Clearing status
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as anon:
+                assert (await anon.get("/api/tasks")).status_code == 401
+                assert (await anon.get("/api/inspector/overview")).status_code == 401
+                assert (await anon.get("/api/clearing/status")).status_code == 401
+
             # 1. Viewer login: can view/edit own profile, blocked (403) from presenter speedup & tasks
             async with httpx.AsyncClient(transport=transport, base_url="http://test") as viewer:
                 bad = await viewer.post(

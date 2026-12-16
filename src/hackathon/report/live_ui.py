@@ -402,7 +402,7 @@ def render_live_panel_html() -> str:
         <span class="shift-tag" id="liveScenarioTag">scenario: baseline</span>
         <span class="shift-tag mono" id="liveSimClockTag">sim: — (1x)</span>
       </div>
-      <button class="live-lock-btn" id="liveLockBtn" type="button" aria-expanded="false" title="Presenter Controls"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="3" y="7" width="10" height="7" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></svg><span id="liveLockBtnLabel">Presenter</span></button>
+      <button class="live-lock-btn" id="liveLockBtn" type="button" aria-expanded="false" title="Presenter Controls" data-auth-presenter="1" hidden><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="3" y="7" width="10" height="7" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></svg><span id="liveLockBtnLabel">Presenter</span></button>
     </div>
 
     <div class="presenter-bar" id="presenterBar" hidden>
@@ -454,7 +454,7 @@ def render_live_panel_html() -> str:
         <div class="val" id="liveKpiRate">0 txn/s</div>
         <div class="sub" id="liveKpiVolume">CHF 0 in window</div>
       </div>
-      <div class="kpi" id="liveKpiFraud" data-state="NORMAL">
+      <div class="kpi" id="liveKpiFraud" data-state="NORMAL" data-auth-required="1" hidden>
         <div class="label">Fraud Rate vs Baseline <span class="fraud-state-badge" id="liveKpiFraudBadge">NORMAL</span></div>
         <div class="val" id="liveKpiFraudRate">0.00%</div>
         <div class="sub" id="liveKpiFraudSub">1.0x baseline &middot; CUSUM OK &middot; CHF 0 at risk</div>
@@ -464,12 +464,12 @@ def render_live_panel_html() -> str:
         <div class="val" id="liveKpiJsd">0.000</div>
         <div class="sub" id="liveKpiMath">statement math: —</div>
       </div>
-      <div class="kpi warn">
+      <div class="kpi warn" id="liveKpiHiddenCard" data-auth-required="1" hidden>
         <div class="label">Hidden Risk Accounts</div>
         <div class="val" id="liveKpiHidden">0</div>
         <div class="sub">Full-Pay contract + stressed pay</div>
       </div>
-      <div class="kpi danger">
+      <div class="kpi danger" id="liveKpiStressCard" data-auth-required="1" hidden>
         <div class="label">Emerging Stress</div>
         <div class="val" id="liveKpiStress">0</div>
         <div class="sub" id="liveKpiAlerts">0 active alerts</div>
@@ -515,7 +515,7 @@ def render_live_panel_html() -> str:
     </section>
 
     <section class="grid-2">
-      <div class="card">
+      <div class="card" id="bpmnControlCard" data-auth-required="1" hidden>
         <div class="card-head">
           <div>
             <h2>Flowable BPMN 2.0 Control Plane (portfolioMonitor)</h2>
@@ -606,7 +606,7 @@ def render_live_panel_html() -> str:
           </div>
           <span class="shift-tag" id="liveTickerPauseBadge" style="display:none">Paused on hover</span>
         </div>
-        <div class="live-ticker-filters" id="liveTickerFilters" role="group" aria-label="Filter live transaction feed">
+        <div class="live-ticker-filters" id="liveTickerFilters" role="group" aria-label="Filter live transaction feed" data-auth-required="1" hidden>
           <button class="preset-btn ticker-filter-btn active" type="button" data-ticker-filter="all">All (0)</button>
           <button class="preset-btn ticker-filter-btn" type="button" data-ticker-filter="stress">Stress (0)</button>
           <button class="preset-btn ticker-filter-btn" type="button" data-ticker-filter="fraud">Fraud (0)</button>
@@ -614,14 +614,16 @@ def render_live_panel_html() -> str:
         <div class="live-feed-box" id="liveTickerList" style="margin-bottom:12px">
           <div class="live-empty">Waiting for live transaction stream...</div>
         </div>
-        <div class="hint" style="margin-bottom:6px">Active Alert Cases</div>
-        <div class="live-feed-box" id="liveAlertList">
-          <div class="live-empty">No active alerts.</div>
+        <div id="liveAlertsWrap" data-auth-required="1" hidden>
+          <div class="hint" style="margin-bottom:6px">Active Alert Cases</div>
+          <div class="live-feed-box" id="liveAlertList">
+            <div class="live-empty">No active alerts.</div>
+          </div>
         </div>
       </div>
     </section>
 
-    <section class="card" style="margin-top:16px">
+    <section class="card" id="clearingPipelineCard" data-auth-required="1" hidden style="margin-top:16px">
       <div class="card-head">
         <div>
           <h2>Authorized &rarr; Daily Clearing &rarr; Cleared Transactions Pipeline</h2>
@@ -828,6 +830,7 @@ def render_live_js() -> str:
   let fraudSurgeState = "NORMAL";
   let latestFraudSurge = null;
   let seriesBaselineFraudRate = null;
+  let currentAuthUser = null;
   let refreshClearingStatus = () => {};
   let refreshTasks = () => {};
   let seriesUclWarn = null;
@@ -985,7 +988,7 @@ def render_live_js() -> str:
     const chips = $("fraudSurgeChips");
     if (banner) {
       banner.setAttribute("data-state", st);
-      banner.hidden = (st === "NORMAL");
+      banner.hidden = (!currentAuthUser || st === "NORMAL");
     }
     if (headline && st !== "NORMAL") {
       const prefix = st === "SURGE" ? "FRAUD SURGE" : "ELEVATED FRAUD";
@@ -1016,7 +1019,7 @@ def render_live_js() -> str:
     // Cross-tab alert badge on #tab-live
     const tabBadge = $("liveTabSurgeBadge");
     if (tabBadge) {
-      tabBadge.hidden = (st === "NORMAL");
+      tabBadge.hidden = (!currentAuthUser || st === "NORMAL");
       tabBadge.setAttribute("data-state", st);
       tabBadge.textContent = st === "SURGE" ? "SURGE" : "ELEVATED";
     }
@@ -2487,7 +2490,6 @@ def render_live_js() -> str:
     }
 
     // Auth session, User Profile, Simulation Speedup, Daily Clearing, Tasks & Process Inspector
-    let currentAuthUser = null;
     let currentUserProfile = null;
     let currentTaskFilter = "all";
 
@@ -2504,23 +2506,53 @@ def render_live_js() -> str:
     };
 
     const syncAuthUi = () => {
+      const signedIn = Boolean(currentAuthUser);
+      const canPresent = Boolean(currentAuthUser && currentAuthUser.can_present);
       const btn = $("authUserBtn");
       const hint = $("livePresenterAuthHint");
       const openLoginBtn = $("liveOpenLoginBtn");
       if (btn) {
         btn.hidden = false;
-        btn.textContent = currentAuthUser
+        btn.textContent = signedIn
           ? `${(currentUserProfile && currentUserProfile.display_name) || currentAuthUser.username} (${currentAuthUser.role})`
           : "Sign In";
       }
+      // Tasks tab, Process Inspector tab, and all operator findings remain hidden until signed in
+      const tasksTab = $("tab-tasks");
+      const inspTab = $("tab-inspector");
+      if (tasksTab) tasksTab.hidden = !signedIn;
+      if (inspTab) inspTab.hidden = !signedIn;
+      document.querySelectorAll("[data-auth-required='1']").forEach(el => {
+        el.hidden = !signedIn;
+      });
+      if (lockBtn) lockBtn.hidden = !canPresent;
+      if (bar && !canPresent) {
+        bar.hidden = true;
+        if (lockBtn) lockBtn.setAttribute("aria-expanded", "false");
+      }
+      const banner = $("fraudSurgeBanner");
+      const tabBadge = $("liveTabSurgeBadge");
+      if (!signedIn) {
+        if (banner) banner.hidden = true;
+        if (tabBadge) tabBadge.hidden = true;
+        if ($("tasksListContainer")) $("tasksListContainer").textContent = "";
+        if ($("inspectorInstancesBody")) $("inspectorInstancesBody").textContent = "";
+        if ($("inspectorDetailWrap")) $("inspectorDetailWrap").hidden = true;
+        const activePanel = document.querySelector(".tab-panel.active");
+        if (activePanel && (activePanel.id === "panel-tasks" || activePanel.id === "panel-inspector")) {
+          setTab("live", { updateUrl: true, replaceUrl: true });
+        }
+      } else {
+        if (latestFraudSurge) applyFraudSurge(latestFraudSurge);
+      }
       if (hint) {
-        hint.textContent = currentAuthUser
-          ? (currentAuthUser.can_present
+        hint.textContent = signedIn
+          ? (canPresent
               ? `Signed in: ${currentAuthUser.username} (${currentAuthUser.role})`
               : `Signed in: ${currentAuthUser.username} (${currentAuthUser.role} — Operator+ needed)`)
-          : "Sign in as Operator/Admin (or token):";
+          : "Sign in as Operator/Admin:";
       }
-      if (openLoginBtn) openLoginBtn.textContent = currentAuthUser ? "Profile" : "Sign In";
+      if (openLoginBtn) openLoginBtn.textContent = signedIn ? "Profile" : "Sign In";
     };
 
     const openAuthModal = () => {
@@ -2571,11 +2603,21 @@ def render_live_js() -> str:
             currentUserProfile = null;
           }
           syncAuthUi();
+          if (currentAuthUser) {
+            refreshClearingStatus();
+            refreshTasks();
+            refreshInspector();
+            const reqTab = window.__requestedInitialTab;
+            if (reqTab === "tasks" || reqTab === "inspector") {
+              setTab(reqTab, { updateUrl: true, replaceUrl: true });
+            }
+          }
         })
         .catch(() => {});
     };
 
     refreshClearingStatus = () => {
+      if (!currentAuthUser) return;
       fetch("/api/clearing/status?limit=10", { credentials: "same-origin", cache: "no-store" })
         .then(r => (r.ok ? r.json() : null))
         .then(data => {
@@ -2644,6 +2686,7 @@ def render_live_js() -> str:
     };
 
     refreshTasks = () => {
+      if (!currentAuthUser) return;
       const qs = currentTaskFilter === "mine" ? "?mine=1" : (currentTaskFilter === "unassigned" ? "?unassigned=1" : "");
       fetch("/api/tasks" + qs, { credentials: "same-origin", cache: "no-store" })
         .then(r => (r.ok ? r.json() : null))
@@ -2761,6 +2804,7 @@ def render_live_js() -> str:
     };
 
     const refreshInspector = () => {
+      if (!currentAuthUser) return;
       fetch("/api/inspector/overview", { credentials: "same-origin", cache: "no-store" })
         .then(r => (r.ok ? r.json() : null))
         .then(data => {
@@ -2878,6 +2922,9 @@ def render_live_js() -> str:
             }
             syncAuthUi();
             closeAuthModal();
+            refreshClearingStatus();
+            refreshTasks();
+            refreshInspector();
             setCtrlStatus(`Signed in as ${currentAuthUser.username} (${currentAuthUser.role})`, false);
             syncWaveControls();
           })
@@ -2993,9 +3040,6 @@ def render_live_js() -> str:
     if ($("inspectorRefreshBtn")) $("inspectorRefreshBtn").addEventListener("click", refreshInspector);
 
     refreshAuthMe();
-    refreshClearingStatus();
-    refreshTasks();
-    refreshInspector();
     setInterval(refreshClearingStatus, 4000);
     setInterval(refreshTasks, 10000);
 
@@ -3157,7 +3201,8 @@ def render_live_js() -> str:
     if (liveEnabled) return;
     liveEnabled = true;
     hoistFraudSurgeBanner();
-    ["tab-live", "tab-tasks", "tab-inspector", "authUserBtn"].forEach(id => {
+    // Only unhide Live Monitor + Sign In button anonymously; Tasks, Inspector & operator findings unlock on login.
+    ["tab-live", "authUserBtn"].forEach(id => {
       const el = $(id);
       if (el) el.hidden = false;
     });
@@ -3169,8 +3214,6 @@ def render_live_js() -> str:
     const reqTab = window.__requestedInitialTab;
     if (!window.__userPickedTab && (!reqTab || reqTab === "live")) {
       setTab("live", { updateUrl: true, replaceUrl: true });
-    } else if (reqTab === "tasks" || reqTab === "inspector") {
-      setTab(reqTab, { updateUrl: true, replaceUrl: true });
     }
   }
 

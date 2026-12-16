@@ -695,7 +695,16 @@ def create_app(
         )
         return JSONResponse({"status": "ok", "profile": updated})
 
+    def _require_authenticated(request: Request) -> tuple[AuthUser | None, JSONResponse | None]:
+        user = _resolve_user(request)
+        if user is None:
+            return None, JSONResponse({"error": "authentication required"}, status_code=401)
+        return user, None
+
     async def clearing_status_endpoint(request: Request) -> JSONResponse:
+        _user, auth_err = _require_authenticated(request)
+        if auth_err is not None:
+            return auth_err
         lim = 15
         if "limit" in request.query_params:
             try:
@@ -746,10 +755,13 @@ def create_app(
         return JSONResponse({"status": "ok", **sim})
 
     async def tasks_list_endpoint(request: Request) -> JSONResponse:
+        user, auth_err = _require_authenticated(request)
+        if auth_err is not None:
+            return auth_err
+        assert user is not None
         mine = request.query_params.get("mine") in {"1", "true"}
         unassigned = request.query_params.get("unassigned") in {"1", "true"}
-        user = _resolve_user(request)
-        assignee = user.username if (mine and user is not None) else None
+        assignee = user.username if mine else None
         tasks = await rt.list_tasks(assignee=assignee, unassigned=unassigned, size=50)
         return JSONResponse(
             {
@@ -797,11 +809,17 @@ def create_app(
             return JSONResponse({"error": str(exc)}, status_code=exc.status_code or 502)
         return JSONResponse({"status": "ok", **res})
 
-    async def inspector_overview_endpoint(_request: Request) -> JSONResponse:
+    async def inspector_overview_endpoint(request: Request) -> JSONResponse:
+        _user, auth_err = _require_authenticated(request)
+        if auth_err is not None:
+            return auth_err
         overview = await rt.inspector_overview()
         return JSONResponse({**overview, "server_ts_ms": int(time.time() * 1000)})
 
     async def inspector_instance_endpoint(request: Request) -> JSONResponse:
+        _user, auth_err = _require_authenticated(request)
+        if auth_err is not None:
+            return auth_err
         engine_id = str(request.path_params.get("engine_id", "")).strip()
         instance_id = str(request.path_params.get("instance_id", "")).strip()
         if not engine_id or not instance_id:
