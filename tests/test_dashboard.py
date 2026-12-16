@@ -391,3 +391,160 @@ def test_dashboard_customer_view_and_multi_structure_drilldown(tmp_path: Path) -
     assert ds_sampled["portfolio"]["multi_account_customers"] == port["multi_account_customers"]
     assert ds_sampled["portfolio"]["multi_structure_customers"] == port["multi_structure_customers"]
 
+
+def test_swiss_hierarchy_private_haka_2ka_zuka_and_commercial_tla_kost(tmp_path: Path) -> None:
+    """Pin TLA -> HAKA/2.KA/ZUKA (PRIVATE) and TLA -> KOST (up to 4 levels) -> HAKA (COMMERCIAL)."""
+    ds_dir = tmp_path / "swiss_hier_ds"
+    generate_dataset(customers_n=20, months=12, end_ym="2026-11", seed=47, out_dir=ds_dir)
+
+    accts_p = ds_dir / "accounts.csv"
+    cards_p = ds_dir / "cards.csv"
+    accts_df = pd.read_csv(accts_p, dtype=str, keep_default_na=False)
+    cards_df = pd.read_csv(cards_p, dtype=str, keep_default_na=False)
+
+    # Account 0: PRIVATE with 1 HAKA (primary physical), 1 2.KA (virtual secondary), 1 ZUKA (partner)
+    priv_aid = accts_df.loc[0, "account_id"]
+    priv_cid = accts_df.loc[0, "customer_id"]
+    partner_cid = accts_df.loc[3, "customer_id"]
+    accts_df.loc[0, "segment_code"] = "PRIVATE"
+
+    # Account 1: COMMERCIAL with 3 cards across 2 branches (branch_proxy KOST) — ALL must be HAKA
+    com_aid = accts_df.loc[1, "account_id"]
+    com_cid = accts_df.loc[1, "customer_id"]
+    com_emp_cid = accts_df.loc[4, "customer_id"]
+    accts_df.loc[1, "segment_code"] = "COMMERCIAL"
+
+    # Account 2: COMMERCIAL with explicit 4-level KOST path (L1 TLA -> L2 -> L3 -> L4 -> HAKA)
+    com4_aid = accts_df.loc[2, "account_id"]
+    com4_cid = accts_df.loc[2, "customer_id"]
+    accts_df.loc[2, "segment_code"] = "COMMERCIAL"
+    cards_df["kost_path"] = ""
+
+    # Clean cards on priv_aid so it has 1 physical owner READY card, then add 2.KA + ZUKA
+    priv_cards = cards_df[cards_df["account_id"] == priv_aid].copy()
+    cards_df = cards_df[cards_df["account_id"] != priv_aid].copy()
+    haka_card = priv_cards[priv_cards["customer_id"] == priv_cid].iloc[0].copy()
+    haka_card["is_virtual"] = "0"
+    haka_card["card_status"] = "READY"
+
+    sec_card = haka_card.copy()
+    sec_card["card_id"] = "0C2KA00000000001"
+    sec_card["card_number_hash"] = "HASH_2KA_0001"
+    sec_card["pan"] = "4000000000010001"
+    sec_card["is_virtual"] = "1"
+    sec_card["card_status"] = "READY"
+    sec_card["customer_id"] = priv_cid
+
+    zuka_card = haka_card.copy()
+    zuka_card["card_id"] = "0CZUKA0000000002"
+    zuka_card["card_number_hash"] = "HASH_ZUKA_0002"
+    zuka_card["pan"] = "4000000000010002"
+    zuka_card["is_virtual"] = "0"
+    zuka_card["card_status"] = "READY"
+    zuka_card["customer_id"] = partner_cid
+
+    # Commercial account 1 cards: 2 branches (CHZH, CHGE), 1 owner + 1 employee + 1 virtual — ALL HAKA
+    com_cards = cards_df[cards_df["account_id"] == com_aid].copy()
+    cards_df = cards_df[cards_df["account_id"] != com_aid].copy()
+    c1_a = com_cards.iloc[0].copy()
+    c1_a["customer_id"] = com_cid
+    c1_a["branch_code"] = "CHZH"
+    c1_a["is_virtual"] = "0"
+    c1_a["card_status"] = "READY"
+
+    c1_b = c1_a.copy()
+    c1_b["card_id"] = "0CCOMHAKA0000003"
+    c1_b["card_number_hash"] = "HASH_COM_0003"
+    c1_b["pan"] = "4000000000010003"
+    c1_b["customer_id"] = com_emp_cid
+    c1_b["branch_code"] = "CHGE"
+    c1_b["is_virtual"] = "0"
+
+    c1_c = c1_a.copy()
+    c1_c["card_id"] = "0CCOMHAKA0000004"
+    c1_c["card_number_hash"] = "HASH_COM_0004"
+    c1_c["pan"] = "4000000000010004"
+    c1_c["customer_id"] = com_cid
+    c1_c["branch_code"] = "CHZH"
+    c1_c["is_virtual"] = "1"
+
+    # Commercial account 2 explicit 4-level KOST path (L1 TLA -> L2 EMEA -> L3 CH -> L4 TREASURY)
+    cards_df.loc[cards_df["account_id"] == com4_aid, "kost_path"] = "EMEA/CH/TREASURY"
+
+    cards_df = pd.concat(
+        [cards_df, pd.DataFrame([haka_card, sec_card, zuka_card, c1_a, c1_b, c1_c])],
+        ignore_index=True,
+    )
+    accts_df.to_csv(accts_p, index=False)
+    cards_df.to_csv(cards_p, index=False)
+
+    bundle = load_dataset(ds_dir)
+    result = CustomerClassifier(seed=47).fit_predict(bundle)
+    html = render_dashboard_html(datasets={"swiss": (bundle, result)})
+    ds = _extract_embedded_data(html)["datasets"]["swiss"]
+
+    # Portfolio hierarchy counts
+    port = ds["portfolio"]
+    assert port["private_tla_count"] >= 1
+    assert port["commercial_tla_count"] >= 2
+    assert port["haka_count"] >= 5
+    assert port["second_card_count"] >= 1
+    assert port["zuka_count"] >= 1
+    assert port["kost_count"] >= 3
+
+    cust_by_id = {c["cid"]: c for c in ds["customers"]}
+
+    # 1. PRIVATE structure: TLA -> HAKA (1), 2.KA (1), ZUKA (1)
+    ps = next(s for s in cust_by_id[priv_cid]["structures"] if s["aid"] == priv_aid)
+    assert ps["struct_type"] == "PRIVATE"
+    assert ps["tla_id"] == priv_aid
+    assert ps["hierarchy_depth"] == 2
+    assert ps["card_counts"] == {"HAKA": 1, "2.KA": 1, "ZUKA": 1}
+    p_roles = {card["id"]: card["card_type"] for card in ps["cards"]}
+    assert p_roles[haka_card["card_id"]] == "HAKA"
+    assert p_roles["0C2KA00000000001"] == "2.KA"
+    assert p_roles["0CZUKA0000000002"] == "ZUKA"
+
+    # 2. COMMERCIAL structure (branch proxy): TLA -> KOST (CHZH, CHGE) -> ALL cards HAKA
+    cs = next(s for s in cust_by_id[com_cid]["structures"] if s["aid"] == com_aid)
+    assert cs["struct_type"] == "COMMERCIAL"
+    assert cs["tla_id"] == com_aid
+    assert cs["kost_source"] == "branch_proxy"
+    assert cs["max_levels"] == 4
+    assert cs["hierarchy_depth"] == 2  # L1 TLA -> L2 KOST (2 branches)
+    assert cs["card_counts"] == {"HAKA": 3, "2.KA": 0, "ZUKA": 0}
+    assert all(card["card_type"] == "HAKA" for card in cs["cards"])
+    kost_names = {node["code"] for node in cs["kost_tree"]}
+    assert kost_names == {"CHZH", "CHGE"}
+
+    # 3. COMMERCIAL 4-level explicit hierarchy: L1 TLA -> L2 EMEA -> L3 CH -> L4 TREASURY -> HAKA
+    cs4 = next(s for s in cust_by_id[com4_cid]["structures"] if s["aid"] == com4_aid)
+    assert cs4["struct_type"] == "COMMERCIAL"
+    assert cs4["kost_source"] == "explicit"
+    assert cs4["hierarchy_depth"] == 4
+    assert all(card["card_type"] == "HAKA" for card in cs4["cards"])
+    l2 = cs4["kost_tree"][0]
+    assert l2["level"] == 2 and l2["code"] == "EMEA"
+    l3 = l2["children"][0]
+    assert l3["level"] == 3 and l3["code"] == "CH"
+    l4 = l3["children"][0]
+    assert l4["level"] == 4 and l4["code"] == "TREASURY"
+    assert len(l4["cards"]) >= 1
+
+    # 4. Account-level summary also exposes hierarchy counts & type for Account View
+    acct_by_id = {a["id"]: a for a in ds["accounts"]}
+    assert acct_by_id[priv_aid]["struct_type"] == "PRIVATE"
+    assert acct_by_id[priv_aid]["card_counts"] == {"HAKA": 1, "2.KA": 1, "ZUKA": 1}
+    assert acct_by_id[com_aid]["struct_type"] == "COMMERCIAL"
+    assert acct_by_id[com_aid]["card_counts"] == {"HAKA": 3, "2.KA": 0, "ZUKA": 0}
+    assert acct_by_id[com_aid]["kost_n"] == 2
+
+    # 5. UI contains hierarchy filter and labels
+    assert 'id="fStructType"' in html
+    assert "HAKA" in html
+    assert "2.KA" in html
+    assert "ZUKA" in html
+    assert "KOST" in html
+    assert "TLA" in html
+
+

@@ -301,6 +301,80 @@ def _fmt_dt(dt_val: Any, raw_val: Any) -> str:
     return "" if s.lower() in {"nan", "nat", "none"} else s
 
 
+_CARD_STATUS_RANK: dict[str, int] = {"READY": 0, "CLOSED": 1, "BLOCKED": 2}
+_VALID_CARD_TYPES: frozenset[str] = frozenset({"HAKA", "2.KA", "ZUKA"})
+
+
+def _extract_kost_levels(row: Any, fallback_row: Any | None = None) -> list[str]:
+    """Extract up to 3 explicit KOST sub-levels (L2..L4 under L1 TLA) if optional columns exist."""
+    for src in (row, fallback_row):
+        if src is None:
+            continue
+        raw_path = str(getattr(src, "kost_path", "") or "").strip()
+        if raw_path:
+            parts = [p.strip() for p in raw_path.replace(">", "/").replace("|", "/").split("/") if p.strip()]
+            if parts:
+                return parts[:3]
+        lvls = [
+            str(getattr(src, col, "") or "").strip()
+            for col in ("kost_l2", "kost_l3", "kost_l4")
+        ]
+        lvls = [x for x in lvls if x]
+        if lvls:
+            return lvls[:3]
+        for col in ("cost_center_code", "cost_center", "kost_code"):
+            single = str(getattr(src, col, "") or "").strip()
+            if single:
+                return [single]
+    return []
+
+
+def _build_kost_tree(
+    cards: list[dict[str, Any]],
+    source: str,
+) -> tuple[list[dict[str, Any]], int, int]:
+    """Build nested Commercial KOST tree (L2..L4 under L1 TLA) -> (nodes, max_depth, total_kost_nodes)."""
+    root: dict[str, Any] = {"children": {}, "cards": []}
+    for card in cards:
+        lvls: list[str] = card.get("_kost_lvls") or [card.get("branch") or "MAIN"]
+        node = root
+        for code in lvls[:3]:
+            node = node["children"].setdefault(code, {"code": code, "children": {}, "cards": []})
+        node["cards"].append(card)
+
+    total_nodes = 0
+    max_level = 1
+
+    def _convert(children_map: dict[str, Any], level: int) -> list[dict[str, Any]]:
+        nonlocal total_nodes, max_level
+        out: list[dict[str, Any]] = []
+        for code in sorted(children_map):
+            raw = children_map[code]
+            total_nodes += 1
+            max_level = max(max_level, level)
+            sub_children = _convert(raw["children"], level + 1)
+            leaf_cards = raw["cards"]
+            card_ids = [c["id"] for c in leaf_cards]
+            sub_cnt = sum(ch["card_count"] for ch in sub_children) + len(leaf_cards)
+            sub_spend = round(
+                sum(ch["spend"] for ch in sub_children) + sum(float(c["spend"]) for c in leaf_cards),
+                2,
+            )
+            out.append({
+                "level": level,
+                "code": code,
+                "source": source,
+                "card_count": sub_cnt,
+                "spend": sub_spend,
+                "children": sub_children,
+                "cards": card_ids,
+            })
+        return out
+
+    tree = _convert(root["children"], 2)
+    return tree, max_level, total_nodes
+
+
 def _build_customer_structures(
     bundle: DatasetBundle,
     preds: pd.DataFrame,
@@ -368,11 +442,20 @@ def _build_customer_structures(
                 if has_bal_chf
                 else getattr(row, "current_balance_amt", 0.0)
             )
+            tla_id = (
+                str(getattr(row, "tla_id", "") or "").strip()
+                or str(getattr(row, "parent_account_id", "") or "").strip()
+                or aid
+            )
+            seg_raw = str(getattr(row, "segment_code", "") or "").strip()
+            struct_type = "COMMERCIAL" if seg_raw.upper() == "COMMERCIAL" else "PRIVATE"
             acct_meta[aid] = {
                 "aid": aid,
+                "tla_id": tla_id,
+                "struct_type": struct_type,
                 "cid": cid,
                 "atype": str(getattr(row, "account_type_code", "") or "").strip(),
-                "seg": str(getattr(row, "segment_code", "") or "").strip(),
+                "seg": seg_raw,
                 "fp": str(getattr(row, "fixed_payment_code", "") or "").strip(),
                 "inst": str(getattr(row, "institution_code", "") or "").strip(),
                 "dd": _is_truthy(getattr(row, "direct_debit_flag", False)),
@@ -386,6 +469,7 @@ def _build_customer_structures(
                 "bal": round(bal, 2),
                 "limit": round(_safe_float(getattr(row, "credit_limit_amt", 0.0)), 0),
                 "cash_limit": round(_safe_float(getattr(row, "cash_limit_amt", 0.0)), 0),
+                "_acct_kost_lvls": _extract_kost_levels(row),
             }
             if cid:
                 owned_by_cust.setdefault(cid, []).append(aid)
@@ -420,20 +504,36 @@ def _build_customer_structures(
                 }
             chash = str(getattr(row, "card_number_hash", "") or "").strip()
             c_spend, c_txns = card_spend_map.get(chash, (0.0, 0))
+            explicit_ct = (
+                str(getattr(row, "card_type_code", "") or "").strip().upper()
+                or str(getattr(row, "card_hierarchy_type", "") or "").strip().upper()
+            )
+            explicit_kost = _extract_kost_levels(row)
+            c_branch = str(getattr(row, "branch_code", "") or "").strip()
+            c_issue = _fmt_dt(
+                getattr(row, "issue_date_dt", None) if hasattr(row, "issue_date_dt") else None,
+                getattr(row, "issue_date", ""),
+            )
             card_rec = {
                 "id": str(getattr(row, "card_id", "") or "").strip(),
                 "aid": aid,
                 "cid": cid,
                 "holder": holder_name or cid,
                 "role": role,
+                "card_type": explicit_ct if explicit_ct in _VALID_CARD_TYPES else "",
                 "prod": str(getattr(row, "product", "") or "").strip(),
                 "org": str(getattr(row, "card_organization_code", "") or "").strip(),
+                "style": str(getattr(row, "plastic_style_code", "") or "").strip(),
+                "plastic_st": str(getattr(row, "plastic_status_code", "") or "").strip(),
+                "branch": c_branch,
                 "status": str(getattr(row, "card_status", "") or "").strip(),
                 "virt": _is_truthy(getattr(row, "is_virtual", False)),
                 "limit": round(_safe_float(getattr(row, "spending_limit_amt", 0.0)), 0),
                 "avail": round(_safe_float(getattr(row, "available_amt", 0.0)), 0),
                 "spend": c_spend,
                 "txns": c_txns,
+                "_issue": c_issue,
+                "_explicit_kost": explicit_kost,
             }
             if aid:
                 cards_by_acct.setdefault(aid, []).append(card_rec)
@@ -446,6 +546,86 @@ def _build_customer_structures(
                     if aid not in seen:
                         seen.add(aid)
                         cohold_accts_by_cust.setdefault(cid, []).append(aid)
+
+    # 4b. Derive Swiss hierarchy per account:
+    #     PRIVATE:    TLA -> HAKA (main owner card), 2.KA (secondary owner cards), ZUKA (partner cards)
+    #     COMMERCIAL: TLA -> KOST (up to 4 levels; explicit KOST cols or branch_code proxy) -> HAKA (all cards)
+    acct_hier: dict[str, dict[str, Any]] = {}
+    tot_haka = 0
+    tot_2ka = 0
+    tot_zuka = 0
+    tot_kost = 0
+    kost_explicit_accts = 0
+    priv_tla_cnt = 0
+    com_tla_cnt = 0
+
+    for aid, m in acct_meta.items():
+        stype = m["struct_type"]
+        acards = cards_by_acct.get(aid, [])
+        if stype == "COMMERCIAL":
+            com_tla_cnt += 1
+            acct_exp_kost = m.get("_acct_kost_lvls") or []
+            has_explicit_kost = bool(acct_exp_kost) or any(bool(c.get("_explicit_kost")) for c in acards)
+            kost_source = "explicit" if has_explicit_kost else "branch_proxy"
+            if has_explicit_kost:
+                kost_explicit_accts += 1
+            for card in acards:
+                if card["card_type"] not in _VALID_CARD_TYPES:
+                    card["card_type"] = "HAKA"
+                lvls = card.get("_explicit_kost") or acct_exp_kost or [card.get("branch") or "MAIN"]
+                card["_kost_lvls"] = lvls[:3]
+                card["kost_path"] = " / ".join(lvls[:3])
+            kost_tree, h_depth, kost_n = _build_kost_tree(acards, kost_source) if acards else ([], 1, 0)
+            max_levels = 4
+            tot_kost += kost_n
+        else:
+            priv_tla_cnt += 1
+            kost_source = "none"
+            kost_tree = []
+            kost_n = 0
+            h_depth = 2 if acards else 1
+            max_levels = 2
+            owner_cards = [c for c in acards if c["role"] == "OWNER"]
+            # Pick deterministic main card (HAKA): physical > virtual, READY > CLOSED > BLOCKED, earliest issue
+            owner_sorted = sorted(
+                owner_cards,
+                key=lambda c: (
+                    1 if c["virt"] else 0,
+                    _CARD_STATUS_RANK.get(c["status"], 3),
+                    c.get("_issue") or "9999-99-99",
+                    c["id"],
+                ),
+            )
+            haka_id = owner_sorted[0]["id"] if owner_sorted else ""
+            for card in acards:
+                card["kost_path"] = ""
+                if card["card_type"] in _VALID_CARD_TYPES:
+                    continue
+                if card["role"] != "OWNER":
+                    card["card_type"] = "ZUKA"
+                elif card["id"] == haka_id:
+                    card["card_type"] = "HAKA"
+                else:
+                    card["card_type"] = "2.KA"
+
+        c_counts = {
+            "HAKA": sum(1 for c in acards if c["card_type"] == "HAKA"),
+            "2.KA": sum(1 for c in acards if c["card_type"] == "2.KA"),
+            "ZUKA": sum(1 for c in acards if c["card_type"] == "ZUKA"),
+        }
+        tot_haka += c_counts["HAKA"]
+        tot_2ka += c_counts["2.KA"]
+        tot_zuka += c_counts["ZUKA"]
+        acct_hier[aid] = {
+            "struct_type": stype,
+            "tla_id": m["tla_id"],
+            "hierarchy_depth": h_depth,
+            "max_levels": max_levels,
+            "kost_source": kost_source,
+            "kost_n": kost_n,
+            "kost_tree": kost_tree,
+            "card_counts": c_counts,
+        }
 
     # 5. Exact portfolio-wide customer & structure metrics (never distorted by sampling)
     all_cids = set(cust_info.keys()) | set(owned_by_cust.keys()) | set(cards_by_cust.keys())
@@ -478,6 +658,13 @@ def _build_customer_structures(
         "multi_card_accounts": sum(1 for aids in cards_by_acct.values() if len(aids) > 1),
         "shared_accounts": sum(1 for hs in holders_by_acct.values() if len(hs) > 1),
         "total_cards": len(bundle.cards),
+        "private_tla_count": priv_tla_cnt,
+        "commercial_tla_count": com_tla_cnt,
+        "haka_count": tot_haka,
+        "second_card_count": tot_2ka,
+        "zuka_count": tot_zuka,
+        "kost_count": tot_kost,
+        "kost_explicit_accounts": kost_explicit_accts,
     }
 
     # 6. Per-account enrichment map for accounts_list
@@ -487,6 +674,7 @@ def _build_customer_structures(
         c_linked = len(owned_by_cust.get(cid, [])) + len(cohold_accts_by_cust.get(cid, [])) if cid else 0
         c_cards = len(cards_by_acct.get(aid, []))
         c_holders = len(holders_by_acct.get(aid, set()))
+        ah = acct_hier[aid]
         acct_link_meta[aid] = {
             "cid": cid,
             "cname": cust_info.get(cid, {}).get("name", cid),
@@ -496,6 +684,12 @@ def _build_customer_structures(
             "holders_n": c_holders,
             "cust_accts_n": c_linked,
             "multi_struct": bool(c_linked > 1 or c_cards > 1 or c_holders > 1),
+            "struct_type": ah["struct_type"],
+            "tla_id": ah["tla_id"],
+            "hierarchy_depth": ah["hierarchy_depth"],
+            "card_counts": ah["card_counts"],
+            "kost_n": ah["kost_n"],
+            "kost_source": ah["kost_source"],
         }
 
     # 7. Customer drill-down records for all customers linked to sampled accounts
@@ -575,9 +769,10 @@ def _build_customer_structures(
 
         for aid, rel in linked_pairs:
             m = acct_meta.get(aid, {})
+            ah = acct_hier.get(aid, {})
             ps = _acct_pred_summary(aid)
             acards = [
-                {k: v for k, v in card.items() if k != "aid"}
+                {k: v for k, v in card.items() if k != "aid" and not k.startswith("_")}
                 for card in cards_by_acct.get(aid, [])
             ]
             all_cards_in_structs.extend(acards)
@@ -592,6 +787,14 @@ def _build_customer_structures(
             owner_cid = m.get("cid", "")
             structures.append({
                 "aid": aid,
+                "tla_id": ah.get("tla_id", aid),
+                "struct_type": ah.get("struct_type", "PRIVATE"),
+                "hierarchy_depth": ah.get("hierarchy_depth", 2),
+                "max_levels": ah.get("max_levels", 2),
+                "kost_source": ah.get("kost_source", "none"),
+                "kost_n": ah.get("kost_n", 0),
+                "kost_tree": ah.get("kost_tree", []),
+                "card_counts": ah.get("card_counts", {"HAKA": 0, "2.KA": 0, "ZUKA": 0}),
                 "rel": rel,
                 "owner_cid": owner_cid,
                 "owner_name": cust_info.get(owner_cid, {}).get("name", owner_cid),
@@ -683,13 +886,27 @@ def _build_customer_structures(
         has_coholders = coholders_n > 0 or cohold_n > 0
         multi_struct = multi_acct or multi_card or has_coholders
 
+        cust_card_counts = {
+            "HAKA": sum(s["card_counts"]["HAKA"] for s in structures),
+            "2.KA": sum(s["card_counts"]["2.KA"] for s in structures),
+            "ZUKA": sum(s["card_counts"]["ZUKA"] for s in structures),
+        }
+        cust_kost_n = sum(s["kost_n"] for s in structures)
+        cust_struct_types = sorted({s["struct_type"] for s in structures})
+
         struct_tags: list[str] = []
         if acct_n > 1:
             struct_tags.append(f"{acct_n} Accounts")
+        if "COMMERCIAL" in cust_struct_types:
+            struct_tags.append(f"Commercial TLA · {cust_kost_n} KOST" if cust_kost_n > 0 else "Commercial TLA")
         if owned_n > 0 and cohold_n > 0:
             struct_tags.append("Owner + Co-Holder")
         elif owned_n == 0 and cohold_n > 0:
             struct_tags.append("Co-Holder Only")
+        if cust_card_counts["2.KA"] > 0:
+            struct_tags.append(f"{cust_card_counts['2.KA']}× 2.KA")
+        if cust_card_counts["ZUKA"] > 0:
+            struct_tags.append(f"{cust_card_counts['ZUKA']}× ZUKA")
         if struct_cards_n > 1:
             struct_tags.append(f"{struct_cards_n} Cards")
         if has_phys and has_virt:
@@ -730,6 +947,9 @@ def _build_customer_structures(
             "multi_card": multi_card,
             "has_coholders": has_coholders,
             "multi_struct": multi_struct,
+            "struct_types": cust_struct_types,
+            "card_counts": cust_card_counts,
+            "kost_n": cust_kost_n,
             "struct_tags": struct_tags,
             "spend": tot_spend,
             "limit": tot_limit,
@@ -858,6 +1078,12 @@ def _serialize_dataset(
             "holders_n": lm.get("holders_n", 0),
             "cust_accts_n": lm.get("cust_accts_n", 1),
             "multi_struct": lm.get("multi_struct", False),
+            "struct_type": lm.get("struct_type", "PRIVATE"),
+            "tla_id": lm.get("tla_id", aid_s),
+            "hierarchy_depth": lm.get("hierarchy_depth", 2),
+            "card_counts": lm.get("card_counts", {"HAKA": 0, "2.KA": 0, "ZUKA": 0}),
+            "kost_n": lm.get("kost_n", 0),
+            "kost_source": lm.get("kost_source", "none"),
             "seg6": str(row["customer_segment"]),
             "seg6_c": round(float(row["segment_conf"]), 3),
             "sec6": str(row["secondary_segments"]),
@@ -1410,6 +1636,52 @@ tr.drill-row.is-active td { background: rgba(56,189,248,.12); }
 .struct-cards-table table { font-size: 11.5px; }
 .struct-cards-table th, .struct-cards-table td { padding: 5px 8px; }
 
+.hier-summary-bar {
+  display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; justify-content: space-between;
+  background: var(--stat-bg); border: 1px solid var(--border); border-radius: 9px;
+  padding: 8px 12px; margin-bottom: 12px; font-size: 11.5px; color: var(--muted);
+}
+.hier-summary-group { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.htag {
+  display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; border-radius: 999px;
+  font-size: 10.5px; font-weight: 800; letter-spacing: .02em; white-space: nowrap;
+}
+.htag-tla { background: rgba(56,189,248,.18); color: var(--accent); border: 1px solid rgba(56,189,248,.5); }
+.htag-kost { background: rgba(251,191,36,.16); color: var(--warn); border: 1px solid rgba(251,191,36,.5); }
+.htag-haka { background: var(--ok-bg); color: var(--ok); border: 1px solid var(--ok-border); }
+.htag-2ka { background: rgba(45,212,191,.16); color: #2dd4bf; border: 1px solid rgba(45,212,191,.48); }
+[data-theme="light"] .htag-2ka { color: #0f766e; background: rgba(13,148,136,.12); }
+.htag-zuka { background: rgba(196,181,253,.16); color: #c4b5fd; border: 1px solid rgba(196,181,253,.5); }
+[data-theme="light"] .htag-zuka { color: #6d28d9; background: rgba(124,58,237,.11); border-color: rgba(124,58,237,.4); }
+
+.st-kost-wrap {
+  margin-left: 16px; padding-left: 14px; border-left: 2px solid rgba(251,191,36,.45);
+  margin-top: 8px; display: flex; flex-direction: column; gap: 8px;
+}
+.st-kost-node {
+  position: relative; background: var(--surface2); border: 1px solid var(--border);
+  border-left: 3px solid var(--warn); border-radius: 8px; padding: 7px 10px;
+}
+.st-kost-node::before {
+  content: ""; position: absolute; left: -14px; top: 14px; width: 12px; height: 2px;
+  background: rgba(251,191,36,.5);
+}
+.st-kost-head {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: 6px; font-size: 11.5px; margin-bottom: 4px;
+}
+.st-priv-groups {
+  margin-left: 14px; padding-left: 14px; border-left: 2px solid var(--border);
+  margin-top: 8px; display: flex; flex-direction: column; gap: 7px;
+}
+.st-priv-group { position: relative; }
+.st-priv-group::before {
+  content: ""; position: absolute; left: -14px; top: 12px; width: 12px; height: 2px;
+  background: var(--border);
+}
+.st-priv-group-head { display: flex; align-items: center; gap: 6px; margin-bottom: 5px; font-size: 11px; color: var(--muted); }
+.st-level-note { font-size: 11px; color: var(--muted); font-style: italic; }
+
 @media (max-width: 768px) {
   header { position: static; padding: 12px 14px; }
   .subbar { padding: 10px 14px; }
@@ -1536,7 +1808,7 @@ __LIVE_CSS__
       <div class="cd-kpis" id="cdKpis"></div>
       <div class="struct-tree-wrap">
         <div class="struct-tree-title">
-          <span>Customer &rarr; Account Structures &rarr; Cards &amp; Co-Holders Hierarchy</span>
+          <span>Swiss Card Hierarchy: TLA &rarr; KOST (Commercial, up to 4 levels) &rarr; HAKA / 2.KA / ZUKA</span>
           <span id="cdTreeNote" style="font-weight:500;text-transform:none;letter-spacing:0;color:var(--muted)"></span>
         </div>
         <div id="customerStructTree"></div>
@@ -1585,8 +1857,17 @@ __LIVE_CSS__
         <button class="preset-btn" data-preset="upgrade">Min-Pay Paying Full</button>
         <button class="preset-btn" data-preset="outlier">Unusual Activity</button>
       </div>
+      <div class="hier-summary-bar" id="hierarchySummaryBar"></div>
       <div class="filter-bar">
-        <input id="searchInput" type="search" placeholder="Search customer, name, account, card, branch, or reason..." />
+        <input id="searchInput" type="search" placeholder="Search customer, name, TLA/account, KOST, HAKA/2.KA/ZUKA, card, branch..." />
+        <select id="fStructType">
+          <option value="">All Hierarchies (Private &amp; Commercial)</option>
+          <option value="PRIVATE">Private (TLA &rarr; HAKA / 2.KA / ZUKA)</option>
+          <option value="COMMERCIAL">Commercial (TLA &rarr; KOST &rarr; HAKA)</option>
+          <option value="HAS_2KA">Has 2.KA (Secondary Cards)</option>
+          <option value="HAS_ZUKA">Has ZUKA (Partner Cards)</option>
+          <option value="MULTI_KOST">Multi-KOST Commercial (&ge;2 KOST)</option>
+        </select>
         <select id="fSeg6"><option value="">All Customer Segments</option></select>
         <select id="fPay"><option value="">All Payment Types</option></select>
         <select id="fSp"><option value="">All Spending Habits</option></select>
@@ -1922,6 +2203,7 @@ function applyFilter(patch, {jumpToCustomers = true} = {}) {
   if ("sp" in patch) document.getElementById("fSp").value = patch.sp || "";
   if ("tr" in patch) document.getElementById("fTr").value = patch.tr || "";
   if ("fp" in patch) document.getElementById("fFp").value = patch.fp || "";
+  if ("st" in patch) document.getElementById("fStructType").value = patch.st || "";
   if ("out" in patch) document.getElementById("fOut").checked = !!patch.out;
   if ("watch" in patch) document.getElementById("fWatch").checked = !!patch.watch;
   if ("hidden" in patch) document.getElementById("fHidden").checked = !!patch.hidden;
@@ -1950,7 +2232,7 @@ window.applyFilter = applyFilter;
 
 function clearFilters() {
   selectedAccountId = null;
-  applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", out:false, watch:false, hidden:false, multi:false, q:""}, {jumpToCustomers:false});
+  applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", st:"", out:false, watch:false, hidden:false, multi:false, q:""}, {jumpToCustomers:false});
   if (activeTab === "technical") renderPCA();
 }
 
@@ -1960,17 +2242,18 @@ function syncPresetButtons() {
   const fs = document.getElementById("fSp").value;
   const ft = document.getElementById("fTr").value;
   const fc = document.getElementById("fFp").value;
+  const fst = document.getElementById("fStructType").value;
   const fo = document.getElementById("fOut").checked;
   const fw = document.getElementById("fWatch").checked;
   const fh = document.getElementById("fHidden").checked;
   const fm = document.getElementById("fMulti").checked;
   let active = "";
-  if (!f6 && !fp && !fs && !ft && !fc && !fo && !fw && !fh && !fm) active = "all";
-  else if (fm && !f6 && !fp && !fs && !ft && !fc && !fo && !fw && !fh) active = "multi";
-  else if (fw && !f6 && !fp && !fs && !ft && !fc && !fo && !fh && !fm) active = "watch";
-  else if (fh && !f6 && !fp && !fs && !ft && !fc && !fo && !fw && !fm) active = "hidden";
-  else if (fc === "MINP" && fp === "TRANSACTOR" && !f6 && !fs && !ft && !fo && !fw && !fh && !fm) active = "upgrade";
-  else if (fo && !f6 && !fp && !fs && !ft && !fc && !fw && !fh && !fm) active = "outlier";
+  if (!f6 && !fp && !fs && !ft && !fc && !fst && !fo && !fw && !fh && !fm) active = "all";
+  else if (fm && !f6 && !fp && !fs && !ft && !fc && !fst && !fo && !fw && !fh) active = "multi";
+  else if (fw && !f6 && !fp && !fs && !ft && !fc && !fst && !fo && !fh && !fm) active = "watch";
+  else if (fh && !f6 && !fp && !fs && !ft && !fc && !fst && !fo && !fw && !fm) active = "hidden";
+  else if (fc === "MINP" && fp === "TRANSACTOR" && !f6 && !fs && !ft && !fst && !fo && !fw && !fh && !fm) active = "upgrade";
+  else if (fo && !f6 && !fp && !fs && !ft && !fc && !fst && !fw && !fh && !fm) active = "outlier";
   document.querySelectorAll("#presetRow .preset-btn").forEach(b => b.classList.toggle("active", b.dataset.preset === active));
 }
 
@@ -2041,12 +2324,12 @@ function initControls() {
   document.querySelectorAll("#presetRow .preset-btn").forEach(btn => {
     btn.onclick = () => {
       const p = btn.dataset.preset;
-      if (p === "all") applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", out:false, watch:false, hidden:false, multi:false, q:""}, {jumpToCustomers:false});
-      else if (p === "multi") applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", out:false, watch:false, hidden:false, multi:true}, {jumpToCustomers:false});
-      else if (p === "watch") applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", out:false, watch:true, hidden:false, multi:false}, {jumpToCustomers:false});
-      else if (p === "hidden") applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", out:false, watch:false, hidden:true, multi:false}, {jumpToCustomers:false});
-      else if (p === "upgrade") applyFilter({seg6:"", pay:"TRANSACTOR", sp:"", tr:"", fp:"MINP", out:false, watch:false, hidden:false, multi:false}, {jumpToCustomers:false});
-      else if (p === "outlier") applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", out:true, watch:false, hidden:false, multi:false}, {jumpToCustomers:false});
+      if (p === "all") applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", st:"", out:false, watch:false, hidden:false, multi:false, q:""}, {jumpToCustomers:false});
+      else if (p === "multi") applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", st:"", out:false, watch:false, hidden:false, multi:true}, {jumpToCustomers:false});
+      else if (p === "watch") applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", st:"", out:false, watch:true, hidden:false, multi:false}, {jumpToCustomers:false});
+      else if (p === "hidden") applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", st:"", out:false, watch:false, hidden:true, multi:false}, {jumpToCustomers:false});
+      else if (p === "upgrade") applyFilter({seg6:"", pay:"TRANSACTOR", sp:"", tr:"", fp:"MINP", st:"", out:false, watch:false, hidden:false, multi:false}, {jumpToCustomers:false});
+      else if (p === "outlier") applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", st:"", out:true, watch:false, hidden:false, multi:false}, {jumpToCustomers:false});
     };
   });
 
@@ -2060,6 +2343,7 @@ function initControls() {
   fillSel("fSp", DATA.axes.spend_persona);
   fillSel("fTr", DATA.axes.trajectory_class);
   document.getElementById("fFp").onchange = () => { currentPage = 1; syncPresetButtons(); renderExplorer(); };
+  document.getElementById("fStructType").onchange = () => { currentPage = 1; syncPresetButtons(); renderExplorer(); };
   document.getElementById("searchInput").oninput = () => { currentPage = 1; renderExplorer(); };
 
   document.getElementById("exportCsvBtn").onclick = exportFilteredCsv;
@@ -2470,6 +2754,89 @@ function renderProfiles() {
   });
 }
 
+function cardTypeBadge(ct) {
+  const t = String(ct || "HAKA").toUpperCase();
+  if (t === "2.KA") return `<span class="htag htag-2ka" title="2.KA · Zweitkarte (Secondary card for same account owner)">2.KA</span>`;
+  if (t === "ZUKA") return `<span class="htag htag-zuka" title="ZUKA · Zusatzkarte (Partner card for co-cardholder)">ZUKA</span>`;
+  return `<span class="htag htag-haka" title="HAKA · Hauptkarte (Main card)">HAKA</span>`;
+}
+
+function renderCardLeafHtml(card, selfCid, aid) {
+  const isSelf = card.cid === selfCid;
+  const stCls = card.status === "READY" ? "owner" : (card.status === "BLOCKED" ? "danger" : "warn");
+  const holderEl = isSelf
+    ? `<strong>${esc(card.holder)} (this customer)</strong>`
+    : `<button type="button" class="drill-link" data-jump-cid="${esc(card.cid)}" data-jump-aid="${esc(aid)}" title="Open co-holder customer view">${esc(card.holder)}</button>`;
+  const styleTag = card.style === "COMG" ? `<span class="htag htag-kost" title="Commercial plastic style COMG">COMG</span>` : "";
+  const replTag = card.plastic_st === "CANI" ? `<span class="struct-tag warn" title="Canceled / replaced plastic (CANI)">CANI</span>` : "";
+  return `<div class="st-card-leaf ${isSelf ? "is-self" : ""}">
+    ${cardTypeBadge(card.card_type)}
+    <span class="mono">${esc(card.id)}</span>
+    <span class="struct-tag">${esc(card.prod)}${card.org ? " · " + esc(card.org) : ""}</span>
+    ${styleTag}
+    <span class="struct-tag ${card.virt ? "virt" : ""}">${card.virt ? "Virtual" : "Physical"}</span>
+    <span class="struct-tag ${stCls}">${esc(card.status)}</span>
+    ${replTag}
+    <span>${holderEl}</span>
+    <span style="color:var(--muted)">${fmtChf(card.spend)} (${card.txns} txns)</span>
+  </div>`;
+}
+
+function renderKostNodesHtml(nodes, cardById, selfCid, aid) {
+  if (!nodes || !nodes.length) return "";
+  return `<div class="st-kost-wrap">${nodes.map(node => {
+    const srcLbl = node.source === "explicit" ? "KOST" : "KOST · branch proxy";
+    const leafCards = (node.cards || []).map(cid => cardById.get(cid)).filter(Boolean);
+    const cardsHtml = leafCards.length
+      ? `<div class="st-cards-row">${leafCards.map(c => renderCardLeafHtml(c, selfCid, aid)).join("")}</div>`
+      : "";
+    const childrenHtml = (node.children && node.children.length)
+      ? renderKostNodesHtml(node.children, cardById, selfCid, aid)
+      : "";
+    return `<div class="st-kost-node">
+      <div class="st-kost-head">
+        <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px">
+          <span class="htag htag-kost">L${Number(node.level)} &middot; ${esc(srcLbl)}</span>
+          <strong class="mono">${esc(node.code)}</strong>
+        </div>
+        <span style="color:var(--muted);font-variant-numeric:tabular-nums">${node.card_count} HAKA &middot; ${fmtChf(node.spend)}</span>
+      </div>
+      ${childrenHtml}
+      ${cardsHtml}
+    </div>`;
+  }).join("")}</div>`;
+}
+
+function renderPrivateCardGroupsHtml(cards, selfCid, aid) {
+  if (!cards || !cards.length) return `<div class="st-cards-row"><span class="struct-tag">No cards linked</span></div>`;
+  const groups = [
+    ["HAKA", "Main Card (Hauptkarte)", cards.filter(x => (x.card_type || "HAKA") === "HAKA")],
+    ["2.KA", "Secondary Cards (Zweitkarte)", cards.filter(x => x.card_type === "2.KA")],
+    ["ZUKA", "Partner Cards (Zusatzkarte)", cards.filter(x => x.card_type === "ZUKA")],
+  ].filter(g => g[2].length > 0);
+  return `<div class="st-priv-groups">${groups.map(([code, title, list]) => `
+    <div class="st-priv-group">
+      <div class="st-priv-group-head">${cardTypeBadge(code)} <span>L2 &middot; ${esc(title)} (${list.length})</span></div>
+      <div class="st-cards-row">${list.map(card => renderCardLeafHtml(card, selfCid, aid)).join("")}</div>
+    </div>`).join("")}</div>`;
+}
+
+function renderHierarchyPills(structType, cardCounts, kostN, depth) {
+  const cc = cardCounts || { HAKA: 0, "2.KA": 0, ZUKA: 0 };
+  const pills = [];
+  if (structType === "COMMERCIAL") {
+    pills.push(`<span class="htag htag-tla" title="Commercial Top-Level Account (up to 4 hierarchy levels)">TLA &middot; COM</span>`);
+    if ((kostN || 0) > 0) pills.push(`<span class="htag htag-kost" title="Cost centers (L2–L4)">${kostN} KOST${depth > 2 ? ` (L${depth})` : ""}</span>`);
+    if ((cc.HAKA || 0) > 0) pills.push(`<span class="htag htag-haka">${cc.HAKA} HAKA</span>`);
+  } else {
+    pills.push(`<span class="htag htag-tla" title="Private Top-Level Account">TLA &middot; PRIV</span>`);
+    if ((cc.HAKA || 0) > 0) pills.push(`<span class="htag htag-haka">${cc.HAKA} HAKA</span>`);
+    if ((cc["2.KA"] || 0) > 0) pills.push(`<span class="htag htag-2ka">${cc["2.KA"]} 2.KA</span>`);
+    if ((cc.ZUKA || 0) > 0) pills.push(`<span class="htag htag-zuka">${cc.ZUKA} ZUKA</span>`);
+  }
+  return pills.join("");
+}
+
 function closeCustomerDrilldown() {
   activeCustomerId = null;
   highlightAccountId = null;
@@ -2533,11 +2900,15 @@ function renderCustomerDetail() {
       <div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:4px">${segBadges} ${badge(c.pay)} ${badge(c.tr)}</div>
     </div>`;
 
-  document.getElementById("cdTreeNote").textContent = c.multi_struct
-    ? `Multiple structures detected (${c.acct_n} acct · ${c.struct_cards_n} cards${c.coholders_n > 0 ? ` · ${c.coholders_n + 1} holders` : ""}) — click any co-holder to pivot`
-    : "Single account & single card structure";
-
   const structs = c.structures || [];
+  const hasCom = structs.some(s => s.struct_type === "COMMERCIAL");
+  const hasProxyKost = structs.some(s => s.struct_type === "COMMERCIAL" && s.kost_source === "branch_proxy");
+  document.getElementById("cdTreeNote").textContent = hasCom
+    ? (hasProxyKost
+      ? "Commercial supports up to 4 levels (L1 TLA → L2–L4 KOST → HAKA); branch_code used as L2 KOST proxy where explicit KOST columns are absent"
+      : "Commercial multi-level hierarchy (L1 TLA → L2–L4 KOST → HAKA) — click any holder to pivot")
+    : "Private hierarchy: L1 TLA → HAKA (Main) · 2.KA (Secondary) · ZUKA (Partner) — click any partner to pivot";
+
   const treeHtml = `
     <div class="st-root">
       <span>Customer: ${esc(c.name)}</span>
@@ -2547,38 +2918,33 @@ function renderCustomerDetail() {
     <div class="st-branches">
       ${structs.map((s, idx) => {
         const isHi = highlightAccountId && highlightAccountId === s.aid;
+        const isCom = s.struct_type === "COMMERCIAL";
         const relTag = s.rel === "OWNER"
           ? `<span class="struct-tag owner">Owner</span>`
           : `<span class="struct-tag coholder">Co-Holder (Owner: <button type="button" class="drill-link" data-jump-cid="${esc(s.owner_cid)}" data-jump-aid="${esc(s.aid)}">${esc(s.owner_name)}</button>)</span>`;
-        const cardsHtml = (s.cards || []).map(card => {
-          const isSelf = card.cid === c.cid;
-          const stCls = card.status === "READY" ? "owner" : (card.status === "BLOCKED" ? "danger" : "warn");
-          const holderEl = isSelf
-            ? `<strong>${esc(card.holder)} (this customer)</strong>`
-            : `<button type="button" class="drill-link" data-jump-cid="${esc(card.cid)}" data-jump-aid="${esc(s.aid)}" title="Open co-holder customer view">${esc(card.holder)}</button>`;
-          return `<div class="st-card-leaf ${isSelf ? "is-self" : ""}">
-            <span class="mono">${esc(card.id)}</span>
-            <span class="struct-tag">${esc(card.prod)}${card.org ? " · " + esc(card.org) : ""}</span>
-            <span class="struct-tag ${card.virt ? "virt" : ""}">${card.virt ? "Virtual" : "Physical"}</span>
-            <span class="struct-tag ${stCls}">${esc(card.status)}</span>
-            <span>${holderEl}</span>
-            <span style="color:var(--muted)">${fmtChf(card.spend)} (${card.txns} txns)</span>
-          </div>`;
-        }).join("");
+        const cardById = new Map((s.cards || []).map(card => [card.id, card]));
+        const innerTreeHtml = isCom
+          ? renderKostNodesHtml(s.kost_tree || [], cardById, c.cid, s.aid)
+          : renderPrivateCardGroupsHtml(s.cards || [], c.cid, s.aid);
+        const depthTag = isCom
+          ? `<span class="struct-tag warn" title="Commercial hierarchy supports up to 4 levels (L1 TLA -> L2..L4 KOST -> HAKA)">${s.hierarchy_depth}/${s.max_levels || 4} levels${s.kost_source === "branch_proxy" ? " · branch proxy" : ""}</span>`
+          : `<span class="struct-tag">2 levels</span>`;
         return `<div class="st-branch">
           <div class="st-acct-node ${isHi ? "is-highlight" : ""}">
             <div class="st-acct-head">
               <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px">
-                <strong>Structure #${idx + 1}:</strong>
-                <span class="mono" style="color:var(--accent);font-weight:700">${esc(s.aid)}</span>
+                <span class="htag htag-tla">L1 &middot; TLA #${idx + 1}</span>
+                <span class="mono" style="color:var(--accent);font-weight:700">${esc(s.tla_id || s.aid)}</span>
+                ${s.tla_id && s.tla_id !== s.aid ? `<span class="mono" style="color:var(--muted)">(acct ${esc(s.aid)})</span>` : ""}
+                <span class="struct-tag ${isCom ? "warn" : "multi"}">${isCom ? "COMMERCIAL" : "PRIVATE"}</span>
+                ${depthTag}
                 ${relTag}
-                ${s.seg ? `<span class="struct-tag">${esc(s.seg)}</span>` : ""}
                 ${s.fp ? `<span class="struct-tag">${s.fp === "FULL" ? "Full-Pay" : "Min-Pay"}</span>` : ""}
                 ${s.atype ? `<span class="struct-tag">Type ${esc(s.atype)}</span>` : ""}
               </div>
               <div style="display:flex;flex-wrap:wrap;gap:4px">${badge(s.seg6, s.seg6_c)} ${badge(s.pay, s.pay_c)} ${badge(s.tr, s.tr_c)}</div>
             </div>
-            <div class="st-cards-row">${cardsHtml || `<span class="struct-tag">No cards linked</span>`}</div>
+            ${innerTreeHtml || `<div class="st-cards-row"><span class="struct-tag">No cards linked</span></div>`}
           </div>
         </div>`;
       }).join("")}
@@ -2589,8 +2955,9 @@ function renderCustomerDetail() {
   const listEl = document.getElementById("customerStructuresList");
   listEl.innerHTML = structs.map((s, idx) => {
     const isHi = highlightAccountId && highlightAccountId === s.aid;
+    const isCom = s.struct_type === "COMMERCIAL";
     const flags = [];
-    if (s.seg) flags.push(`<span class="struct-tag">${esc(s.seg)}</span>`);
+    flags.push(renderHierarchyPills(s.struct_type, s.card_counts, s.kost_n, s.hierarchy_depth));
     if (s.fp) flags.push(`<span class="struct-tag">${s.fp === "FULL" ? "Full-Pay Contract" : "Min-Pay Contract"}</span>`);
     if (s.atype) flags.push(`<span class="struct-tag">Account Type ${esc(s.atype)}</span>`);
     if (s.inst) flags.push(`<span class="struct-tag">Inst ${esc(s.inst)}</span>`);
@@ -2601,7 +2968,7 @@ function renderCustomerDetail() {
     if (s.open_date) flags.push(`<span class="struct-tag">Opened ${esc(s.open_date)}</span>`);
 
     const ownerNote = s.rel === "OWNER"
-      ? `<span class="struct-tag owner">Owned Account</span>`
+      ? `<span class="struct-tag owner">Owned TLA</span>`
       : `<span class="struct-tag coholder">Co-Cardholder · Owner: <button type="button" class="drill-link" data-jump-cid="${esc(s.owner_cid)}" data-jump-aid="${esc(s.aid)}">${esc(s.owner_name)}</button></span>`;
 
     const cardRows = (s.cards || []).map(card => {
@@ -2610,12 +2977,18 @@ function renderCustomerDetail() {
       const holderCell = isSelf
         ? `<strong>${esc(card.holder)}</strong> <span class="struct-tag multi">This Customer</span>`
         : `<button type="button" class="drill-link" data-jump-cid="${esc(card.cid)}" data-jump-aid="${esc(s.aid)}">${esc(card.holder)}</button> <span class="mono" style="color:var(--muted)">${esc(card.cid)}</span>`;
+      const kostCell = isCom
+        ? `<span class="htag htag-kost">${esc(card.kost_path || card.branch || "MAIN")}</span>${s.kost_source === "branch_proxy" ? ' <span class="st-level-note">(branch)</span>' : ""}`
+        : `<span class="mono" style="color:var(--muted)">${esc(card.branch || "—")}</span>`;
+      const styleNote = card.style === "COMG" ? ` <span class="htag htag-kost">COMG</span>` : "";
+      const replNote = card.plastic_st === "CANI" ? ` <span class="struct-tag warn">CANI</span>` : "";
       return `<tr>
+        <td>${cardTypeBadge(card.card_type)}</td>
         <td class="mono">${esc(card.id)}</td>
-        <td>${esc(card.prod)}${card.org ? " · " + esc(card.org) : ""}</td>
+        <td>${kostCell}</td>
+        <td>${esc(card.prod)}${card.org ? " · " + esc(card.org) : ""}${styleNote}</td>
         <td><span class="struct-tag ${card.virt ? "virt" : ""}">${card.virt ? "Virtual" : "Physical"}</span></td>
-        <td><span class="struct-tag ${stCls}">${esc(card.status)}</span></td>
-        <td><span class="struct-tag ${card.role === "OWNER" ? "owner" : "coholder"}">${card.role === "OWNER" ? "Owner" : "Co-Holder"}</span></td>
+        <td><span class="struct-tag ${stCls}">${esc(card.status)}</span>${replNote}</td>
         <td>${holderCell}</td>
         <td class="num">${fmtChf(card.limit)}</td>
         <td class="num">${fmtChf(card.avail)}</td>
@@ -2626,7 +2999,7 @@ function renderCustomerDetail() {
     return `<div class="struct-card ${isHi ? "is-highlight" : ""}" style="border-left-color:${colOf(s.seg6)}">
       <div class="struct-card-head">
         <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px">
-          <strong>Account Structure #${idx + 1}</strong>
+          <span class="htag htag-tla">L1 &middot; TLA #${idx + 1}</span>
           <span class="mono" style="color:var(--accent);font-weight:700">${esc(s.aid)}</span>
           ${ownerNote}
           ${s.out ? '<span class="pill" style="background:#f43f5e22;color:var(--danger)">Unusual</span>' : ""}
@@ -2646,18 +3019,19 @@ function renderCustomerDetail() {
         <table>
           <thead>
             <tr>
+              <th>Card Type</th>
               <th>Card ID</th>
+              <th>${isCom ? "KOST Level" : "Branch"}</th>
               <th>Product &amp; Network</th>
               <th>Form</th>
               <th>Status</th>
-              <th>Role</th>
               <th>Cardholder</th>
               <th class="num">Card Limit</th>
               <th class="num">Available</th>
               <th class="num">Total Spend (Txns)</th>
             </tr>
           </thead>
-          <tbody>${cardRows || `<tr><td colspan="9" style="color:var(--muted)">No cards attached to this account.</td></tr>`}</tbody>
+          <tbody>${cardRows || `<tr><td colspan="10" style="color:var(--muted)">No cards attached to this account.</td></tr>`}</tbody>
         </table>
       </div>
     </div>`;
@@ -2719,17 +3093,54 @@ window.openCustomerByAccount = openCustomerByAccount;
 
 function renderExplorer() {
   const ds = DATA.datasets[currentDs];
+  const p = ds.portfolio || {};
+  const hierBar = document.getElementById("hierarchySummaryBar");
+  if (hierBar) {
+    const privTla = p.private_tla_count || 0;
+    const comTla = p.commercial_tla_count || 0;
+    const hakaN = p.haka_count || 0;
+    const secN = p.second_card_count || 0;
+    const zukaN = p.zuka_count || 0;
+    const kostN = p.kost_count || 0;
+    const kostNote = (p.kost_explicit_accounts || 0) > 0
+      ? "explicit KOST levels"
+      : "KOST inferred via branch_code proxy (up to 4 levels supported)";
+    hierBar.innerHTML = `
+      <div class="hier-summary-group">
+        <span class="htag htag-tla">TLA</span>
+        <span><strong>${privTla.toLocaleString()}</strong> Private (&rarr; <span class="htag htag-haka">HAKA</span> <span class="htag htag-2ka">${secN} 2.KA</span> <span class="htag htag-zuka">${zukaN} ZUKA</span>)</span>
+        <span>&middot;</span>
+        <span><strong>${comTla.toLocaleString()}</strong> Commercial (&rarr; <span class="htag htag-kost">${kostN} KOST</span> &rarr; all <span class="htag htag-haka">HAKA</span>)</span>
+      </div>
+      <div class="hier-summary-group">
+        <span>Total: <strong>${hakaN.toLocaleString()} HAKA</strong></span>
+        ${comTla > 0 ? `<span class="st-level-note">${esc(kostNote)}</span>` : ""}
+      </div>`;
+  }
+
   const q = document.getElementById("searchInput").value.trim().toLowerCase();
   const f6 = document.getElementById("fSeg6").value;
   const fp = document.getElementById("fPay").value;
   const fs = document.getElementById("fSp").value;
   const ft = document.getElementById("fTr").value;
   const fcon = document.getElementById("fFp").value;
+  const fst = document.getElementById("fStructType").value;
   const fo = document.getElementById("fOut").checked;
   const fw = document.getElementById("fWatch").checked;
   const fh = document.getElementById("fHidden").checked;
   const fm = document.getElementById("fMulti").checked;
   const isCustView = explorerView === "customers" && Array.isArray(ds.customers) && ds.customers.length > 0;
+
+  const matchStructFilter = (stTypes, cardCounts, kostN) => {
+    if (!fst) return true;
+    const cc = cardCounts || { HAKA: 0, "2.KA": 0, ZUKA: 0 };
+    if (fst === "PRIVATE") return stTypes.includes("PRIVATE");
+    if (fst === "COMMERCIAL") return stTypes.includes("COMMERCIAL");
+    if (fst === "HAS_2KA") return (cc["2.KA"] || 0) > 0;
+    if (fst === "HAS_ZUKA") return (cc.ZUKA || 0) > 0;
+    if (fst === "MULTI_KOST") return stTypes.includes("COMMERCIAL") && (kostN || 0) >= 2;
+    return true;
+  };
 
   let filtered = [];
   if (isCustView) {
@@ -2740,6 +3151,7 @@ function renderExplorer() {
       const matchSp = !fs || c.sp === fs || structs.some(s => s.sp === fs);
       const matchTr = !ft || c.tr === ft || structs.some(s => s.tr === ft);
       const matchFp = !fcon || (c.fp_codes || []).includes(fcon);
+      const matchSt = matchStructFilter(c.struct_types || [], c.card_counts, c.kost_n);
       const matchOut = !fo || c.out;
       const matchWatch = !fw || c.watch;
       const matchHidden = !fh || c.hidden;
@@ -2753,13 +3165,17 @@ function renderExplorer() {
         (c.struct_tags || []).some(t => t.toLowerCase().includes(q)) ||
         structs.some(s =>
           s.aid.toLowerCase().includes(q) ||
+          (s.tla_id || "").toLowerCase().includes(q) ||
+          (s.struct_type || "").toLowerCase().includes(q) ||
           (s.cards || []).some(card =>
             card.id.toLowerCase().includes(q) ||
+            (card.card_type || "").toLowerCase().includes(q) ||
+            (card.kost_path || "").toLowerCase().includes(q) ||
             (card.holder || "").toLowerCase().includes(q) ||
             (card.prod || "").toLowerCase().includes(q)
           )
         );
-      return matchSeg6 && matchPay && matchSp && matchTr && matchFp && matchOut && matchWatch && matchHidden && matchMulti && matchQ;
+      return matchSeg6 && matchPay && matchSp && matchTr && matchFp && matchSt && matchOut && matchWatch && matchHidden && matchMulti && matchQ;
     });
   } else {
     filtered = ds.accounts.filter(a =>
@@ -2768,11 +3184,12 @@ function renderExplorer() {
       (!fs || a.sp === fs) &&
       (!ft || a.tr === ft) &&
       (!fcon || a.fp === fcon) &&
+      matchStructFilter([a.struct_type || "PRIVATE"], a.card_counts, a.kost_n) &&
       (!fo || a.out) &&
       (!fw || isWatch(a)) &&
       (!fh || isHiddenRisk(a)) &&
       (!fm || a.multi_struct) &&
-      (!q || a.id.toLowerCase().includes(q) || (a.cid || "").toLowerCase().includes(q) || (a.cname || "").toLowerCase().includes(q) || lbl(a.seg6).toLowerCase().includes(q) || (a.why || "").toLowerCase().includes(q) || a.drv.toLowerCase().includes(q))
+      (!q || a.id.toLowerCase().includes(q) || (a.tla_id || "").toLowerCase().includes(q) || (a.struct_type || "").toLowerCase().includes(q) || (a.cid || "").toLowerCase().includes(q) || (a.cname || "").toLowerCase().includes(q) || lbl(a.seg6).toLowerCase().includes(q) || (a.why || "").toLowerCase().includes(q) || a.drv.toLowerCase().includes(q))
     );
   }
   lastFiltered = filtered;
@@ -2806,7 +3223,15 @@ function renderExplorer() {
     sBanner.style.display = "none";
   }
 
+  const stLabels = {
+    PRIVATE: "Private (TLA → HAKA/2.KA/ZUKA)",
+    COMMERCIAL: "Commercial (TLA → KOST → HAKA)",
+    HAS_2KA: "Has 2.KA",
+    HAS_ZUKA: "Has ZUKA",
+    MULTI_KOST: "Multi-KOST Commercial",
+  };
   const chips = [];
+  if (fst) chips.push(["Hierarchy: " + (stLabels[fst] || fst), {st:""}]);
   if (f6) chips.push(["Segment: " + lbl(f6), {seg6:""}]);
   if (fp) chips.push(["Pay: " + lbl(fp), {pay:""}]);
   if (fs) chips.push(["Spend: " + lbl(fs), {sp:""}]);
@@ -2831,7 +3256,7 @@ function renderExplorer() {
   if (isCustView) {
     headEl.innerHTML = `<tr>
       <th>Customer</th>
-      <th class="sortable" data-sort="structs">Structures &#8597;</th>
+      <th class="sortable" data-sort="structs">Hierarchy &amp; Structures &#8597;</th>
       <th>Customer Segment(s)</th>
       <th>How They Pay</th>
       <th>Trend</th>
@@ -2842,8 +3267,8 @@ function renderExplorer() {
     </tr>`;
   } else {
     headEl.innerHTML = `<tr>
-      <th>Account &amp; Owner</th>
-      <th>Structure</th>
+      <th>TLA Account &amp; Owner</th>
+      <th>Hierarchy</th>
       <th>Customer Segment</th>
       <th>How They Pay</th>
       <th>How They Spend</th>
@@ -2866,9 +3291,18 @@ function renderExplorer() {
   const bodyEl = document.getElementById("explorerBody");
   if (isCustView) {
     bodyEl.innerHTML = shown.map(c => {
-      const tagsHtml = (c.struct_tags && c.struct_tags.length)
-        ? c.struct_tags.slice(0, 4).map(t => `<span class="${structTagClass(t)}">${esc(t)}</span>`).join("")
-        : `<span class="struct-tag">1 Acct · 1 Card</span>`;
+      const stTypes = c.struct_types || ["PRIVATE"];
+      const primaryType = stTypes.includes("COMMERCIAL") && !stTypes.includes("PRIVATE") ? "COMMERCIAL" : "PRIVATE";
+      const hierPills = stTypes.length > 1
+        ? `<span class="htag htag-tla">${c.acct_n} TLAs · PRIV+COM</span>` +
+          ((c.kost_n || 0) > 0 ? `<span class="htag htag-kost">${c.kost_n} KOST</span>` : "") +
+          ((c.card_counts && c.card_counts.HAKA) ? `<span class="htag htag-haka">${c.card_counts.HAKA} HAKA</span>` : "") +
+          ((c.card_counts && c.card_counts["2.KA"]) ? `<span class="htag htag-2ka">${c.card_counts["2.KA"]} 2.KA</span>` : "") +
+          ((c.card_counts && c.card_counts.ZUKA) ? `<span class="htag htag-zuka">${c.card_counts.ZUKA} ZUKA</span>` : "")
+        : renderHierarchyPills(primaryType, c.card_counts, c.kost_n, Math.max(...(c.structures || []).map(s => s.hierarchy_depth || 2), 2));
+      const extraTags = [];
+      if (c.acct_n > 1 && stTypes.length === 1) extraTags.push(`<span class="struct-tag multi">${c.acct_n} TLAs</span>`);
+      if (c.has_virtual) extraTags.push(`<span class="struct-tag virt">Virtual</span>`);
       const extraSegs = (c.all_seg6 || []).slice(1).map(s => `<span class="sec-tag">+ ${esc(lbl(s))}</span>`).join(" ");
       const roleNote = c.owned_n === 0 && c.cohold_n > 0
         ? `<span class="struct-tag coholder">Co-Holder</span>`
@@ -2878,14 +3312,14 @@ function renderExplorer() {
           <div class="cust-cell-name">${esc(c.name)} ${c.out ? '<span class="pill" style="background:#f43f5e22;color:var(--danger)">Unusual</span>' : ""}</div>
           <div class="cust-cell-sub"><span class="mono">${esc(c.cid)}</span>${c.branch ? `<span>· ${esc(c.branch)}</span>` : ""} ${roleNote}</div>
         </td>
-        <td><div class="struct-tags">${tagsHtml}</div></td>
+        <td><div class="struct-tags">${hierPills}${extraTags.join("")}</div></td>
         <td>${badge(c.seg6, c.seg6_c)}${extraSegs ? `<div>${extraSegs}</div>` : ""}</td>
         <td>${badge(c.pay, c.pay_c)}</td>
         <td>${badge(c.tr, c.tr_c)}</td>
         <td class="num">${fmtChf(c.spend)}</td>
         <td class="num">${fmtChf(c.limit)}</td>
         <td class="num mono" title="Peak Limit Used / Min Bill Paid / Max Late Cycles">${((c.util||0)*100).toFixed(0)}% · ${((c.payr||0)*100).toFixed(0)}% · ${((c.late||0)*100).toFixed(0)}%</td>
-        <td><button type="button" class="drill-link" data-open-cid="${esc(c.cid)}">Inspect &rarr;</button></td>
+        <td><button type="button" class="drill-link" data-open-cid="${esc(c.cid)}">Tree &rarr;</button></td>
       </tr>`;
     }).join("");
     bodyEl.querySelectorAll("tr.drill-row").forEach(tr => {
@@ -2898,17 +3332,14 @@ function renderExplorer() {
       const secHtml = a.sec6
         ? `<div><span class="sec-tag" title="Secondary affinity">+ ${esc(a.sec6.split(", ").map(lbl).join(" · "))}</span></div>`
         : "";
-      const stPills = [];
-      if ((a.cust_accts_n || 1) > 1) stPills.push(`<span class="struct-tag multi">${a.cust_accts_n} Accts</span>`);
-      if ((a.cards_n || 0) > 1) stPills.push(`<span class="struct-tag multi">${a.cards_n} Cards</span>`);
-      if ((a.holders_n || 1) > 1) stPills.push(`<span class="struct-tag coholder">${a.holders_n} Holders</span>`);
-      if (!stPills.length) stPills.push(`<span class="struct-tag">1 Card</span>`);
+      const hierPills = renderHierarchyPills(a.struct_type || "PRIVATE", a.card_counts, a.kost_n, a.hierarchy_depth || 2);
+      const multiAcctPill = (a.cust_accts_n || 1) > 1 ? `<span class="struct-tag multi">${a.cust_accts_n} TLAs</span>` : "";
       return `<tr class="drill-row ${highlightAccountId === a.id ? "is-active" : ""}" data-cid="${esc(a.cid || "")}" data-aid="${esc(a.id)}" tabindex="0">
         <td>
           <div class="mono" style="font-weight:700">${esc(a.id)} ${a.out ? '<span class="pill" style="background:#f43f5e22;color:var(--danger)">Unusual</span>' : ''}</div>
           ${a.cid ? `<div class="cust-cell-sub"><button type="button" class="drill-link" data-open-cid="${esc(a.cid)}" data-open-aid="${esc(a.id)}">${esc(a.cname || a.cid)}</button></div>` : ""}
         </td>
-        <td><div class="struct-tags">${stPills.join("")}</div></td>
+        <td><div class="struct-tags">${hierPills}${multiAcctPill}</div></td>
         <td>${badge(a.seg6, a.seg6_c)}${secHtml}</td>
         <td>${badge(a.pay, a.pay_c)}</td>
         <td>${badge(a.sp, a.sp_c)}</td>
@@ -2943,16 +3374,18 @@ function exportFilteredCsv() {
   };
   let lines = [];
   if (isCustView) {
-    const cols = ["customer_id","customer_name","branch_code","language_code","owned_accounts","coholder_accounts","total_linked_accounts","own_cards","total_structure_cards","coholders","multi_structure","structure_tags","primary_segment","all_segments","worst_payment_class","spend_persona","worst_trajectory_class","monthly_spend_chf","credit_limit_chf","current_balance_chf","peak_utilization","min_pay_ratio","max_late_rate","plain_reason"];
+    const cols = ["customer_id","customer_name","branch_code","language_code","structure_types","owned_accounts","coholder_accounts","total_linked_accounts","kost_count","haka_count","second_card_count","zuka_count","own_cards","total_structure_cards","coholders","multi_structure","structure_tags","primary_segment","all_segments","worst_payment_class","spend_persona","worst_trajectory_class","monthly_spend_chf","credit_limit_chf","current_balance_chf","peak_utilization","min_pay_ratio","max_late_rate","plain_reason"];
     lines = [cols.join(",")];
     lastFiltered.forEach(c => {
-      lines.push([c.cid,c.name,c.branch,c.lang,c.owned_n,c.cohold_n,c.acct_n,c.own_cards_n,c.struct_cards_n,c.coholders_n,c.multi_struct,(c.struct_tags||[]).join("; "),c.seg6,(c.all_seg6||[]).join("; "),c.pay,c.sp,c.tr,c.spend,c.limit,c.bal,c.util,c.payr,c.late,c.why||""].map(escCsv).join(","));
+      const cc = c.card_counts || {};
+      lines.push([c.cid,c.name,c.branch,c.lang,(c.struct_types||[]).join("; "),c.owned_n,c.cohold_n,c.acct_n,c.kost_n||0,cc.HAKA||0,cc["2.KA"]||0,cc.ZUKA||0,c.own_cards_n,c.struct_cards_n,c.coholders_n,c.multi_struct,(c.struct_tags||[]).join("; "),c.seg6,(c.all_seg6||[]).join("; "),c.pay,c.sp,c.tr,c.spend,c.limit,c.bal,c.util,c.payr,c.late,c.why||""].map(escCsv).join(","));
     });
   } else {
-    const cols = ["account_id","customer_id","customer_name","account_type_code","cards_count","holders_count","customer_linked_accounts","multi_structure","customer_segment","segment_conf","secondary_segments","payment_class","payment_conf","spend_persona","spend_conf","trajectory_class","trajectory_conf","is_outlier","mean_cycle_spend_chf","credit_limit_chf","current_balance_chf","median_utilization","median_pay_ratio","full_pay_rate","missed_or_late_rate","pay_ratio_delta","spend_velocity_ratio","fixed_payment_code","segment_code","product","plain_reason","top_drivers"];
+    const cols = ["account_id","tla_id","structure_type","hierarchy_depth","kost_count","haka_count","second_card_count","zuka_count","customer_id","customer_name","account_type_code","cards_count","holders_count","customer_linked_accounts","multi_structure","customer_segment","segment_conf","secondary_segments","payment_class","payment_conf","spend_persona","spend_conf","trajectory_class","trajectory_conf","is_outlier","mean_cycle_spend_chf","credit_limit_chf","current_balance_chf","median_utilization","median_pay_ratio","full_pay_rate","missed_or_late_rate","pay_ratio_delta","spend_velocity_ratio","fixed_payment_code","segment_code","product","plain_reason","top_drivers"];
     lines = [cols.join(",")];
     lastFiltered.forEach(a => {
-      lines.push([a.id,a.cid||"",a.cname||"",a.atype||"",a.cards_n||0,a.holders_n||1,a.cust_accts_n||1,!!a.multi_struct,a.seg6,a.seg6_c,a.sec6||"",a.pay,a.pay_c,a.sp,a.sp_c,a.tr,a.tr_c,a.out,a.spend,a.limit,a.bal||0,a.util,a.payr,a.fpr,a.late,a.pdel,a.svel,a.fp,a.seg,a.prod,a.why||"",a.drv].map(escCsv).join(","));
+      const cc = a.card_counts || {};
+      lines.push([a.id,a.tla_id||a.id,a.struct_type||"PRIVATE",a.hierarchy_depth||2,a.kost_n||0,cc.HAKA||0,cc["2.KA"]||0,cc.ZUKA||0,a.cid||"",a.cname||"",a.atype||"",a.cards_n||0,a.holders_n||1,a.cust_accts_n||1,!!a.multi_struct,a.seg6,a.seg6_c,a.sec6||"",a.pay,a.pay_c,a.sp,a.sp_c,a.tr,a.tr_c,a.out,a.spend,a.limit,a.bal||0,a.util,a.payr,a.fpr,a.late,a.pdel,a.svel,a.fp,a.seg,a.prod,a.why||"",a.drv].map(escCsv).join(","));
     });
   }
   const blob = new Blob([lines.join("\n")], {type: "text/csv;charset=utf-8"});
