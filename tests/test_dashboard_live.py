@@ -106,6 +106,11 @@ def test_live_tab_hidden_by_default_and_tabs_1_to_3_intact(rendered_html: str) -
     assert 'target="_blank"' in rendered_html
     assert 'id="panel-inspector"' not in rendered_html
 
+    # Task list separates compact inbox (#tasksListView) from dedicated task completion front end (#taskDetailView)
+    assert 'id="tasksListView"' in rendered_html
+    assert 'id="taskDetailView"' in rendered_html
+    assert 'id="taskCompleteForm"' in rendered_html
+
     # Live Monitor tab MUST appear first (before Overview, Customer Lookup, Technical Proof)
     pos_live = rendered_html.index('id="tab-live"')
     pos_overview = rendered_html.index('id="tab-overview"')

@@ -374,6 +374,31 @@ a.tab-btn[hidden] { display: none !important; }
 }
 .task-card-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; }
 .task-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.task-btn-primary {
+  background: var(--accent); color: var(--accent-ink); border: 1px solid var(--accent);
+  padding: 6px 12px; border-radius: 9px; font-size: 12.5px; font-weight: 700; cursor: pointer;
+}
+.task-btn-primary:hover { filter: brightness(1.08); }
+.task-btn-primary:disabled { opacity: .55; cursor: not-allowed; }
+.task-detail-wrap { display: flex; flex-direction: column; gap: 14px; }
+.task-detail-wrap[hidden], #tasksListView[hidden] { display: none !important; }
+.task-detail-meta {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 8px;
+}
+.task-detail-tile {
+  padding: 9px 11px; border-radius: 9px; background: var(--bg); border: 1px solid var(--border);
+}
+.task-detail-tile .k { font-size: 10.5px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+.task-detail-tile .v { font-size: 13px; font-weight: 700; margin-top: 2px; word-break: break-word; }
+.task-form-box {
+  padding: 14px; border-radius: 10px; background: var(--bg); border: 1px solid var(--border);
+  display: flex; flex-direction: column; gap: 12px;
+}
+.task-form-box label { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--muted); font-weight: 600; }
+.task-form-box select, .task-form-box textarea {
+  padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border);
+  background: var(--surface); color: var(--text); font-size: 13px; font-family: inherit;
+}
 .clearing-kpi-row {
   display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: 10px; margin-bottom: 12px;
 }
@@ -693,11 +718,11 @@ def render_live_panel_html() -> str:
 
   <!-- ==================== TAB 5: FLOWABLE HUMAN TASKS ==================== -->
   <div class="tab-panel" id="panel-tasks">
-    <section class="card">
+    <section class="card" id="tasksListView">
       <div class="card-head">
         <div>
           <h2>Flowable Task List</h2>
-          <div class="hint">Claim and resolve human tasks from active Flowable BPMN processes (Alert Case Reviews &amp; Clearing Exceptions). Requires Responder, Operator, or Admin sign-in to mutate.</div>
+          <div class="hint">Browse open human tasks from active Flowable BPMN processes. Claim a task or click Open to launch its completion workspace.</div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
           <button class="preset-btn active" type="button" data-task-filter="all">All Open</button>
@@ -708,6 +733,42 @@ def render_live_panel_html() -> str:
       </div>
       <div id="tasksStatusMsg" class="task-status-banner" hidden></div>
       <div id="tasksListContainer"><div class="live-empty">Loading Flowable tasks...</div></div>
+    </section>
+
+    <section class="card task-detail-wrap" id="taskDetailView" hidden>
+      <div class="card-head" style="margin-bottom:0">
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+          <button class="btn-outline" id="taskDetailBackBtn" type="button">&larr; Back to Task List</button>
+          <div>
+            <h2 id="taskDetailTitle" style="margin:0">Task Workspace</h2>
+            <div class="hint" id="taskDetailSub">Complete Flowable human task</div>
+          </div>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <span class="status-pill" id="taskDetailAssignPill">Unassigned</span>
+          <button class="btn-outline" id="taskDetailClaimBtn" type="button">Claim</button>
+          <a class="btn-outline" id="taskDetailProcessLink" href="#" target="_blank" rel="noopener noreferrer" hidden style="text-decoration:none">Inspect Process &#8599;</a>
+        </div>
+      </div>
+
+      <div class="task-detail-meta" id="taskDetailMeta"></div>
+      <div class="hint" id="taskDetailDesc" style="font-size:13px"></div>
+      <div id="taskDetailEvidence"></div>
+
+      <form class="task-form-box" id="taskCompleteForm">
+        <strong style="font-size:14px">Complete Task</strong>
+        <label>Resolution Decision
+          <select id="taskDecisionSelect" required></select>
+        </label>
+        <label>Analyst Notes / Audit Rationale
+          <textarea id="taskCommentInput" rows="3" maxlength="500" placeholder="Document verification steps, customer contact, or variance justification..."></textarea>
+        </label>
+        <div id="taskDetailError" style="color:var(--danger);font-size:12.5px" hidden></div>
+        <div class="task-actions" style="justify-content:flex-end">
+          <button class="btn-outline" id="taskDetailCancelBtn" type="button">Cancel</button>
+          <button class="task-btn-primary" id="taskCompleteSubmitBtn" type="submit">Complete Task</button>
+        </div>
+      </form>
     </section>
   </div>
 
@@ -2520,6 +2581,8 @@ def render_live_js() -> str:
     // Auth session, User Profile, Simulation Speedup, Daily Clearing & Tasks
     let currentUserProfile = null;
     let currentTaskFilter = "all";
+    let cachedTasks = [];
+    let openTaskId = null;
 
     const TXN_TYPE_LABELS = {
       "1010": "Debit Interest", "1020": "Credit Interest", "1030": "Retail Purchase",
@@ -2621,7 +2684,11 @@ def render_live_js() -> str:
       if (!signedIn) {
         if (banner) banner.hidden = true;
         if (tabBadge) tabBadge.hidden = true;
+        openTaskId = null;
+        cachedTasks = [];
         if ($("tasksListContainer")) $("tasksListContainer").textContent = "";
+        if ($("taskDetailView")) $("taskDetailView").hidden = true;
+        if ($("tasksListView")) $("tasksListView").hidden = false;
         const activePanel = document.querySelector(".tab-panel.active");
         if (activePanel && activePanel.id === "panel-tasks") {
           setTab("live", { updateUrl: true, replaceUrl: true });
@@ -2773,6 +2840,366 @@ def render_live_js() -> str:
         .catch(() => {});
     };
 
+    const setTaskBanner = (msg, isErr) => {
+      const el = $("tasksStatusMsg");
+      if (!el) return;
+      el.hidden = !msg;
+      el.textContent = msg;
+      el.classList.toggle("is-error", !!isErr);
+    };
+
+    const setTaskDetailError = (msg) => {
+      const el = $("taskDetailError");
+      if (!el) return;
+      el.hidden = !msg;
+      el.textContent = msg || "";
+    };
+
+    const taskDecisionOptions = (t) => {
+      if (t.task_definition_key === "resolve_clearing_exception") {
+        return [
+          ["MANUAL_MATCH", "Manual Match & Clear — confirm legitimate variance"],
+          ["FORCE_CLEAR", "Force-Clear Variance — post clearing adjustment"],
+          ["DISPUTE", "Open Merchant Dispute — raise acquirer chargeback"],
+          ["REJECT", "Reject Record — hold and return to clearing queue"],
+        ];
+      }
+      return [
+        ["ESCALATE_FRAUD", "Escalate to Fraud Ops — card freeze / SOC review"],
+        ["CONTACT_CUSTOMER", "Customer Outreach — early-warning / retention contact"],
+        ["FALSE_POSITIVE", "Close — False Positive"],
+        ["RESOLVED", "Mark Resolved"],
+      ];
+    };
+
+    const taskContextSummary = (t) => {
+      const vars = t.variables || {};
+      if (t.task_definition_key === "resolve_clearing_exception") {
+        const cnt = Array.isArray(vars.exceptionRecords) ? vars.exceptionRecords.length : (vars.exceptionCount || 1);
+        const batch = vars.batchId || vars.clearingDate || "";
+        return batch ? `Clearing · ${batch} (${cnt} exc)` : `Clearing Exception (${cnt} exc)`;
+      }
+      const sc = vars.scenario || "portfolio";
+      const trig = vars.trigger || "";
+      const alerts = vars.newAlertCount != null ? `${vars.newAlertCount} alerts` : "";
+      return [sc, trig, alerts].filter(Boolean).join(" · ");
+    };
+
+    const closeTaskDetail = () => {
+      openTaskId = null;
+      setTaskDetailError("");
+      if ($("taskDetailView")) $("taskDetailView").hidden = true;
+      if ($("tasksListView")) $("tasksListView").hidden = false;
+    };
+
+    const doTaskAction = (t, action, bodyObj, { fromDetail = false } = {}) => {
+      const submitBtn = $("taskCompleteSubmitBtn");
+      if (fromDetail && submitBtn) submitBtn.disabled = true;
+      setTaskDetailError("");
+      fetch(`/api/tasks/${encodeURIComponent(t.id)}/${action}`, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: buildAuthHeaders(),
+        body: JSON.stringify(bodyObj || {})
+      })
+        .then(r => r.json().then(j => ({ ok: r.ok, status: r.status, body: j })))
+        .then(res => {
+          if (!res.ok) throw new Error(res.body.error || `HTTP ${res.status}`);
+          const verbs = { claim: "claimed", unclaim: "released to queue", complete: "completed" };
+          if (action === "complete") {
+            closeTaskDetail();
+            setTaskBanner(`${t.name} completed (${(bodyObj && bodyObj.decision) || "RESOLVED"}).`, false);
+          } else {
+            setTaskBanner(`${t.name} ${verbs[action] || action}.`, false);
+          }
+          refreshTasks();
+        })
+        .catch(err => {
+          const msg = `Task ${action} failed: ${err.message} (Responder/Operator/Admin required)`;
+          if (fromDetail) setTaskDetailError(msg);
+          else setTaskBanner(msg, true);
+        })
+        .finally(() => {
+          if (submitBtn) submitBtn.disabled = false;
+        });
+    };
+
+    const renderTaskDetail = (t, { preserveForm = false } = {}) => {
+      const listView = $("tasksListView");
+      const detView = $("taskDetailView");
+      if (!t || !detView) return;
+      openTaskId = t.id;
+      if (listView) listView.hidden = true;
+      detView.hidden = false;
+
+      if ($("taskDetailTitle")) $("taskDetailTitle").textContent = t.name || "Human Task";
+      if ($("taskDetailSub")) {
+        $("taskDetailSub").textContent = t.task_definition_key === "resolve_clearing_exception"
+          ? "Clearing Exception Reconciliation Front End"
+          : "Portfolio Risk & Fraud Alert Review Front End";
+      }
+
+      const pill = $("taskDetailAssignPill");
+      if (pill) {
+        pill.className = `status-pill ${t.assignee ? "is-active" : ""}`;
+        pill.textContent = t.assignee ? `Assigned: ${t.assignee}` : "Unassigned";
+      }
+
+      const claimBtn = $("taskDetailClaimBtn");
+      if (claimBtn) {
+        claimBtn.textContent = t.assignee ? "Unclaim" : "Claim";
+        claimBtn.onclick = () => doTaskAction(t, t.assignee ? "unclaim" : "claim", {}, { fromDetail: true });
+      }
+
+      const procLink = $("taskDetailProcessLink");
+      if (procLink) {
+        if (t.process_instance_id && inspectorPublicUrl) {
+          procLink.href = `${inspectorPublicUrl}/inspect/hackathon-flowable/${encodeURIComponent(t.process_instance_id)}`;
+          procLink.hidden = false;
+        } else {
+          procLink.hidden = true;
+        }
+      }
+
+      const metaEl = $("taskDetailMeta");
+      if (metaEl) {
+        metaEl.textContent = "";
+        const tiles = [
+          ["Task ID", t.id || "—"],
+          ["Process Instance", t.process_instance_id || "—"],
+          ["Opened", t.create_time ? `${fmtIsoUtc(t.create_time)} (${fmtAge(t.create_time)})` : "—"],
+          ["Context", taskContextSummary(t) || "—"],
+        ];
+        tiles.forEach(([k, v]) => {
+          const tile = document.createElement("div");
+          tile.className = "task-detail-tile";
+          const ke = document.createElement("div");
+          ke.className = "k";
+          ke.textContent = k;
+          const ve = document.createElement("div");
+          ve.className = "v mono";
+          ve.textContent = String(v);
+          tile.appendChild(ke);
+          tile.appendChild(ve);
+          metaEl.appendChild(tile);
+        });
+      }
+
+      const descEl = $("taskDetailDesc");
+      if (descEl) {
+        descEl.textContent = t.description || "";
+        descEl.hidden = !t.description;
+      }
+
+      const evEl = $("taskDetailEvidence");
+      if (evEl) {
+        evEl.textContent = "";
+        const vars = t.variables || {};
+        let excRows = Array.isArray(vars.exceptionRecords) ? vars.exceptionRecords : [];
+        if (!excRows.length && vars.exceptionAccountId) {
+          excRows = [{
+            account_id: vars.exceptionAccountId,
+            authorization_code: vars.exceptionAuthCode || "—",
+            auth_amount_chf: vars.exceptionAuthAmountChf,
+            clearing_amount_chf: vars.exceptionClearingAmountChf,
+            variance_chf: vars.exceptionVarianceChf,
+            merchant_name: vars.exceptionMerchant || "—",
+            reason: vars.exceptionReason || "AMOUNT_VARIANCE",
+          }];
+        }
+        if (excRows.length) {
+          const h = document.createElement("div");
+          h.style.fontWeight = "700";
+          h.style.fontSize = "13px";
+          h.style.marginBottom = "6px";
+          h.textContent = `Exception Records (${excRows.length})`;
+          evEl.appendChild(h);
+          const scroll = document.createElement("div");
+          scroll.className = "table-scroll";
+          const tbl = document.createElement("table");
+          tbl.className = "exc-table";
+          const thead = document.createElement("thead");
+          const hr = document.createElement("tr");
+          ["Account", "Auth Code", "Auth CHF", "Clearing CHF", "Variance", "Merchant", "Reason"].forEach(col => {
+            const th = document.createElement("th");
+            th.textContent = col;
+            hr.appendChild(th);
+          });
+          thead.appendChild(hr);
+          tbl.appendChild(thead);
+          const tb = document.createElement("tbody");
+          excRows.slice(0, 20).forEach(ex => {
+            const tr = document.createElement("tr");
+            const tdAcct = document.createElement("td");
+            tdAcct.appendChild(makeAcctLink(ex.account_id));
+            tr.appendChild(tdAcct);
+            [
+              ex.authorization_code || "—",
+              ex.auth_amount_chf != null ? fmtChfSwiss(ex.auth_amount_chf) : "—",
+              ex.clearing_amount_chf != null ? fmtChfSwiss(ex.clearing_amount_chf) : "—",
+              ex.variance_chf != null ? `+${fmtChfSwiss(ex.variance_chf)}` : "—",
+              ex.merchant_name || "—",
+              ex.reason || "VARIANCE",
+            ].forEach(val => {
+              const td = document.createElement("td");
+              td.className = "mono";
+              td.textContent = String(val);
+              tr.appendChild(td);
+            });
+            tb.appendChild(tr);
+          });
+          tbl.appendChild(tb);
+          scroll.appendChild(tbl);
+          evEl.appendChild(scroll);
+        } else {
+          const domainKeys = Object.keys(vars).filter(
+            k => vars[k] !== null && vars[k] !== "" && typeof vars[k] !== "object"
+              && !["apiBaseUrl", "internalToken"].includes(k)
+          );
+          if (domainKeys.length) {
+            const h = document.createElement("div");
+            h.style.fontWeight = "700";
+            h.style.fontSize = "13px";
+            h.style.marginBottom = "6px";
+            h.textContent = "Process Case Details";
+            evEl.appendChild(h);
+            const tbl = document.createElement("table");
+            tbl.className = "exc-table";
+            const tb = document.createElement("tbody");
+            domainKeys.slice(0, 14).forEach(k => {
+              const tr = document.createElement("tr");
+              const td1 = document.createElement("td");
+              td1.className = "mono";
+              td1.style.color = "var(--muted)";
+              td1.textContent = k;
+              const td2 = document.createElement("td");
+              td2.className = "mono";
+              td2.textContent = String(vars[k]);
+              tr.appendChild(td1);
+              tr.appendChild(td2);
+              tb.appendChild(tr);
+            });
+            tbl.appendChild(tb);
+            evEl.appendChild(tbl);
+          }
+        }
+      }
+
+      if (!preserveForm) {
+        setTaskDetailError("");
+        const sel = $("taskDecisionSelect");
+        if (sel) {
+          sel.textContent = "";
+          taskDecisionOptions(t).forEach(([val, lbl]) => {
+            const o = document.createElement("option");
+            o.value = val;
+            o.textContent = lbl;
+            sel.appendChild(o);
+          });
+        }
+        if ($("taskCommentInput")) $("taskCommentInput").value = "";
+      }
+
+      const submitBtn = $("taskCompleteSubmitBtn");
+      if (submitBtn) {
+        submitBtn.textContent = t.assignee ? "Complete Task" : "Claim & Complete Task";
+      }
+    };
+
+    const renderTasksList = (tasks) => {
+      const box = $("tasksListContainer");
+      if (!box) return;
+      box.textContent = "";
+      if (!tasks.length) {
+        const em = document.createElement("div");
+        em.className = "live-empty";
+        em.textContent = "No open Flowable tasks. Trigger a Fraud Wave or Clearing + Exception to generate human review tasks.";
+        box.appendChild(em);
+        return;
+      }
+      const scroll = document.createElement("div");
+      scroll.className = "table-scroll";
+      const tbl = document.createElement("table");
+      tbl.className = "exc-table";
+      const thead = document.createElement("thead");
+      const hr = document.createElement("tr");
+      ["Task", "Context", "Assignee", "Opened", "Actions"].forEach(col => {
+        const th = document.createElement("th");
+        th.textContent = col;
+        hr.appendChild(th);
+      });
+      thead.appendChild(hr);
+      tbl.appendChild(thead);
+
+      const tb = document.createElement("tbody");
+      tasks.forEach(t => {
+        const tr = document.createElement("tr");
+
+        const tdName = document.createElement("td");
+        const strong = document.createElement("strong");
+        strong.textContent = t.name || "Human Task";
+        tdName.appendChild(strong);
+        tr.appendChild(tdName);
+
+        const tdCtx = document.createElement("td");
+        tdCtx.className = "mono";
+        tdCtx.style.color = "var(--muted)";
+        tdCtx.textContent = taskContextSummary(t) || "—";
+        tr.appendChild(tdCtx);
+
+        const tdAss = document.createElement("td");
+        const pill = document.createElement("span");
+        pill.className = `status-pill ${t.assignee ? "is-active" : ""}`;
+        pill.textContent = t.assignee ? t.assignee : "Unassigned";
+        tdAss.appendChild(pill);
+        tr.appendChild(tdAss);
+
+        const tdOpen = document.createElement("td");
+        tdOpen.className = "mono";
+        tdOpen.textContent = t.create_time ? `${fmtAge(t.create_time)} · ${fmtIsoUtc(t.create_time)}` : "—";
+        tr.appendChild(tdOpen);
+
+        const tdAct = document.createElement("td");
+        const acts = document.createElement("div");
+        acts.className = "task-actions";
+
+        const claimBtn = document.createElement("button");
+        claimBtn.type = "button";
+        claimBtn.className = "btn-outline";
+        claimBtn.textContent = t.assignee ? "Unclaim" : "Claim";
+        claimBtn.addEventListener("click", () => doTaskAction(t, t.assignee ? "unclaim" : "claim", {}));
+
+        const openBtn = document.createElement("button");
+        openBtn.type = "button";
+        openBtn.className = "task-btn-primary";
+        openBtn.textContent = "Open";
+        openBtn.addEventListener("click", () => renderTaskDetail(t, { preserveForm: false }));
+
+        acts.appendChild(claimBtn);
+        acts.appendChild(openBtn);
+        tdAct.appendChild(acts);
+        tr.appendChild(tdAct);
+
+        tb.appendChild(tr);
+      });
+      tbl.appendChild(tb);
+      scroll.appendChild(tbl);
+      box.appendChild(scroll);
+    };
+
+    if ($("taskDetailBackBtn")) $("taskDetailBackBtn").addEventListener("click", closeTaskDetail);
+    if ($("taskDetailCancelBtn")) $("taskDetailCancelBtn").addEventListener("click", closeTaskDetail);
+    if ($("taskCompleteForm")) {
+      $("taskCompleteForm").addEventListener("submit", ev => {
+        ev.preventDefault();
+        const activeTask = cachedTasks.find(x => x.id === openTaskId);
+        if (!activeTask) { closeTaskDetail(); return; }
+        const decision = ($("taskDecisionSelect") && $("taskDecisionSelect").value) || "RESOLVED";
+        const comment = ($("taskCommentInput") && $("taskCommentInput").value.trim()) || "";
+        doTaskAction(activeTask, "complete", { decision, comment }, { fromDetail: true });
+      });
+    }
+
     refreshTasks = () => {
       if (!currentAuthUser) return;
       const qs = currentTaskFilter === "mine" ? "?mine=1" : (currentTaskFilter === "unassigned" ? "?unassigned=1" : "");
@@ -2781,218 +3208,21 @@ def render_live_js() -> str:
         .then(data => {
           if (!data) return;
           const tasks = data.tasks || [];
+          cachedTasks = tasks;
           const badge = $("tasksTabBadge");
           if (badge) {
             badge.textContent = String(tasks.length);
             badge.hidden = tasks.length === 0;
           }
-          const box = $("tasksListContainer");
-          if (!box) return;
-          box.textContent = "";
-          if (!tasks.length) {
-            const em = document.createElement("div");
-            em.className = "live-empty";
-            em.textContent = "No open Flowable tasks. Trigger a Fraud Wave or Clearing + Exception to generate human review tasks.";
-            box.appendChild(em);
-            return;
+          renderTasksList(tasks);
+          if (openTaskId) {
+            const updated = tasks.find(x => x.id === openTaskId);
+            if (updated) {
+              renderTaskDetail(updated, { preserveForm: true });
+            } else {
+              closeTaskDetail();
+            }
           }
-          tasks.forEach(t => {
-            const card = document.createElement("div");
-            card.className = "task-card";
-            const head = document.createElement("div");
-            head.className = "task-card-head";
-
-            const titleWrap = document.createElement("div");
-            titleWrap.style.display = "flex";
-            titleWrap.style.alignItems = "center";
-            titleWrap.style.gap = "8px";
-            titleWrap.style.flexWrap = "wrap";
-            const title = document.createElement("strong");
-            title.textContent = t.name || "Human Task";
-            const ageTag = document.createElement("span");
-            ageTag.className = "hint";
-            ageTag.textContent = t.create_time ? `Opened ${fmtAge(t.create_time)} (${fmtIsoUtc(t.create_time)})` : "";
-            titleWrap.appendChild(title);
-            if (ageTag.textContent) titleWrap.appendChild(ageTag);
-
-            const metaWrap = document.createElement("div");
-            metaWrap.style.display = "flex";
-            metaWrap.style.alignItems = "center";
-            metaWrap.style.gap = "8px";
-            metaWrap.style.flexWrap = "wrap";
-            const assignPill = document.createElement("span");
-            assignPill.className = `status-pill ${t.assignee ? "is-active" : ""}`;
-            assignPill.textContent = t.assignee ? `Assigned: ${t.assignee}` : "Unassigned";
-            metaWrap.appendChild(assignPill);
-            if (t.process_instance_id && inspectorPublicUrl) {
-              const procLink = document.createElement("a");
-              procLink.href = `${inspectorPublicUrl}/inspect/hackathon-flowable/${encodeURIComponent(t.process_instance_id)}`;
-              procLink.target = "_blank";
-              procLink.rel = "noopener noreferrer";
-              procLink.className = "btn-outline";
-              procLink.style.fontSize = "11px";
-              procLink.style.padding = "3px 8px";
-              procLink.style.textDecoration = "none";
-              procLink.textContent = "Inspect Process ↗";
-              metaWrap.appendChild(procLink);
-            }
-
-            head.appendChild(titleWrap);
-            head.appendChild(metaWrap);
-            card.appendChild(head);
-
-            if (t.description) {
-              const desc = document.createElement("div");
-              desc.className = "hint";
-              desc.textContent = t.description;
-              card.appendChild(desc);
-            }
-
-            const vars = t.variables || {};
-            // Structured Clearing Exception Table when exception data is attached
-            let excRows = Array.isArray(vars.exceptionRecords) ? vars.exceptionRecords : [];
-            if (!excRows.length && vars.exceptionAccountId) {
-              excRows = [{
-                account_id: vars.exceptionAccountId,
-                authorization_code: vars.exceptionAuthCode || "—",
-                auth_amount_chf: vars.exceptionAuthAmountChf,
-                clearing_amount_chf: vars.exceptionClearingAmountChf,
-                variance_chf: vars.exceptionVarianceChf,
-                merchant_name: vars.exceptionMerchant || "—",
-                reason: vars.exceptionReason || "AMOUNT_VARIANCE",
-              }];
-            }
-            if (excRows.length) {
-              const tbl = document.createElement("table");
-              tbl.className = "exc-table";
-              const thead = document.createElement("thead");
-              const hr = document.createElement("tr");
-              ["Account", "Auth Code", "Auth CHF", "Clearing CHF", "Variance", "Merchant", "Reason"].forEach(h => {
-                const th = document.createElement("th");
-                th.textContent = h;
-                hr.appendChild(th);
-              });
-              thead.appendChild(hr);
-              tbl.appendChild(thead);
-              const tb = document.createElement("tbody");
-              excRows.slice(0, 10).forEach(ex => {
-                const tr = document.createElement("tr");
-                const tdAcct = document.createElement("td");
-                tdAcct.appendChild(makeAcctLink(ex.account_id));
-                tr.appendChild(tdAcct);
-                [
-                  ex.authorization_code || "—",
-                  ex.auth_amount_chf != null ? fmtChfSwiss(ex.auth_amount_chf) : "—",
-                  ex.clearing_amount_chf != null ? fmtChfSwiss(ex.clearing_amount_chf) : "—",
-                  ex.variance_chf != null ? `+${fmtChfSwiss(ex.variance_chf)}` : "—",
-                  ex.merchant_name || "—",
-                  ex.reason || "VARIANCE",
-                ].forEach(val => {
-                  const td = document.createElement("td");
-                  td.className = "mono";
-                  td.textContent = String(val);
-                  tr.appendChild(td);
-                });
-                tb.appendChild(tr);
-              });
-              tbl.appendChild(tb);
-              card.appendChild(tbl);
-            } else {
-              const domainKeys = Object.keys(vars).filter(
-                k => vars[k] !== null && vars[k] !== "" && typeof vars[k] !== "object"
-                  && !["apiBaseUrl", "internalToken", "driftSpike", "newAlertCount"].includes(k)
-              );
-              if (domainKeys.length) {
-                const vDiv = document.createElement("div");
-                vDiv.className = "mono";
-                vDiv.style.fontSize = "11.5px";
-                vDiv.style.color = "var(--muted)";
-                vDiv.textContent = domainKeys.slice(0, 6).map(k => `${k}: ${vars[k]}`).join(" · ");
-                card.appendChild(vDiv);
-              }
-            }
-
-            const actions = document.createElement("div");
-            actions.className = "task-actions";
-            const decSel = document.createElement("select");
-            const isClearingTask = t.task_definition_key === "resolve_clearing_exception";
-            const opts = isClearingTask
-              ? [
-                  ["MANUAL_MATCH", "Manual Match & Clear"],
-                  ["FORCE_CLEAR", "Force-Clear Variance"],
-                  ["DISPUTE", "Open Merchant Dispute"],
-                  ["REJECT", "Reject Record"],
-                ]
-              : [
-                  ["ESCALATE_FRAUD", "Escalate to Fraud Ops"],
-                  ["CONTACT_CUSTOMER", "Customer Outreach"],
-                  ["FALSE_POSITIVE", "Close — False Positive"],
-                  ["RESOLVED", "Mark Resolved"],
-                ];
-            opts.forEach(([val, lbl]) => {
-              const o = document.createElement("option");
-              o.value = val;
-              o.textContent = lbl;
-              decSel.appendChild(o);
-            });
-            const noteInput = document.createElement("input");
-            noteInput.type = "text";
-            noteInput.placeholder = "Analyst resolution note...";
-            noteInput.style.flex = "1";
-            noteInput.style.minWidth = "180px";
-
-            const setTaskBanner = (msg, isErr) => {
-              const el = $("tasksStatusMsg");
-              if (!el) return;
-              el.hidden = !msg;
-              el.textContent = msg;
-              el.classList.toggle("is-error", !!isErr);
-            };
-
-            const doTaskAction = (action, bodyObj) => {
-              fetch(`/api/tasks/${encodeURIComponent(t.id)}/${action}`, {
-                method: "POST",
-                credentials: "same-origin",
-                headers: buildAuthHeaders(),
-                body: JSON.stringify(bodyObj || {})
-              })
-                .then(r => r.json().then(j => ({ ok: r.ok, status: r.status, body: j })))
-                .then(res => {
-                  if (!res.ok) throw new Error(res.body.error || `HTTP ${res.status}`);
-                  const verbs = { claim: "claimed", unclaim: "released to queue", complete: "completed" };
-                  setTaskBanner(`${t.name} ${verbs[action] || action}.`, false);
-                  refreshTasks();
-                })
-                .catch(err => {
-                  setTaskBanner(`Task ${action} failed: ${err.message} (Responder/Operator/Admin required)`, true);
-                });
-            };
-
-            const claimBtn = document.createElement("button");
-            claimBtn.type = "button";
-            claimBtn.className = "btn-outline";
-            if (!t.assignee) {
-              claimBtn.textContent = "Claim";
-              claimBtn.addEventListener("click", () => doTaskAction("claim", {}));
-            } else {
-              claimBtn.textContent = "Unclaim";
-              claimBtn.addEventListener("click", () => doTaskAction("unclaim", {}));
-            }
-            const completeBtn = document.createElement("button");
-            completeBtn.type = "button";
-            completeBtn.className = "btn-outline";
-            completeBtn.textContent = t.assignee ? "Complete Task" : "Claim & Complete";
-            completeBtn.addEventListener("click", () =>
-              doTaskAction("complete", { decision: decSel.value, comment: noteInput.value.trim() })
-            );
-
-            actions.appendChild(claimBtn);
-            actions.appendChild(decSel);
-            actions.appendChild(noteInput);
-            actions.appendChild(completeBtn);
-            card.appendChild(actions);
-            box.appendChild(card);
-          });
         })
         .catch(() => {});
     };
