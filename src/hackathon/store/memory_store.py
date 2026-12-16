@@ -513,7 +513,28 @@ class InMemoryEventStore:
                         auth["status"] = "UNMATCHED"
                         auth["clearing_batch_id"] = batch_id
                     unmatched_count += 1
-                    unmatched_items.append(dict(item))
+                    unmatched_items.append(
+                        {
+                            "account_id": str(item.get("account_id", "")),
+                            "authorization_code": str(item.get("authorization_code", "")),
+                            "auth_amount_chf": round(float(auth.get("posting_amount", 0.0)), 2)
+                            if auth is not None
+                            else None,
+                            "clearing_amount_chf": round(clr_amt, 2),
+                            "variance_chf": round(
+                                clr_amt - float(auth.get("posting_amount", 0.0)), 2
+                            )
+                            if auth is not None
+                            else round(clr_amt, 2),
+                            "merchant_name": str(auth.get("merchant_name") or "")
+                            if auth is not None
+                            else "",
+                            "auth_date": str(auth.get("auth_date") or clearing_date)
+                            if auth is not None
+                            else clearing_date,
+                            "reason": "AMOUNT_VARIANCE" if auth is not None else "NO_MATCHING_AUTH",
+                        }
+                    )
 
             status = "PARTIAL_EXCEPTIONS" if unmatched_count > 0 else "COMPLETED"
             batch = {
@@ -557,6 +578,13 @@ class InMemoryEventStore:
                 ],
                 "recent_pending": [dict(r) for r in recent_pending],
             }
+
+    def next_clearing_sequence(self, clearing_date: str) -> int:
+        with self._lock:
+            existing = sum(
+                1 for b in self._clearing_batches if str(b.get("clearing_date")) == clearing_date
+            )
+            return existing + 1
 
     def get_user_profile(self, username: str) -> dict[str, Any] | None:
         with self._lock:

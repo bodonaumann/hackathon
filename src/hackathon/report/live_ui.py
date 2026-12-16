@@ -303,10 +303,74 @@ def render_live_css() -> str:
   .live-toolbar, .presenter-bar, #liveLockBtn, #jumpToLiveBtn, #liveTickerCard, #liveTip,
   #liveTriggerFraudWaveBtn, #liveStopFraudWaveBtn, #fraudSurgeStopBtn, #liveFraudMixSelect, .live-ticker-filters, #fraudSurgeFilterBtn { display: none !important; }
 }
+.live-lock-btn[hidden],
+.live-ticker-filters[hidden],
+[data-auth-required="1"][hidden],
+[data-auth-presenter="1"][hidden],
+#liveLegacyTokenWrap[hidden] { display: none !important; }
 .auth-chip { display: inline-flex; align-items: center; gap: 6px; font-weight: 700; }
 .role-pill {
   display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: 10px; font-weight: 800;
   background: rgba(56,189,248,.18); color: var(--accent); border: 1px solid rgba(56,189,248,.4);
+}
+.status-pill {
+  display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 10.5px; font-weight: 800;
+  letter-spacing: .03em; border: 1px solid var(--border);
+}
+.status-pill.is-active { background: rgba(56,189,248,.16); color: var(--accent); border-color: rgba(56,189,248,.45); }
+.status-pill.is-completed { background: var(--ok-bg); color: var(--ok); border-color: var(--ok-border); }
+.status-pill.is-failed { background: rgba(220,38,38,.18); color: #f87171; border-color: rgba(220,38,38,.55); }
+.acct-link-btn {
+  background: none; border: none; padding: 0; color: var(--accent); cursor: pointer;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: inherit; font-weight: 700;
+  text-decoration: underline; text-underline-offset: 2px;
+}
+.acct-link-btn:hover { opacity: .8; }
+.bpmn-scroll-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+.bpmn-scroll-wrap .bpmn-svg { width: 100%; min-width: 0; }
+@media (max-width: 960px) {
+  .bpmn-scroll-wrap .bpmn-svg { min-width: 680px; }
+}
+.engine-health-strip {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+  padding: 9px 12px; margin-bottom: 12px; border-radius: 9px;
+  background: var(--bg); border: 1px solid var(--border); font-size: 12.5px;
+}
+.inspector-toolbar {
+  display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 12px;
+}
+.inspector-toolbar input, .inspector-toolbar select {
+  padding: 6px 10px; border-radius: 8px; border: 1px solid var(--border);
+  background: var(--bg); color: var(--text); font-size: 12.5px;
+}
+.inspector-detail-card {
+  margin-top: 14px; padding: 14px; border-radius: 10px; border: 1px solid var(--border);
+  background: var(--bg); display: flex; flex-direction: column; gap: 12px;
+}
+.inspector-meta-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 8px;
+}
+.inspector-meta-item {
+  padding: 8px 10px; border-radius: 8px; background: var(--surface); border: 1px solid var(--border);
+}
+.inspector-meta-item .k { font-size: 10.5px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+.inspector-meta-item .v { font-size: 13px; font-weight: 700; margin-top: 2px; word-break: break-word; }
+.exc-table { width: 100%; border-collapse: collapse; font-size: 12px; margin: 4px 0; }
+.exc-table th, .exc-table td {
+  padding: 6px 8px; border-bottom: 1px solid var(--border); text-align: left;
+}
+.exc-table th { font-size: 10.5px; text-transform: uppercase; color: var(--muted); }
+.task-actions select, .task-actions input {
+  padding: 6px 10px; border-radius: 8px; border: 1px solid var(--border);
+  background: var(--surface); color: var(--text); font-size: 12.5px;
+}
+.task-status-banner {
+  padding: 7px 11px; border-radius: 8px; font-size: 12.5px; margin-bottom: 10px;
+  background: var(--ok-bg); color: var(--ok); border: 1px solid var(--ok-border);
+}
+.task-status-banner[hidden] { display: none !important; }
+.task-status-banner.is-error {
+  background: rgba(220,38,38,.14); color: #fca5a5; border-color: rgba(220,38,38,.45);
 }
 .modal-backdrop {
   position: fixed; inset: 0; z-index: 90; background: rgba(2,6,23,.68);
@@ -400,14 +464,14 @@ def render_live_panel_html() -> str:
         <span class="live-state-pill" id="liveStatePill" data-state="OFFLINE">OFFLINE</span>
         <span class="shift-tag mono" id="liveWatermarkTag">watermark: 0</span>
         <span class="shift-tag" id="liveScenarioTag">scenario: baseline</span>
-        <span class="shift-tag mono" id="liveSimClockTag">sim: — (1x)</span>
+        <span class="shift-tag mono" id="liveSimClockTag" data-auth-required="1" hidden>sim: — (1x)</span>
       </div>
       <button class="live-lock-btn" id="liveLockBtn" type="button" aria-expanded="false" title="Presenter Controls" data-auth-presenter="1" hidden><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="3" y="7" width="10" height="7" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></svg><span id="liveLockBtnLabel">Presenter</span></button>
     </div>
 
     <div class="presenter-bar" id="presenterBar" hidden>
-      <span class="presenter-group">
-        <span id="livePresenterAuthHint" style="font-size:12px;color:var(--muted)">Sign in as Operator/Admin (or token):</span>
+      <span class="presenter-group" id="liveLegacyTokenWrap">
+        <span id="livePresenterAuthHint" style="font-size:12px;color:var(--muted)">Sign in as Operator/Admin:</span>
         <button class="btn-outline" id="liveOpenLoginBtn" type="button">Sign In</button>
         <label for="liveAdminToken" style="display:none">Admin Token:</label>
         <input id="liveAdminToken" type="password" autocomplete="off" placeholder="optional token" style="width:120px" />
@@ -502,10 +566,10 @@ def render_live_panel_html() -> str:
         <span class="chart-legend-item"><span class="chart-swatch" style="background:var(--accent)"></span>Spend (CHF)</span>
         <span class="chart-legend-item"><span class="chart-swatch" style="background:var(--warn)"></span>FX</span>
         <span class="chart-legend-item"><span class="chart-swatch" style="background:var(--danger)"></span>Credit Stress</span>
-        <span class="chart-legend-item"><span class="chart-swatch" style="background:#dc2626"></span>Flagged Fraud CHF</span>
-        <span class="chart-legend-item"><span class="chart-swatch-curve"></span>Smoothed Fraud %</span>
-        <span class="chart-legend-item"><span class="chart-swatch-line"></span>Usual Fraud Ceiling (UCL)</span>
-        <span class="chart-legend-item"><span class="chart-swatch-diamond"></span>Fraud Signature</span>
+        <span class="chart-legend-item" data-auth-required="1" hidden><span class="chart-swatch" style="background:#dc2626"></span>Flagged Fraud CHF</span>
+        <span class="chart-legend-item" data-auth-required="1" hidden><span class="chart-swatch-curve"></span>Smoothed Fraud %</span>
+        <span class="chart-legend-item" data-auth-required="1" hidden><span class="chart-swatch-line"></span>Usual Fraud Ceiling (UCL)</span>
+        <span class="chart-legend-item" data-auth-required="1" hidden><span class="chart-swatch-diamond"></span>Fraud Signature</span>
       </div>
       <div class="live-canvas-wrap">
         <canvas id="liveCanvas"></canvas>
@@ -523,6 +587,7 @@ def render_live_panel_html() -> str:
           </div>
           <span class="shift-tag mono" id="bpmnBranchTag">branch: —</span>
         </div>
+        <div class="bpmn-scroll-wrap">
         <svg id="bpmnSvg" class="bpmn-svg" viewBox="0 0 1000 220" role="img" aria-label="Flowable BPMN portfolioMonitor process trace">
           <defs>
             <marker id="bpmnArrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
@@ -592,6 +657,7 @@ def render_live_panel_html() -> str:
             <text x="952" y="196" text-anchor="middle">Resolved</text>
           </g>
         </svg>
+        </div>
         <div class="hint" style="margin-bottom:6px">BPMN Audit Trace</div>
         <div class="live-feed-box" id="bpmnAuditLog">
           <div class="live-empty">No BPMN trace events recorded yet.</div>
@@ -601,8 +667,8 @@ def render_live_panel_html() -> str:
       <div class="card" id="liveTickerCard">
         <div class="card-head">
           <div>
-            <h2>Live Transaction Ticker &amp; Active Alerts</h2>
-            <div class="hint">Hover ticker to pause auto-prepend (capped at 30 rows)</div>
+            <h2 id="liveTickerHeading">Live Transaction Ticker</h2>
+            <div class="hint">Hover ticker to pause auto-prepend (capped at 30 rows &middot; click account ID to open Customer Lookup)</div>
           </div>
           <span class="shift-tag" id="liveTickerPauseBadge" style="display:none">Paused on hover</span>
         </div>
@@ -666,7 +732,7 @@ def render_live_panel_html() -> str:
           <button class="btn-outline" id="tasksRefreshBtn" type="button">Refresh</button>
         </div>
       </div>
-      <div id="tasksStatusMsg" class="hint" style="margin-bottom:10px"></div>
+      <div id="tasksStatusMsg" class="task-status-banner" hidden></div>
       <div id="tasksListContainer"><div class="live-empty">Loading Flowable tasks...</div></div>
     </section>
   </div>
@@ -684,26 +750,49 @@ def render_live_panel_html() -> str:
           <a class="btn-outline" id="inspectorOpenExternalBtn" href="#" target="_blank" rel="noopener noreferrer" hidden style="text-decoration:none">Open Full Process Inspector &nearr;</a>
         </div>
       </div>
-      <div class="clearing-kpi-row" id="inspectorEnginesRow"></div>
-      <div class="table-scroll">
+      <div class="engine-health-strip" id="inspectorEnginesRow"></div>
+      <div class="inspector-toolbar">
+        <input id="inspectorSearchInput" type="search" placeholder="Filter by instance ID or process..." style="flex:1;min-width:190px" />
+        <button class="preset-btn active" type="button" data-insp-status="ALL">All</button>
+        <button class="preset-btn" type="button" data-insp-status="ACTIVE">Active</button>
+        <button class="preset-btn" type="button" data-insp-status="COMPLETED">Completed</button>
+        <select id="inspectorProcessFilter">
+          <option value="ALL">All Processes</option>
+          <option value="clearingExceptionReview">Clearing Exception Review</option>
+          <option value="portfolioMonitor">Portfolio Monitor</option>
+        </select>
+      </div>
+      <div id="inspectorDetailWrap" class="inspector-detail-card" hidden>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+          <strong id="inspectorDetailTitle">Instance Detail</strong>
+          <div style="display:flex;gap:8px;align-items:center">
+            <button class="btn-outline" id="inspectorOpenTaskBtn" type="button" hidden>Open Active Task</button>
+            <button class="btn-outline" id="inspectorDetailCloseBtn" type="button">Close Detail</button>
+          </div>
+        </div>
+        <div class="inspector-meta-grid" id="inspectorDetailMeta"></div>
+        <div id="inspectorDetailVars"></div>
+        <details>
+          <summary class="hint" style="cursor:pointer">Raw JSON payload</summary>
+          <div class="inspector-detail-box" id="inspectorDetailBox"></div>
+        </details>
+      </div>
+      <div class="table-scroll" style="margin-top:10px">
         <table>
           <thead>
             <tr>
               <th>Instance ID</th>
               <th>Process</th>
               <th>Status</th>
-              <th>Started</th>
+              <th>Started (UTC)</th>
+              <th>Duration</th>
               <th>Action</th>
             </tr>
           </thead>
           <tbody id="inspectorInstancesBody">
-            <tr><td colspan="5" class="live-empty">Loading process instances...</td></tr>
+            <tr><td colspan="6" class="live-empty">Loading process instances...</td></tr>
           </tbody>
         </table>
-      </div>
-      <div id="inspectorDetailWrap" hidden>
-        <div class="hint" style="margin-top:12px" id="inspectorDetailTitle">Instance Detail</div>
-        <div class="inspector-detail-box" id="inspectorDetailBox"></div>
       </div>
     </section>
   </div>
@@ -1733,7 +1822,7 @@ def render_live_js() -> str:
       // Crimson fraud volume sub-bar anchored at baseline
       const fc = Number(p.fraud_count || 0);
       const fChf = Number(p.fraud_chf || 0);
-      if (fc > 0 || fChf > 0) {
+      if (currentAuthUser && (fc > 0 || fChf > 0)) {
         const fbh = Math.min(chartH - 2, Math.max(4, (fChf / maxSpend) * (chartH - 4)));
         ctx.fillStyle = "#dc2626";
         ctx.fillRect(x - approxBarW / 2, padT + chartH - fbh, approxBarW, fbh);
@@ -1741,8 +1830,8 @@ def render_live_js() -> str:
       plottedBars.push({ x, y, w: approxBarW, h: bh, p });
     }
 
-    // Dashed horizontal "Usual Fraud Ceiling (UCL)" reference line + smoothed fraud-rate curve + right % axis
-    if (activeUclWarn !== null || activeUclCrit !== null) {
+    // Dashed horizontal "Usual Fraud Ceiling (UCL)" reference line + smoothed fraud-rate curve + right % axis (signed-in only)
+    if (currentAuthUser && (activeUclWarn !== null || activeUclCrit !== null)) {
       const smoothedRates = [];
       let emaR = 0;
       for (const p of pts) {
@@ -1832,8 +1921,8 @@ def render_live_js() -> str:
       ctx.restore();
     }
 
-    // Alert vertical markers
-    for (const m of alertMarkers) {
+    // Alert vertical markers (signed-in only)
+    for (const m of (currentAuthUser ? alertMarkers : [])) {
       if (m.t < tStart || m.t > tEnd) continue;
       const mx = sx(m.t);
       ctx.save();
@@ -1856,9 +1945,9 @@ def render_live_js() -> str:
       ctx.restore();
     }
 
-    // Clustered crimson diamond markers for flagged fraud signatures (merge markers within 12px)
+    // Clustered crimson diamond markers for flagged fraud signatures (signed-in only)
     plottedFraudMarkers = [];
-    const visFraud = fraudMarkers
+    const visFraud = (currentAuthUser ? fraudMarkers : [])
       .filter(fm => fm.t >= tStart && fm.t <= tEnd)
       .sort((a, b) => a.t - b.t);
     const clusters = [];
@@ -1932,11 +2021,11 @@ def render_live_js() -> str:
       ctx.fillText("Segment-share ribbon hydrates on first portfolio snapshot", padL + plotW / 2, ribbonY + ribbonH / 2);
     }
 
-    // X-axis time ticks (left/right edge aligned to prevent clipping)
+    // X-axis time ticks (adaptive spacing so mobile never collides)
     ctx.fillStyle = muted;
     ctx.font = "600 10px -apple-system, BlinkMacSystemFont, sans-serif";
     ctx.textBaseline = "alphabetic";
-    const nTicks = Math.max(3, Math.min(7, Math.floor(plotW / 115)));
+    const nTicks = Math.max(2, Math.min(6, Math.floor(plotW / 135)));
     for (let i = 0; i <= nTicks; i++) {
       const frac = i / nTicks;
       const x = padL + frac * plotW;
@@ -2492,6 +2581,66 @@ def render_live_js() -> str:
     // Auth session, User Profile, Simulation Speedup, Daily Clearing, Tasks & Process Inspector
     let currentUserProfile = null;
     let currentTaskFilter = "all";
+    let cachedInspectorInstances = [];
+    let currentInspStatus = "ALL";
+
+    const TXN_TYPE_LABELS = {
+      "1010": "Debit Interest", "1020": "Credit Interest", "1030": "Retail Purchase",
+      "1040": "Gambling", "1050": "Gaming Credit", "1060": "Late Fee", "1070": "Annual Fee",
+      "1080": "Payment", "1090": "Payment Reversal", "1140": "ATM Cash", "1160": "TWINT",
+    };
+    const PROC_LABELS = {
+      "clearingExceptionReview": "Clearing Exception Review",
+      "portfolioMonitor": "Portfolio Monitor",
+    };
+    const fmtChfSwiss = (n) => {
+      const val = Number(n || 0);
+      const parts = val.toFixed(2).split(".");
+      parts[0] = parts[0].replace(/\B(?=(\d{3})+(?!\d))/g, "'");
+      return `CHF ${parts[0]}.${parts[1]}`;
+    };
+    const fmtIsoUtc = (iso) => {
+      if (!iso) return "—";
+      try {
+        const d = new Date(iso);
+        if (Number.isNaN(d.getTime())) return String(iso);
+        return d.toISOString().replace("T", " ").slice(0, 19) + " UTC";
+      } catch (_) { return String(iso); }
+    };
+    const fmtAge = (iso) => {
+      if (!iso) return "";
+      const ms = Date.now() - new Date(iso).getTime();
+      if (!Number.isFinite(ms) || ms < 0) return "just now";
+      const s = Math.floor(ms / 1000);
+      if (s < 60) return `${s}s ago`;
+      const m = Math.floor(s / 60);
+      if (m < 60) return `${m}m ago`;
+      const h = Math.floor(m / 60);
+      if (h < 24) return `${h}h ${m % 60}m ago`;
+      return `${Math.floor(h / 24)}d ago`;
+    };
+    const fmtDurationMs = (ms) => {
+      if (ms === null || ms === undefined || Number.isNaN(Number(ms))) return "—";
+      const v = Number(ms);
+      if (v < 1000) return `${Math.round(v)} ms`;
+      if (v < 60000) return `${(v / 1000).toFixed(1)} s`;
+      return `${(v / 60000).toFixed(1)} m`;
+    };
+    const makeAcctLink = (acctId) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "acct-link-btn";
+      b.textContent = String(acctId || "—");
+      b.title = "Open account in Customer Lookup";
+      b.addEventListener("click", () => {
+        if (typeof window.applyFilter === "function") {
+          window.applyFilter({ q: String(acctId || "") }, { jumpToCustomers: true });
+        } else {
+          setTab("customers", { updateUrl: true, fromUser: true });
+        }
+      });
+      return b;
+    };
 
     const buildAuthHeaders = () => {
       const headers = { "Content-Type": "application/json" };
@@ -2509,13 +2658,21 @@ def render_live_js() -> str:
       const signedIn = Boolean(currentAuthUser);
       const canPresent = Boolean(currentAuthUser && currentAuthUser.can_present);
       const btn = $("authUserBtn");
-      const hint = $("livePresenterAuthHint");
-      const openLoginBtn = $("liveOpenLoginBtn");
+      const legacyWrap = $("liveLegacyTokenWrap");
+      const tickerHeading = $("liveTickerHeading");
       if (btn) {
         btn.hidden = false;
-        btn.textContent = signedIn
-          ? `${(currentUserProfile && currentUserProfile.display_name) || currentAuthUser.username} (${currentAuthUser.role})`
-          : "Sign In";
+        const nameLbl = (currentUserProfile && currentUserProfile.display_name) || (currentAuthUser && currentAuthUser.username) || "";
+        btn.textContent = signedIn ? `${nameLbl} · ${currentAuthUser.role}` : "Sign In";
+      }
+      if (tickerHeading) {
+        tickerHeading.textContent = signedIn
+          ? "Live Transaction Ticker & Active Alerts"
+          : "Live Transaction Ticker";
+      }
+      if (legacyWrap) {
+        // Hide legacy token clutter once signed in via session cookie
+        legacyWrap.hidden = signedIn;
       }
       // Tasks tab, Process Inspector tab, and all operator findings remain hidden until signed in
       const tasksTab = $("tab-tasks");
@@ -2545,14 +2702,7 @@ def render_live_js() -> str:
       } else {
         if (latestFraudSurge) applyFraudSurge(latestFraudSurge);
       }
-      if (hint) {
-        hint.textContent = signedIn
-          ? (canPresent
-              ? `Signed in: ${currentAuthUser.username} (${currentAuthUser.role})`
-              : `Signed in: ${currentAuthUser.username} (${currentAuthUser.role} — Operator+ needed)`)
-          : "Sign in as Operator/Admin:";
-      }
-      if (openLoginBtn) openLoginBtn.textContent = signedIn ? "Profile" : "Sign In";
+      scheduleRender();
     };
 
     const openAuthModal = () => {
@@ -2576,7 +2726,7 @@ def render_live_js() -> str:
         if ($("profSpeedup")) $("profSpeedup").value = String(p.default_speedup || 1);
         if ($("profNotes")) $("profNotes").value = p.notes || "";
       } else {
-        if (title) title.textContent = "Sign In (Process Inspector Account)";
+        if (title) title.textContent = "Sign In — Swiss Card Intelligence";
         if (loginView) loginView.hidden = false;
         if (profView) profView.hidden = true;
         if ($("authLoginError")) $("authLoginError").textContent = "";
@@ -2586,6 +2736,107 @@ def render_live_js() -> str:
     const closeAuthModal = () => {
       const bd = $("authModalBackdrop");
       if (bd) bd.hidden = true;
+    };
+
+    const openInspectorDetail = (engId, instId) => {
+      if (!currentAuthUser) return;
+      setTab("inspector", { updateUrl: true, fromUser: true });
+      fetch(`/api/inspector/instances/${encodeURIComponent(engId)}/${encodeURIComponent(instId)}`, {
+        credentials: "same-origin",
+        cache: "no-store"
+      })
+        .then(r => (r.ok ? r.json() : null))
+        .then(d => {
+          if (!d) return;
+          const wrap = $("inspectorDetailWrap");
+          const box = $("inspectorDetailBox");
+          const ttl = $("inspectorDetailTitle");
+          const metaEl = $("inspectorDetailMeta");
+          const varsEl = $("inspectorDetailVars");
+          const det = d.detail || d;
+          if (wrap) wrap.hidden = false;
+          if (ttl) {
+            const pName = det.definitionName || PROC_LABELS[det.definitionKey] || det.definitionKey || "Process Instance";
+            ttl.textContent = `${pName} · ${instId}`;
+          }
+          const openTaskShortcut = $("inspectorOpenTaskBtn");
+          if (openTaskShortcut) {
+            const isActive = (det.status || (det.endTime ? "COMPLETED" : "ACTIVE")) === "ACTIVE";
+            openTaskShortcut.hidden = !isActive;
+          }
+          if (metaEl) {
+            metaEl.textContent = "";
+            const stVal = det.status || (det.endTime ? "COMPLETED" : "ACTIVE");
+            const metaPairs = [
+              ["Status", stVal],
+              ["Engine", det.engineId || engId],
+              ["Version", det.definitionVersion ? `v${det.definitionVersion}` : "—"],
+              ["Started", fmtIsoUtc(det.startTime)],
+              ["Ended", det.endTime ? fmtIsoUtc(det.endTime) : "Running"],
+              ["Duration", fmtDurationMs(det.durationMs ?? det.durationInMillis)],
+            ];
+            metaPairs.forEach(([k, v]) => {
+              const item = document.createElement("div");
+              item.className = "inspector-meta-item";
+              const ke = document.createElement("div");
+              ke.className = "k";
+              ke.textContent = k;
+              const ve = document.createElement("div");
+              ve.className = "v";
+              ve.textContent = String(v);
+              item.appendChild(ke);
+              item.appendChild(ve);
+              metaEl.appendChild(item);
+            });
+          }
+          if (varsEl) {
+            varsEl.textContent = "";
+            const rawVars = det.variables || [];
+            const rows = Array.isArray(rawVars)
+              ? rawVars.filter(v => v && v.name && !["apiBaseUrl", "internalToken"].includes(v.name))
+              : Object.entries(rawVars)
+                  .filter(([k]) => !["apiBaseUrl", "internalToken"].includes(k))
+                  .map(([name, value]) => ({ name, value }));
+            if (rows.length) {
+              const lbl = document.createElement("div");
+              lbl.className = "hint";
+              lbl.style.marginBottom = "4px";
+              lbl.textContent = "Process Variables";
+              varsEl.appendChild(lbl);
+              const tbl = document.createElement("table");
+              tbl.className = "exc-table";
+              const thead = document.createElement("thead");
+              const thr = document.createElement("tr");
+              ["Variable", "Value"].forEach(h => {
+                const th = document.createElement("th");
+                th.textContent = h;
+                thr.appendChild(th);
+              });
+              thead.appendChild(thr);
+              tbl.appendChild(thead);
+              const tb = document.createElement("tbody");
+              rows.slice(0, 20).forEach(v => {
+                const tr = document.createElement("tr");
+                const td1 = document.createElement("td");
+                td1.className = "mono";
+                td1.textContent = String(v.name);
+                const td2 = document.createElement("td");
+                td2.className = "mono";
+                const rawVal = v.value;
+                td2.textContent = typeof rawVal === "object" && rawVal !== null
+                  ? JSON.stringify(rawVal).slice(0, 180)
+                  : String(rawVal ?? "—");
+                tr.appendChild(td1);
+                tr.appendChild(td2);
+                tb.appendChild(tr);
+              });
+              tbl.appendChild(tb);
+              varsEl.appendChild(tbl);
+            }
+          }
+          if (box) box.textContent = JSON.stringify(d, null, 2);
+        })
+        .catch(() => {});
     };
 
     const refreshAuthMe = () => {
@@ -2622,11 +2873,11 @@ def render_live_js() -> str:
         .then(r => (r.ok ? r.json() : null))
         .then(data => {
           if (!data) return;
-          if ($("clrPendingCount")) $("clrPendingCount").textContent = String(data.pending_count || 0);
-          if ($("clrPendingChf")) $("clrPendingChf").textContent = "CHF " + Number(data.pending_chf || 0).toLocaleString("en-CH", { maximumFractionDigits: 2 });
-          if ($("clrMatchedCount")) $("clrMatchedCount").textContent = String(data.matched_count || 0);
-          if ($("clrUnmatchedCount")) $("clrUnmatchedCount").textContent = String(data.unmatched_count || 0);
-          if ($("clrTotalDbCount")) $("clrTotalDbCount").textContent = String(data.cleared_total_count || 0);
+          if ($("clrPendingCount")) $("clrPendingCount").textContent = Number(data.pending_count || 0).toLocaleString("en-CH");
+          if ($("clrPendingChf")) $("clrPendingChf").textContent = fmtChfSwiss(data.pending_chf || 0);
+          if ($("clrMatchedCount")) $("clrMatchedCount").textContent = Number(data.matched_count || 0).toLocaleString("en-CH");
+          if ($("clrUnmatchedCount")) $("clrUnmatchedCount").textContent = Number(data.unmatched_count || 0).toLocaleString("en-CH");
+          if ($("clrTotalDbCount")) $("clrTotalDbCount").textContent = Number(data.cleared_total_count || 0).toLocaleString("en-CH");
           if (data.sim) {
             if ($("liveSimClockTag")) $("liveSimClockTag").textContent = `sim: ${data.sim.sim_iso} (${data.sim.speedup}x)`;
             if ($("clearingLastDayTag")) $("clearingLastDayTag").textContent = `last clearing: ${data.sim.last_clearing_date || "—"}`;
@@ -2648,9 +2899,12 @@ def render_live_js() -> str:
                 row.className = "live-feed-row";
                 const left = document.createElement("span");
                 left.className = "mono";
-                left.textContent = `${item.auth_date} · ${item.account_id} · auth ${item.authorization_code}`;
+                left.appendChild(document.createTextNode(`${item.auth_date} · `));
+                left.appendChild(makeAcctLink(item.account_id));
+                left.appendChild(document.createTextNode(` · auth ${item.authorization_code}`));
                 const right = document.createElement("span");
-                right.textContent = `CHF ${Number(item.posting_amount || 0).toFixed(2)} (${item.merchant_name || item.txn_type_code})`;
+                const lbl = item.merchant_name || TXN_TYPE_LABELS[item.txn_type_code] || item.txn_type_code;
+                right.textContent = `${fmtChfSwiss(item.posting_amount)} · ${lbl}`;
                 row.appendChild(left);
                 row.appendChild(right);
                 pendBox.appendChild(row);
@@ -2674,7 +2928,16 @@ def render_live_js() -> str:
                 left.className = "mono";
                 left.textContent = `${b.clearing_date} · ${b.file_name}`;
                 const right = document.createElement("span");
-                right.textContent = `${b.matched_count}/${b.total_records} matched · ${b.unmatched_count} exc · CHF ${Number(b.total_cleared_chf || 0).toFixed(2)}`;
+                right.textContent = `${b.matched_count}/${b.total_records} matched · ${b.unmatched_count} exc · ${fmtChfSwiss(b.total_cleared_chf)}`;
+                if (Number(b.unmatched_count || 0) > 0) {
+                  const jumpBtn = document.createElement("button");
+                  jumpBtn.type = "button";
+                  jumpBtn.className = "acct-link-btn";
+                  jumpBtn.style.marginLeft = "8px";
+                  jumpBtn.textContent = "Review Task";
+                  jumpBtn.addEventListener("click", () => setTab("tasks", { updateUrl: true, fromUser: true }));
+                  right.appendChild(jumpBtn);
+                }
                 row.appendChild(left);
                 row.appendChild(right);
                 batchBox.appendChild(row);
@@ -2713,13 +2976,42 @@ def render_live_js() -> str:
             card.className = "task-card";
             const head = document.createElement("div");
             head.className = "task-card-head";
+
+            const titleWrap = document.createElement("div");
+            titleWrap.style.display = "flex";
+            titleWrap.style.alignItems = "center";
+            titleWrap.style.gap = "8px";
+            titleWrap.style.flexWrap = "wrap";
             const title = document.createElement("strong");
-            title.textContent = `${t.name} (${t.task_definition_key || "userTask"})`;
-            const meta = document.createElement("span");
-            meta.className = "shift-tag mono";
-            meta.textContent = `task=${t.id} · proc=${t.process_instance_id} · assignee=${t.assignee || "unassigned"}`;
-            head.appendChild(title);
-            head.appendChild(meta);
+            title.textContent = t.name || "Human Task";
+            const ageTag = document.createElement("span");
+            ageTag.className = "hint";
+            ageTag.textContent = t.create_time ? `Opened ${fmtAge(t.create_time)} (${fmtIsoUtc(t.create_time)})` : "";
+            titleWrap.appendChild(title);
+            if (ageTag.textContent) titleWrap.appendChild(ageTag);
+
+            const metaWrap = document.createElement("div");
+            metaWrap.style.display = "flex";
+            metaWrap.style.alignItems = "center";
+            metaWrap.style.gap = "8px";
+            metaWrap.style.flexWrap = "wrap";
+            const assignPill = document.createElement("span");
+            assignPill.className = `status-pill ${t.assignee ? "is-active" : ""}`;
+            assignPill.textContent = t.assignee ? `Assigned: ${t.assignee}` : "Unassigned";
+            const procLink = document.createElement("button");
+            procLink.type = "button";
+            procLink.className = "btn-outline";
+            procLink.style.fontSize = "11px";
+            procLink.style.padding = "3px 8px";
+            procLink.textContent = "Inspect Process ↗";
+            procLink.addEventListener("click", () =>
+              openInspectorDetail("hackathon-flowable", t.process_instance_id)
+            );
+            metaWrap.appendChild(assignPill);
+            if (t.process_instance_id) metaWrap.appendChild(procLink);
+
+            head.appendChild(titleWrap);
+            head.appendChild(metaWrap);
             card.appendChild(head);
 
             if (t.description) {
@@ -2728,34 +3020,109 @@ def render_live_js() -> str:
               desc.textContent = t.description;
               card.appendChild(desc);
             }
+
             const vars = t.variables || {};
-            const varKeys = Object.keys(vars).filter(k => vars[k] !== null && vars[k] !== "" && typeof vars[k] !== "object");
-            if (varKeys.length) {
-              const vDiv = document.createElement("div");
-              vDiv.className = "mono";
-              vDiv.style.fontSize = "11.5px";
-              vDiv.style.color = "var(--muted)";
-              vDiv.textContent = varKeys.slice(0, 6).map(k => `${k}=${vars[k]}`).join(" · ");
-              card.appendChild(vDiv);
+            // Structured Clearing Exception Table when exception data is attached
+            let excRows = Array.isArray(vars.exceptionRecords) ? vars.exceptionRecords : [];
+            if (!excRows.length && vars.exceptionAccountId) {
+              excRows = [{
+                account_id: vars.exceptionAccountId,
+                authorization_code: vars.exceptionAuthCode || "—",
+                auth_amount_chf: vars.exceptionAuthAmountChf,
+                clearing_amount_chf: vars.exceptionClearingAmountChf,
+                variance_chf: vars.exceptionVarianceChf,
+                merchant_name: vars.exceptionMerchant || "—",
+                reason: vars.exceptionReason || "AMOUNT_VARIANCE",
+              }];
+            }
+            if (excRows.length) {
+              const tbl = document.createElement("table");
+              tbl.className = "exc-table";
+              const thead = document.createElement("thead");
+              const hr = document.createElement("tr");
+              ["Account", "Auth Code", "Auth CHF", "Clearing CHF", "Variance", "Merchant", "Reason"].forEach(h => {
+                const th = document.createElement("th");
+                th.textContent = h;
+                hr.appendChild(th);
+              });
+              thead.appendChild(hr);
+              tbl.appendChild(thead);
+              const tb = document.createElement("tbody");
+              excRows.slice(0, 10).forEach(ex => {
+                const tr = document.createElement("tr");
+                const tdAcct = document.createElement("td");
+                tdAcct.appendChild(makeAcctLink(ex.account_id));
+                tr.appendChild(tdAcct);
+                [
+                  ex.authorization_code || "—",
+                  ex.auth_amount_chf != null ? fmtChfSwiss(ex.auth_amount_chf) : "—",
+                  ex.clearing_amount_chf != null ? fmtChfSwiss(ex.clearing_amount_chf) : "—",
+                  ex.variance_chf != null ? `+${fmtChfSwiss(ex.variance_chf)}` : "—",
+                  ex.merchant_name || "—",
+                  ex.reason || "VARIANCE",
+                ].forEach(val => {
+                  const td = document.createElement("td");
+                  td.className = "mono";
+                  td.textContent = String(val);
+                  tr.appendChild(td);
+                });
+                tb.appendChild(tr);
+              });
+              tbl.appendChild(tb);
+              card.appendChild(tbl);
+            } else {
+              const domainKeys = Object.keys(vars).filter(
+                k => vars[k] !== null && vars[k] !== "" && typeof vars[k] !== "object"
+                  && !["apiBaseUrl", "internalToken", "driftSpike", "newAlertCount"].includes(k)
+              );
+              if (domainKeys.length) {
+                const vDiv = document.createElement("div");
+                vDiv.className = "mono";
+                vDiv.style.fontSize = "11.5px";
+                vDiv.style.color = "var(--muted)";
+                vDiv.textContent = domainKeys.slice(0, 6).map(k => `${k}: ${vars[k]}`).join(" · ");
+                card.appendChild(vDiv);
+              }
             }
 
             const actions = document.createElement("div");
             actions.className = "task-actions";
             const decSel = document.createElement("select");
-            ["APPROVED", "ESCALATED", "DISPUTED", "FALSE_POSITIVE"].forEach(optVal => {
+            const isClearingTask = t.task_definition_key === "resolve_clearing_exception";
+            const opts = isClearingTask
+              ? [
+                  ["MANUAL_MATCH", "Manual Match & Clear"],
+                  ["FORCE_CLEAR", "Force-Clear Variance"],
+                  ["DISPUTE", "Open Merchant Dispute"],
+                  ["REJECT", "Reject Record"],
+                ]
+              : [
+                  ["ESCALATE_FRAUD", "Escalate to Fraud Ops"],
+                  ["CONTACT_CUSTOMER", "Customer Outreach"],
+                  ["FALSE_POSITIVE", "Close — False Positive"],
+                  ["RESOLVED", "Mark Resolved"],
+                ];
+            opts.forEach(([val, lbl]) => {
               const o = document.createElement("option");
-              o.value = optVal;
-              o.textContent = optVal;
+              o.value = val;
+              o.textContent = lbl;
               decSel.appendChild(o);
             });
             const noteInput = document.createElement("input");
             noteInput.type = "text";
-            noteInput.placeholder = "Resolution note...";
+            noteInput.placeholder = "Analyst resolution note...";
             noteInput.style.flex = "1";
-            noteInput.style.minWidth = "160px";
+            noteInput.style.minWidth = "180px";
+
+            const setTaskBanner = (msg, isErr) => {
+              const el = $("tasksStatusMsg");
+              if (!el) return;
+              el.hidden = !msg;
+              el.textContent = msg;
+              el.classList.toggle("is-error", !!isErr);
+            };
 
             const doTaskAction = (action, bodyObj) => {
-              const statusElT = $("tasksStatusMsg");
               fetch(`/api/tasks/${encodeURIComponent(t.id)}/${action}`, {
                 method: "POST",
                 credentials: "same-origin",
@@ -2765,12 +3132,13 @@ def render_live_js() -> str:
                 .then(r => r.json().then(j => ({ ok: r.ok, status: r.status, body: j })))
                 .then(res => {
                   if (!res.ok) throw new Error(res.body.error || `HTTP ${res.status}`);
-                  if (statusElT) statusElT.textContent = `Task ${t.id}: ${action} succeeded.`;
+                  const verbs = { claim: "claimed", unclaim: "released to queue", complete: "completed" };
+                  setTaskBanner(`${t.name} ${verbs[action] || action}.`, false);
                   refreshTasks();
                   refreshInspector();
                 })
                 .catch(err => {
-                  if (statusElT) statusElT.textContent = `Task ${action} failed: ${err.message} (Sign in as Responder/Operator/Admin)`;
+                  setTaskBanner(`Task ${action} failed: ${err.message} (Responder/Operator/Admin required)`, true);
                 });
             };
 
@@ -2787,7 +3155,7 @@ def render_live_js() -> str:
             const completeBtn = document.createElement("button");
             completeBtn.type = "button";
             completeBtn.className = "btn-outline";
-            completeBtn.textContent = "Complete Task";
+            completeBtn.textContent = t.assignee ? "Complete Task" : "Claim & Complete";
             completeBtn.addEventListener("click", () =>
               doTaskAction("complete", { decision: decSel.value, comment: noteInput.value.trim() })
             );
@@ -2801,6 +3169,85 @@ def render_live_js() -> str:
           });
         })
         .catch(() => {});
+    };
+
+    const renderInspectorTable = () => {
+      const tbody = $("inspectorInstancesBody");
+      if (!tbody) return;
+      tbody.textContent = "";
+      const q = (($("inspectorSearchInput") && $("inspectorSearchInput").value) || "").trim().toLowerCase();
+      const procFilter = ($("inspectorProcessFilter") && $("inspectorProcessFilter").value) || "ALL";
+      const filtered = cachedInspectorInstances.filter(inst => {
+        const st = String(inst.status || inst.derivedStatus || "ACTIVE").toUpperCase();
+        const pk = String(inst.process_definition_key || inst.processDefinitionKey || "");
+        const id = String(inst.id || inst.processInstanceId || "");
+        if (currentInspStatus !== "ALL" && st !== currentInspStatus) return false;
+        if (procFilter !== "ALL" && pk !== procFilter) return false;
+        if (q && !id.toLowerCase().includes(q) && !pk.toLowerCase().includes(q) && !st.toLowerCase().includes(q)) {
+          return false;
+        }
+        return true;
+      });
+      if (!filtered.length) {
+        const tr = document.createElement("tr");
+        const td = document.createElement("td");
+        td.colSpan = 6;
+        td.className = "live-empty";
+        td.textContent = "No matching Flowable process instances.";
+        tr.appendChild(td);
+        tbody.appendChild(tr);
+        return;
+      }
+      filtered.forEach(inst => {
+        const tr = document.createElement("tr");
+        const instId = inst.id || inst.processInstanceId || "—";
+        const engId = inst.engine_id || inst.engineId || "hackathon-flowable";
+        const defKey = inst.process_definition_key || inst.processDefinitionKey || "";
+        const defLabel = inst.processDefinitionName || PROC_LABELS[defKey] || defKey || "—";
+        const st = String(inst.status || inst.derivedStatus || "ACTIVE").toUpperCase();
+        const startIso = inst.start_time || inst.startTime;
+        const endIso = inst.end_time || inst.endTime;
+        const durMs = inst.duration_ms ?? inst.durationInMillis ?? (
+          startIso && endIso ? (new Date(endIso).getTime() - new Date(startIso).getTime()) : null
+        );
+
+        const tdId = document.createElement("td");
+        tdId.className = "mono";
+        tdId.title = instId;
+        tdId.textContent = instId.length > 18 ? `${instId.slice(0, 8)}…${instId.slice(-6)}` : instId;
+        tr.appendChild(tdId);
+
+        const tdProc = document.createElement("td");
+        tdProc.textContent = defLabel;
+        tr.appendChild(tdProc);
+
+        const tdSt = document.createElement("td");
+        const stPill = document.createElement("span");
+        stPill.className = `status-pill ${st === "COMPLETED" ? "is-completed" : (st === "FAILED" ? "is-failed" : "is-active")}`;
+        stPill.textContent = st;
+        tdSt.appendChild(stPill);
+        tr.appendChild(tdSt);
+
+        const tdStart = document.createElement("td");
+        tdStart.className = "mono";
+        tdStart.textContent = fmtIsoUtc(startIso);
+        tr.appendChild(tdStart);
+
+        const tdDur = document.createElement("td");
+        tdDur.className = "mono";
+        tdDur.textContent = st === "ACTIVE" ? `running (${fmtAge(startIso)})` : fmtDurationMs(durMs);
+        tr.appendChild(tdDur);
+
+        const tdAct = document.createElement("td");
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "btn-outline";
+        btn.textContent = "Inspect";
+        btn.addEventListener("click", () => openInspectorDetail(engId, instId));
+        tdAct.appendChild(btn);
+        tr.appendChild(tdAct);
+        tbody.appendChild(tr);
+      });
     };
 
     const refreshInspector = () => {
@@ -2826,75 +3273,54 @@ def render_live_js() -> str:
           if (engRow) {
             engRow.textContent = "";
             (data.engines || []).forEach(eng => {
-              const c = document.createElement("div");
-              c.className = "clearing-mini-kpi";
-              const k = document.createElement("div");
-              k.className = "k";
-              k.textContent = eng.name || eng.id || "Engine";
-              const v = document.createElement("div");
-              v.className = "v";
-              v.textContent = eng.status || eng.health || (eng.reachable === false ? "DOWN" : "UP");
-              c.appendChild(k);
-              c.appendChild(v);
-              engRow.appendChild(c);
+              const name = eng.name || eng.id || "Flowable";
+              const up = eng.reachable !== false && eng.status !== "DOWN";
+              const pill = document.createElement("span");
+              pill.className = `status-pill ${up ? "is-completed" : "is-failed"}`;
+              pill.textContent = `${name} · ${up ? "UP" : "DOWN"}`;
+              engRow.appendChild(pill);
+              if (eng.engineVersion) {
+                const vSpan = document.createElement("span");
+                vSpan.className = "mono";
+                vSpan.style.color = "var(--muted)";
+                vSpan.textContent = `Flowable ${eng.engineVersion}`;
+                engRow.appendChild(vSpan);
+              }
+              const dlq = eng.jobLanes ? Number(eng.jobLanes.deadletter || 0) : 0;
+              const starts24h = eng.throughput && eng.throughput.starts24h ? Number(eng.throughput.starts24h.current || 0) : null;
+              const statSpan = document.createElement("span");
+              statSpan.className = "hint";
+              statSpan.textContent = starts24h !== null
+                ? `${starts24h} starts (24h) · ${dlq} dead-letter jobs`
+                : `${dlq} dead-letter jobs`;
+              engRow.appendChild(statSpan);
             });
           }
-          const tbody = $("inspectorInstancesBody");
-          if (!tbody) return;
-          tbody.textContent = "";
-          const insts = data.instances || [];
-          if (!insts.length) {
-            const tr = document.createElement("tr");
-            const td = document.createElement("td");
-            td.colSpan = 5;
-            td.className = "live-empty";
-            td.textContent = "No Flowable process instances recorded yet.";
-            tr.appendChild(td);
-            tbody.appendChild(tr);
-            return;
-          }
-          insts.forEach(inst => {
-            const tr = document.createElement("tr");
-            const instId = inst.id || inst.processInstanceId || "—";
-            const engId = inst.engine_id || inst.engineId || "engine-7";
-            const defName = inst.process_definition_key || inst.processDefinitionKey || inst.processDefinitionName || "—";
-            const st = inst.status || inst.derivedStatus || "ACTIVE";
-            const started = inst.start_time || inst.startTime || "—";
-
-            [instId, defName, st, started].forEach(txt => {
-              const td = document.createElement("td");
-              td.className = "mono";
-              td.textContent = String(txt);
-              tr.appendChild(td);
-            });
-            const tdAct = document.createElement("td");
-            const btn = document.createElement("button");
-            btn.type = "button";
-            btn.className = "btn-outline";
-            btn.textContent = "Inspect";
-            btn.addEventListener("click", () => {
-              fetch(`/api/inspector/instances/${encodeURIComponent(engId)}/${encodeURIComponent(instId)}`, {
-                credentials: "same-origin",
-                cache: "no-store"
-              })
-                .then(r => (r.ok ? r.json() : null))
-                .then(d => {
-                  const wrap = $("inspectorDetailWrap");
-                  const box = $("inspectorDetailBox");
-                  const ttl = $("inspectorDetailTitle");
-                  if (wrap) wrap.hidden = false;
-                  if (ttl) ttl.textContent = `Instance ${instId} (${engId})`;
-                  if (box) box.textContent = JSON.stringify(d, null, 2);
-                })
-                .catch(() => {});
-            });
-            tdAct.appendChild(btn);
-            tr.appendChild(tdAct);
-            tbody.appendChild(tr);
-          });
+          cachedInspectorInstances = data.instances || [];
+          renderInspectorTable();
         })
         .catch(() => {});
     };
+
+    if ($("inspectorSearchInput")) $("inspectorSearchInput").addEventListener("input", renderInspectorTable);
+    if ($("inspectorProcessFilter")) $("inspectorProcessFilter").addEventListener("change", renderInspectorTable);
+    document.querySelectorAll("[data-insp-status]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        currentInspStatus = btn.dataset.inspStatus || "ALL";
+        document.querySelectorAll("[data-insp-status]").forEach(b => b.classList.toggle("active", b === btn));
+        renderInspectorTable();
+      });
+    });
+    if ($("inspectorDetailCloseBtn")) {
+      $("inspectorDetailCloseBtn").addEventListener("click", () => {
+        if ($("inspectorDetailWrap")) $("inspectorDetailWrap").hidden = true;
+      });
+    }
+    if ($("inspectorOpenTaskBtn")) {
+      $("inspectorOpenTaskBtn").addEventListener("click", () => {
+        setTab("tasks", { updateUrl: true, fromUser: true });
+      });
+    }
 
     if ($("authUserBtn")) $("authUserBtn").addEventListener("click", openAuthModal);
     if ($("liveOpenLoginBtn")) $("liveOpenLoginBtn").addEventListener("click", openAuthModal);

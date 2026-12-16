@@ -164,15 +164,21 @@ class FlowableClient:
         if not process_key.strip():
             raise ValueError("process_key must be a non-empty string")
 
-        merged: dict[str, Any] = {
-            "apiBaseUrl": api_base_url.rstrip("/"),
-            "internalToken": internal_token,
-            "trigger": trigger,
-            "scenario": scenario,
-            "driftSpike": False,
-            "fraudSurge": False,
-            "newAlertCount": 0,
-        }
+        merged: dict[str, Any] = {}
+        if process_key == PROCESS_ID:
+            merged.update(
+                {
+                    "apiBaseUrl": api_base_url.rstrip("/"),
+                    "internalToken": internal_token,
+                    "trigger": trigger,
+                    "scenario": scenario,
+                    "driftSpike": False,
+                    "fraudSurge": False,
+                    "newAlertCount": 0,
+                }
+            )
+        else:
+            merged.update({"trigger": trigger, "scenario": scenario})
         if variables:
             merged.update(variables)
 
@@ -259,7 +265,11 @@ class FlowableClient:
                 for v in raw_vars:
                     if isinstance(v, Mapping) and v.get("name"):
                         vname = str(v["name"])
-                        if "token" in vname.lower() or "password" in vname.lower():
+                        if (
+                            "token" in vname.lower()
+                            or "password" in vname.lower()
+                            or vname in {"apiBaseUrl", "internalToken"}
+                        ):
                             continue
                         vars_map[vname] = v.get("value")
             tasks.append(

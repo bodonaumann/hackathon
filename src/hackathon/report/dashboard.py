@@ -1192,6 +1192,10 @@ function setTab(name, { updateUrl = true, replaceUrl = false, fromUser = false }
     b.setAttribute("aria-selected", on ? "true" : "false");
   });
   document.querySelectorAll(".tab-panel").forEach(p => p.classList.toggle("active", p.id === "panel-" + target));
+  const dsSelWrap = document.querySelector(".ds-selector");
+  if (dsSelWrap) {
+    dsSelWrap.style.display = ["live", "tasks", "inspector"].includes(target) ? "none" : "";
+  }
   if (updateUrl) syncTabUrl(target, replaceUrl);
   if (target === "technical") requestAnimationFrame(renderPCA);
   if (typeof window.__onLiveTabToggle === "function") window.__onLiveTabToggle(target === "live", target);
@@ -1226,6 +1230,7 @@ function applyFilter(patch, {jumpToCustomers = true} = {}) {
     document.getElementById("explorerCard").scrollIntoView({behavior: "smooth", block: "start"});
   }
 }
+window.applyFilter = applyFilter;
 
 function clearFilters() {
   selectedAccountId = null;

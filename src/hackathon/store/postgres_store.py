@@ -1565,7 +1565,22 @@ class PostgresStore:
                             (batch_id, str(row[0])),
                         )
                     unmatched_count += 1
-                    unmatched_items.append(dict(item))
+                    unmatched_items.append(
+                        {
+                            "account_id": acct_id,
+                            "authorization_code": auth_code,
+                            "auth_amount_chf": round(float(row[8]), 2) if row is not None else None,
+                            "clearing_amount_chf": round(clr_amt, 2),
+                            "variance_chf": round(clr_amt - float(row[8]), 2)
+                            if row is not None
+                            else round(clr_amt, 2),
+                            "merchant_name": str(row[12] or "") if row is not None else "",
+                            "auth_date": str(row[3] or clearing_date)
+                            if row is not None
+                            else clearing_date,
+                            "reason": "AMOUNT_VARIANCE" if row is not None else "NO_MATCHING_AUTH",
+                        }
+                    )
 
             status = "PARTIAL_EXCEPTIONS" if unmatched_count > 0 else "COMPLETED"
             cur.execute(
@@ -1631,6 +1646,14 @@ class PostgresStore:
             "recent_batches": [dict(zip(b_cols, r, strict=True)) for r in batch_rows],
             "recent_pending": self.list_authorized_transactions(status="PENDING", limit=limit),
         }
+
+    def next_clearing_sequence(self, clearing_date: str) -> int:
+        with self._pool.connection() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM clearing_batches WHERE clearing_date = %s::date",
+                (clearing_date,),
+            ).fetchone()
+            return (int(row[0]) if row else 0) + 1
 
     def get_user_profile(self, username: str) -> dict[str, Any] | None:
         uname = username.strip().lower()

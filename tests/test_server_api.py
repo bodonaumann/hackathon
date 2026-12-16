@@ -2067,11 +2067,25 @@ def test_auth_profiles_speedup_clearing_tasks_and_inspector_flow() -> None:
                 assert clr_after["unmatched_count"] == 1
                 assert clr_after["cleared_total_count"] == 2
 
-                # Open Flowable clearing exception task appears in /api/tasks -> claim -> complete
+                # Open Flowable clearing exception task appears in /api/tasks with exception record details -> claim -> complete
                 tasks_resp = (await op.get("/api/tasks")).json()
                 assert tasks_resp["count"] == 1
-                tid = tasks_resp["tasks"][0]["id"]
-                assert tasks_resp["tasks"][0]["task_definition_key"] == "resolve_clearing_exception"
+                first_task = tasks_resp["tasks"][0]
+                tid = first_task["id"]
+                assert first_task["task_definition_key"] == "resolve_clearing_exception"
+                assert "apiBaseUrl" not in first_task["variables"]
+                assert first_task["variables"]["exceptionAccountId"]
+                assert len(first_task["variables"]["exceptionRecords"]) == 1
+                assert batch["file_name"].endswith("_0001.csv")
+
+                # Second clearing run same day increments filename to _0002.csv and reconciles exact cleared delta
+                rt.ingest_events([_make_event(99, amount_chf=42.5)], broadcast=True)
+                clr_run2 = await op.post("/api/clearing/run", json={"inject_exception": False})
+                assert clr_run2.status_code == 200
+                batch2 = clr_run2.json()["batch"]
+                assert batch2["file_name"].endswith("_0002.csv")
+                assert batch2["matched_count"] == 1
+                assert (await op.get("/api/clearing/status")).json()["cleared_total_count"] == 3
 
                 claim = await op.post(f"/api/tasks/{tid}/claim", json={})
                 assert claim.status_code == 200

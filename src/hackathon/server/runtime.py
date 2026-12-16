@@ -786,23 +786,23 @@ class LiveRuntime:
         pending = await anyio.to_thread.run_sync(
             lambda: self.store.list_authorized_transactions(status="PENDING", limit=500)
         )
+        seq = await anyio.to_thread.run_sync(self.store.next_clearing_sequence, eff_date)
         with self._lock:
-            self._clearing_seq += 1
-            seq = self._clearing_seq
+            self._clearing_seq = max(self._clearing_seq + 1, seq)
             self._last_clearing_sim_day = eff_date
 
-        batch_id = f"CLR-{eff_date.replace('-', '')}-{seq:04d}-{uuid.uuid4().hex[:6]}"
+        batch_suffix = uuid.uuid4().hex[:6]
+        batch_id = f"CLR-{eff_date.replace('-', '')}-{seq:04d}-{batch_suffix}"
         file_name = f"clearing_{eff_date.replace('-', '')}_{seq:04d}.csv"
 
         records: list[dict[str, Any]] = []
         for idx, auth in enumerate(pending):
             amt = float(auth.get("posting_amount", 0.0))
-            # Optional realistic exception (~1 variance record on large batches or explicit inject)
             if inject_exception and idx == 0:
                 amt = round(amt * 1.35 + 12.0, 2)
             records.append(
                 {
-                    "transaction_id": f"2026{seq:04d}{idx + 1:08d}",
+                    "transaction_id": f"CLR-{eff_date.replace('-', '')}-{seq:04d}-{batch_suffix}-{idx + 1:05d}",
                     "account_id": auth["account_id"],
                     "authorization_code": auth["authorization_code"],
                     "posting_amount": amt,
@@ -825,14 +825,24 @@ class LiveRuntime:
             {"kind": "clearing_batch", "data": public_batch},
         )
 
-        # Spawn Flowable clearingExceptionReview human task when unmatched exceptions occur
+        # Spawn Flowable clearingExceptionReview human task with full exception records for analyst review
         if int(result.get("unmatched_count", 0)) > 0:
+            unmatched_items = list(result.get("unmatched_items") or [])[:25]
+            first_exc = unmatched_items[0] if unmatched_items else {}
             exc_vars = {
                 "batchId": batch_id,
                 "clearingDate": eff_date,
                 "fileName": file_name,
                 "unmatchedCount": int(result["unmatched_count"]),
                 "matchedCount": int(result["matched_count"]),
+                "exceptionAccountId": str(first_exc.get("account_id") or ""),
+                "exceptionAuthCode": str(first_exc.get("authorization_code") or ""),
+                "exceptionAuthAmountChf": first_exc.get("auth_amount_chf"),
+                "exceptionClearingAmountChf": first_exc.get("clearing_amount_chf"),
+                "exceptionVarianceChf": first_exc.get("variance_chf"),
+                "exceptionMerchant": str(first_exc.get("merchant_name") or ""),
+                "exceptionReason": str(first_exc.get("reason") or "AMOUNT_VARIANCE"),
+                "exceptionRecords": unmatched_items,
                 "scenario": self.scenario,
             }
             if self.flowable is not None:
