@@ -1,0 +1,33 @@
+# Spring Boot profile `hackathon` for x3kcl/process-inspector-bff.
+# Configures a single Flowable 7.1 engine pointing to hackathon's internal `flowable` service.
+inspector:
+  registry:
+    source: config
+    egress-allowlist:
+      - flowable
+      - localhost
+      - 127.0.0.0/8
+    egress-ports:
+      - 8080
+  engines:
+    - id: hackathon-flowable
+      name: "Hackathon Flowable 7.1"
+      base-url: "${INSPECTOR_ENGINE_7_BASE_URL:http://flowable:8080/flowable-rest/service}"
+      environment: dev
+      accent-color: "#38bdf8"
+      enabled: true
+      mode: read-write
+      auth:
+        type: basic
+        username: "${FLOWABLE_USER:rest-admin}"
+        password-ref: ENGINE_7_PASSWORD
+      timeouts:
+        connect-ms: 2000
+        read-ms: 10000
+        write-ms: 10000
+      max-page-size: 200
+      dlq-scan-cap: 5000
+      alarm-thresholds:
+        oldest-job-warn-min: 5
+        oldest-job-crit-min: 15
+        overdue-timer-grace-s: 60

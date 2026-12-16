@@ -42,6 +42,7 @@ EXPECTED_BPMN_NODES = (
     "alert_or_drift_gate",
     "publish_snapshot",
     "triage_alerts",
+    "review_triaged_alerts",
     "endNormal",
     "endAlert",
 )
@@ -197,7 +198,7 @@ def test_bpmn_svg_nodes_match_flowable_xml_verbatim(rendered_html: str) -> None:
     assert proc.attrib["id"] == "portfolioMonitor"
 
     xml_node_ids = []
-    for tag in ("startEvent", "serviceTask", "exclusiveGateway", "endEvent"):
+    for tag in ("startEvent", "serviceTask", "userTask", "exclusiveGateway", "endEvent"):
         for el in proc.findall(f"bpmn:{tag}", BPMN_NS):
             xml_node_ids.append(el.attrib["id"])
 

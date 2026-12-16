@@ -814,6 +814,7 @@ __LIVE_CSS__
     </div>
   </div>
   <div class="header-right">
+    <button class="btn-outline" id="authUserBtn" type="button" hidden>Sign In</button>
     <button class="btn-outline" id="themeBtn" title="Switch light / dark theme">Light Mode</button>
     <button class="btn-outline" id="printBtn">Print / PDF Report</button>
   </div>
@@ -1148,7 +1149,7 @@ function calcJSD(pMap, qMap, keys) {
   return Math.max(0, Math.min(1, jsd));
 }
 
-const VALID_TABS = ["live", "overview", "customers", "technical"];
+const VALID_TABS = ["live", "tasks", "inspector", "overview", "customers", "technical"];
 
 function readTabFromUrl() {
   try {
@@ -1179,8 +1180,10 @@ function syncTabUrl(name, replace = false) {
 
 function setTab(name, { updateUrl = true, replaceUrl = false, fromUser = false } = {}) {
   let target = VALID_TABS.includes(name) ? name : "overview";
-  const liveBtn = document.getElementById("tab-live");
-  if (target === "live" && (!liveBtn || liveBtn.hidden)) target = "overview";
+  const targetBtn = document.getElementById("tab-" + target);
+  if (["live", "tasks", "inspector"].includes(target) && (!targetBtn || targetBtn.hidden)) {
+    target = "overview";
+  }
   if (fromUser) window.__userPickedTab = true;
   activeTab = target;
   document.querySelectorAll(".tab-btn").forEach(b => {
@@ -1191,7 +1194,7 @@ function setTab(name, { updateUrl = true, replaceUrl = false, fromUser = false }
   document.querySelectorAll(".tab-panel").forEach(p => p.classList.toggle("active", p.id === "panel-" + target));
   if (updateUrl) syncTabUrl(target, replaceUrl);
   if (target === "technical") requestAnimationFrame(renderPCA);
-  if (typeof window.__onLiveTabToggle === "function") window.__onLiveTabToggle(target === "live");
+  if (typeof window.__onLiveTabToggle === "function") window.__onLiveTabToggle(target === "live", target);
 }
 window.setTab = setTab;
 

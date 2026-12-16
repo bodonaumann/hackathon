@@ -33,7 +33,7 @@ WORKDIR /app
 
 COPY --from=builder --chown=10001:10001 /app/.venv /app/.venv
 COPY --chown=10001:10001 src/hackathon /app/src/hackathon
-COPY --chown=10001:10001 workflows/portfolio_monitor.bpmn20.xml /app/workflows/portfolio_monitor.bpmn20.xml
+COPY --chown=10001:10001 workflows /app/workflows
 
 USER 10001:10001
 

@@ -62,6 +62,9 @@ class InMemoryEventStore:
         self._canonical_tables: dict[str, dict[str, dict[str, str]]] = {
             tbl: {} for tbl in CANONICAL_LOAD_ORDER
         }
+        self._authorized_txns: dict[str, dict[str, Any]] = {}
+        self._clearing_batches: list[dict[str, Any]] = []
+        self._user_profiles: dict[str, dict[str, Any]] = {}
         self._listeners: dict[
             str, list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any] | None]]]
         ] = {ch: [] for ch in ALLOWED_CHANNELS}
@@ -413,6 +416,168 @@ class InMemoryEventStore:
                     "statement_math_ok_rate": round(stmt_ok / stmt_n, 6) if stmt_n else 1.0,
                 },
             }
+
+    def save_authorized_transactions(self, txns: Sequence[dict[str, Any]]) -> int:
+        if not txns:
+            return 0
+        inserted = 0
+        with self._lock:
+            for item in txns:
+                aid = str(item["auth_id"])
+                if aid not in self._authorized_txns:
+                    rec = dict(item)
+                    rec.setdefault("status", "PENDING")
+                    rec.setdefault("clearing_batch_id", None)
+                    rec.setdefault("matched_transaction_id", None)
+                    rec.setdefault("cleared_ts_ms", None)
+                    self._authorized_txns[aid] = rec
+                    inserted += 1
+        return inserted
+
+    def list_authorized_transactions(
+        self, *, status: str | None = None, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = [
+                dict(r)
+                for r in self._authorized_txns.values()
+                if status is None or r.get("status") == status
+            ]
+        rows.sort(key=lambda r: (int(r.get("created_ts_ms", 0)), str(r.get("auth_id", ""))), reverse=True)
+        return rows[:limit]
+
+    def run_clearing_batch(
+        self,
+        *,
+        batch_id: str,
+        clearing_date: str,
+        file_name: str,
+        clearing_records: Sequence[dict[str, Any]],
+        now_ms: int,
+    ) -> dict[str, Any]:
+        matched_count = 0
+        unmatched_count = 0
+        total_cleared_chf = 0.0
+        unmatched_items: list[dict[str, Any]] = []
+        with self._lock:
+            pending_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+            for rec in self._authorized_txns.values():
+                if rec.get("status") == "PENDING":
+                    key = (str(rec["account_id"]), str(rec["authorization_code"]))
+                    pending_by_key[key] = rec
+
+            cleared_bucket = self._canonical_tables["cleared_transactions"]
+            for idx, item in enumerate(clearing_records, start=1):
+                key = (str(item.get("account_id", "")), str(item.get("authorization_code", "")))
+                auth = pending_by_key.get(key)
+                clr_amt = float(item.get("posting_amount", 0.0))
+                if auth is not None and abs(float(auth.get("posting_amount", 0.0)) - clr_amt) <= max(
+                    0.05, 0.05 * float(auth.get("posting_amount", 0.0))
+                ):
+                    txn_id = str(item.get("transaction_id") or f"CLR-{batch_id}-{idx:06d}")
+                    auth["status"] = "MATCHED"
+                    auth["clearing_batch_id"] = batch_id
+                    auth["matched_transaction_id"] = txn_id
+                    auth["cleared_ts_ms"] = now_ms
+                    cleared_bucket[txn_id] = {
+                        "transaction_id": txn_id,
+                        "account_id": str(auth["account_id"]),
+                        "txn_type_code": str(auth["txn_type_code"]),
+                        "txn_date": str(auth["auth_date"]),
+                        "txn_currency": str(auth["txn_currency"]),
+                        "txn_amount": str(auth["txn_amount"]),
+                        "posting_currency": str(auth["posting_currency"]),
+                        "posting_amount": f"{clr_amt:.2f}",
+                        "card_number_hash": str(auth.get("card_number_hash") or ""),
+                        "debit_credit_code": str(auth["debit_credit_code"]),
+                        "mcc": str(auth.get("mcc") or ""),
+                        "on_statement_flag": "1",
+                        "txn_time": str(auth.get("auth_time") or "00:00:00"),
+                        "txn_description": str(auth.get("merchant_name") or ""),
+                        "posting_date": clearing_date,
+                        "markup_pct": "",
+                        "markup_amt": "",
+                        "exchange_rate": "",
+                        "authorization_code": str(auth["authorization_code"]),
+                        "merchant_id": str(auth.get("merchant_id") or ""),
+                        "merchant_name": str(auth.get("merchant_name") or ""),
+                        "merchant_city": str(auth.get("merchant_city") or ""),
+                        "merchant_country": str(auth.get("merchant_country") or ""),
+                        "terminal_id": str(auth.get("terminal_id") or ""),
+                        "dcc_flag": "1" if auth.get("dcc_flag") else "0",
+                    }
+                    matched_count += 1
+                    total_cleared_chf += clr_amt
+                else:
+                    if auth is not None:
+                        auth["status"] = "UNMATCHED"
+                        auth["clearing_batch_id"] = batch_id
+                    unmatched_count += 1
+                    unmatched_items.append(dict(item))
+
+            status = "PARTIAL_EXCEPTIONS" if unmatched_count > 0 else "COMPLETED"
+            batch = {
+                "batch_id": batch_id,
+                "clearing_date": clearing_date,
+                "file_name": file_name,
+                "total_records": len(clearing_records),
+                "matched_count": matched_count,
+                "unmatched_count": unmatched_count,
+                "total_cleared_chf": round(total_cleared_chf, 2),
+                "status": status,
+                "created_ts_ms": now_ms,
+                "unmatched_items": unmatched_items,
+            }
+            self._clearing_batches.append(batch)
+            return dict(batch)
+
+    def clearing_summary(self, *, limit: int = 10) -> dict[str, Any]:
+        with self._lock:
+            pending = [r for r in self._authorized_txns.values() if r.get("status") == "PENDING"]
+            matched = sum(1 for r in self._authorized_txns.values() if r.get("status") == "MATCHED")
+            unmatched = sum(
+                1 for r in self._authorized_txns.values() if r.get("status") == "UNMATCHED"
+            )
+            pending_chf = sum(float(r.get("posting_amount", 0.0)) for r in pending)
+            cleared_total = len(self._canonical_tables["cleared_transactions"])
+            recent_batches = sorted(
+                self._clearing_batches, key=lambda b: int(b["created_ts_ms"]), reverse=True
+            )[:limit]
+            recent_pending = sorted(
+                pending, key=lambda r: int(r.get("created_ts_ms", 0)), reverse=True
+            )[:limit]
+            return {
+                "pending_count": len(pending),
+                "pending_chf": round(pending_chf, 2),
+                "matched_count": matched,
+                "unmatched_count": unmatched,
+                "cleared_total_count": cleared_total,
+                "recent_batches": [
+                    {k: v for k, v in b.items() if k != "unmatched_items"} for b in recent_batches
+                ],
+                "recent_pending": [dict(r) for r in recent_pending],
+            }
+
+    def get_user_profile(self, username: str) -> dict[str, Any] | None:
+        with self._lock:
+            prof = self._user_profiles.get(username.strip().lower())
+            return dict(prof) if prof is not None else None
+
+    def upsert_user_profile(self, profile: dict[str, Any]) -> dict[str, Any]:
+        uname = str(profile["username"]).strip().lower()
+        clean = {
+            "username": uname,
+            "display_name": str(profile.get("display_name") or uname).strip(),
+            "email": str(profile.get("email") or "").strip(),
+            "role": str(profile.get("role") or "VIEWER").strip().upper(),
+            "theme": "light" if str(profile.get("theme", "dark")).lower() == "light" else "dark",
+            "default_speedup": max(1, int(profile.get("default_speedup", 1))),
+            "notes": str(profile.get("notes") or "")[:500],
+            "updated_ts_ms": int(profile.get("updated_ts_ms") or int(time.time() * 1000)),
+        }
+        with self._lock:
+            self._user_profiles[uname] = clean
+            return dict(clean)
 
     def notify_channel(self, payload: dict[str, Any], channel: str = "hackathon_events") -> None:
         ch, raw = encode_notify_payload(payload, channel)

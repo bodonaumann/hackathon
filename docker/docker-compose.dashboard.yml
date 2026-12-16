@@ -107,6 +107,11 @@ services:
       INGEST_TOKEN: ${INGEST_TOKEN:?INGEST_TOKEN must be set}
       INTERNAL_BPMN_TOKEN: ${INTERNAL_BPMN_TOKEN:?INTERNAL_BPMN_TOKEN must be set}
       ADMIN_TOKEN: ${ADMIN_TOKEN:-}
+      INSPECTOR_URL: http://backend:8080
+      INSPECTOR_PUBLIC_URL: https://pi-hackathon.naumann.cloud
+      INSPECTOR_API_USER: ${INSPECTOR_API_USER:-operator}
+      INSPECTOR_API_PASSWORD: ${INSPECTOR_DEV_PASSWORD:-}
+      SESSION_SECRET: ${INTERNAL_BPMN_TOKEN:?INTERNAL_BPMN_TOKEN must be set}
       DEMO_GENERATOR_ENABLED: ${DEMO_GENERATOR_ENABLED:-true}
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"]
@@ -121,6 +126,81 @@ services:
         max-file: "3"
     networks:
       - hackathon_internal
+
+  inspector-bff:
+    image: ghcr.io/x3kcl/process-inspector-bff@sha256:f569ef4a4805ca542a1a3bde56254d4edf891eb69d04acb1bb3ffc6e35f7a0b5
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      flowable:
+        condition: service_healthy
+    environment:
+      SERVER_PORT: "8080"
+      SERVER_FORWARD_HEADERS_STRATEGY: framework
+      SPRING_PROFILES_ACTIVE: hackathon
+      INSPECTOR_DB_URL: jdbc:postgresql://db:5432/${POSTGRES_DB:-hackathon}?currentSchema=inspector
+      INSPECTOR_DB_USER: ${POSTGRES_USER:-hackathon}
+      INSPECTOR_DB_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
+      INSPECTOR_ENGINE_7_BASE_URL: http://flowable:8080/flowable-rest/service
+      FLOWABLE_USER: ${FLOWABLE_USER:-rest-admin}
+      ENGINE_7_PASSWORD: ${FLOWABLE_PASSWORD:?FLOWABLE_PASSWORD must be set}
+      INSPECTOR_DEV_PASSWORD: ${INSPECTOR_DEV_PASSWORD:-}
+    volumes:
+      - ./inspector-hackathon.yml:/app/config/application-hackathon.yml:ro
+    mem_limit: 512m
+    cpus: "1.0"
+    pids_limit: 128
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/actuator/health"]
+      interval: 15s
+      timeout: 5s
+      start_period: 45s
+      retries: 5
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      hackathon_internal:
+        aliases:
+          - backend
+
+  inspector-web:
+    image: ghcr.io/x3kcl/process-inspector-web@sha256:f35816f9a7c362cac59912550a2b75de78a5c6786b8ac0d59068b265de345bf2
+    restart: unless-stopped
+    depends_on:
+      inspector-bff:
+        condition: service_healthy
+    mem_limit: 128m
+    cpus: "0.5"
+    pids_limit: 64
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/"]
+      interval: 15s
+      timeout: 5s
+      start_period: 5s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - docker_discovery
+      - hackathon_internal
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=docker_discovery"
+      - "traefik.http.routers.hackathon-inspector.entrypoints=websecure"
+      - "traefik.http.routers.hackathon-inspector.rule=Host(`pi-hackathon.naumann.cloud`)"
+      - "traefik.http.routers.hackathon-inspector.tls.certresolver=mytlschallenge"
+      - "traefik.http.services.hackathon-inspector.loadbalancer.server.port=80"
 
   web:
     image: nginxinc/nginx-unprivileged:1.27-alpine

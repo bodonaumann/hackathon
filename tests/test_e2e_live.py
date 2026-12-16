@@ -1923,12 +1923,22 @@ def test_e2e_real_flowable_and_postgres_fraud_surge_escalation() -> None:
                 f"Expected real Flowable processInstanceId, got fallback run_id={run_id!r}"
             )
 
-            # Verify real Flowable 7.1.0 historic trace took flow_alert -> triage_alerts -> endAlert
-            # Poll boundedly so Flowable finishes endAlert & commits its PG CommandContext txn
-            # before trace assertions and server/schema teardown.
+            # Verify real Flowable 7.1.0 historic trace took flow_alert -> triage_alerts ->
+            # review_triaged_alerts (human userTask), then claim/complete it and verify endAlert.
             async with FlowableClient(
                 FLOWABLE_URL, username=flowable_user, password=flowable_pass
             ) as flw:
+                await _wait_for_flowable_trace(
+                    flw, run_id, "review_triaged_alerts", timeout_s=10.0, poll_s=0.1
+                )
+                open_tasks = await flw.list_tasks(size=50)
+                matching_tasks = [t for t in open_tasks if t["process_instance_id"] == run_id]
+                assert matching_tasks, f"Expected review_triaged_alerts userTask for {run_id}"
+                tid = matching_tasks[0]["id"]
+                await flw.claim_task(tid, "operator")
+                await flw.complete_task(
+                    tid, variables={"resolutionDecision": "APPROVED", "resolvedBy": "operator"}
+                )
                 trace = await _wait_for_flowable_trace(
                     flw, run_id, "endAlert", timeout_s=10.0, poll_s=0.1
                 )
@@ -1940,6 +1950,7 @@ def test_e2e_real_flowable_and_postgres_fraud_surge_escalation() -> None:
                     "reclassify_portfolio",
                     "alert_or_drift_gate",
                     "triage_alerts",
+                    "review_triaged_alerts",
                     "endAlert",
                 ):
                     assert expected_id in activity_ids, (

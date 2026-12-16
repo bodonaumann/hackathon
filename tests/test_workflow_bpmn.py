@@ -107,7 +107,7 @@ def test_bpmn_xml_structure_tasks_headers_and_gateway_juel() -> None:
     assert start_ids == ["startMonitor"]
     assert set(end_ids) == {"endNormal", "endAlert"}
 
-    # Canonical 9 node IDs preserved for Live Monitor BPMN SVG compatibility
+    # Canonical 10 node IDs preserved for Live Monitor BPMN SVG compatibility
     canonical_node_ids = {
         "startMonitor",
         "gather_window",
@@ -116,12 +116,19 @@ def test_bpmn_xml_structure_tasks_headers_and_gateway_juel() -> None:
         "alert_or_drift_gate",
         "publish_snapshot",
         "triage_alerts",
+        "review_triaged_alerts",
         "endNormal",
         "endAlert",
     }
     actual_node_ids = {
         el.attrib["id"]
-        for tag in ("bpmn:startEvent", "bpmn:serviceTask", "bpmn:exclusiveGateway", "bpmn:endEvent")
+        for tag in (
+            "bpmn:startEvent",
+            "bpmn:serviceTask",
+            "bpmn:userTask",
+            "bpmn:exclusiveGateway",
+            "bpmn:endEvent",
+        )
         for el in process.findall(tag, NS)
     }
     assert actual_node_ids == canonical_node_ids
@@ -193,7 +200,8 @@ def test_bpmn_xml_structure_tasks_headers_and_gateway_juel() -> None:
     assert ("alert_or_drift_gate", "publish_snapshot") in edges
     assert ("alert_or_drift_gate", "triage_alerts") in edges
     assert ("publish_snapshot", "endNormal") in edges
-    assert ("triage_alerts", "endAlert") in edges
+    assert ("triage_alerts", "review_triaged_alerts") in edges
+    assert ("review_triaged_alerts", "endAlert") in edges
 
     normal_flow = flows["flow_normal"]
     assert normal_flow.attrib["sourceRef"] == "alert_or_drift_gate"

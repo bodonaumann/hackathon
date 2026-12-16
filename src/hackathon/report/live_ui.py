@@ -38,6 +38,7 @@ BPMN_NODE_IDS: tuple[str, ...] = (
     "alert_or_drift_gate",
     "publish_snapshot",
     "triage_alerts",
+    "review_triaged_alerts",
     "endNormal",
     "endAlert",
 )
@@ -297,19 +298,72 @@ def render_live_css() -> str:
 
 @media print {
   #panel-live:not(.live-enabled) { display: none !important; }
+  #panel-tasks, #panel-inspector, #authModalBackdrop { display: none !important; }
   #fraudSurgeBanner[hidden] { display: none !important; }
   .live-toolbar, .presenter-bar, #liveLockBtn, #jumpToLiveBtn, #liveTickerCard, #liveTip,
   #liveTriggerFraudWaveBtn, #liveStopFraudWaveBtn, #fraudSurgeStopBtn, #liveFraudMixSelect, .live-ticker-filters, #fraudSurgeFilterBtn { display: none !important; }
 }
+.auth-chip { display: inline-flex; align-items: center; gap: 6px; font-weight: 700; }
+.role-pill {
+  display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: 10px; font-weight: 800;
+  background: rgba(56,189,248,.18); color: var(--accent); border: 1px solid rgba(56,189,248,.4);
+}
+.modal-backdrop {
+  position: fixed; inset: 0; z-index: 90; background: rgba(2,6,23,.68);
+  display: flex; align-items: center; justify-content: center; padding: 16px;
+}
+.modal-backdrop[hidden] { display: none !important; }
+.modal-card {
+  width: 100%; max-width: 460px; background: var(--surface); border: 1px solid var(--border);
+  border-radius: 14px; padding: 20px; box-shadow: 0 24px 64px rgba(0,0,0,.45);
+}
+.modal-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; }
+.modal-form { display: flex; flex-direction: column; gap: 10px; }
+.modal-form label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); font-weight: 600; }
+.modal-form input, .modal-form select, .modal-form textarea {
+  padding: 7px 10px; border-radius: 8px; border: 1px solid var(--border);
+  background: var(--bg); color: var(--text); font-size: 13px;
+}
+.modal-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 8px; flex-wrap: wrap; }
+.task-card {
+  border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; margin-bottom: 10px;
+  background: var(--bg); display: flex; flex-direction: column; gap: 8px;
+}
+.task-card-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; }
+.task-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.clearing-kpi-row {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: 10px; margin-bottom: 12px;
+}
+.clearing-mini-kpi {
+  background: var(--bg); border: 1px solid var(--border); border-radius: 9px; padding: 10px 12px;
+}
+.clearing-mini-kpi .k { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+.clearing-mini-kpi .v { font-size: 18px; font-weight: 800; margin-top: 2px; }
+.inspector-detail-box {
+  margin-top: 12px; padding: 12px; border-radius: 10px; border: 1px solid var(--border);
+  background: var(--bg); font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px; white-space: pre-wrap; max-height: 320px; overflow: auto;
+}
+.tab-count-pill {
+  display: inline-block; margin-left: 5px; padding: 0 6px; border-radius: 999px;
+  font-size: 10px; font-weight: 800; background: var(--accent); color: var(--accent-ink);
+}
+.tab-count-pill[hidden] { display: none; }
 """
 
 
 def render_live_tab_button() -> str:
-    """Return feature-gated Live Monitor tab button (first in tablist, hidden offline)."""
+    """Return feature-gated live tabs (Live Monitor, Tasks, Process Inspector — hidden offline)."""
     return (
         '<button class="tab-btn" id="tab-live" data-tab="live" hidden>'
         'Live Monitor <span class="live-dot offline" id="liveTabDot" aria-hidden="true"></span>'
         '<span class="live-surge-pill" id="liveTabSurgeBadge" hidden>SURGE</span>'
+        "</button>"
+        '<button class="tab-btn" id="tab-tasks" data-tab="tasks" hidden>'
+        'Tasks <span class="tab-count-pill" id="tasksTabBadge" hidden>0</span>'
+        "</button>"
+        '<button class="tab-btn" id="tab-inspector" data-tab="inspector" hidden>'
+        "Process Inspector"
         "</button>"
     )
 
@@ -346,16 +400,32 @@ def render_live_panel_html() -> str:
         <span class="live-state-pill" id="liveStatePill" data-state="OFFLINE">OFFLINE</span>
         <span class="shift-tag mono" id="liveWatermarkTag">watermark: 0</span>
         <span class="shift-tag" id="liveScenarioTag">scenario: baseline</span>
+        <span class="shift-tag mono" id="liveSimClockTag">sim: — (1x)</span>
       </div>
       <button class="live-lock-btn" id="liveLockBtn" type="button" aria-expanded="false" title="Presenter Controls"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="3" y="7" width="10" height="7" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></svg><span id="liveLockBtnLabel">Presenter</span></button>
     </div>
 
     <div class="presenter-bar" id="presenterBar" hidden>
       <span class="presenter-group">
-        <label for="liveAdminToken">Admin Token:</label>
-        <input id="liveAdminToken" type="password" autocomplete="off" placeholder="sessionStorage only" />
+        <span id="livePresenterAuthHint" style="font-size:12px;color:var(--muted)">Sign in as Operator/Admin (or token):</span>
+        <button class="btn-outline" id="liveOpenLoginBtn" type="button">Sign In</button>
+        <label for="liveAdminToken" style="display:none">Admin Token:</label>
+        <input id="liveAdminToken" type="password" autocomplete="off" placeholder="optional token" style="width:120px" />
         <button class="btn-outline" id="liveSaveTokenBtn" type="button">Unlock</button>
         <button class="btn-outline" id="liveClearTokenBtn" type="button">Lock</button>
+      </span>
+      <span class="presenter-group">
+        <label for="liveSpeedupSelect">Speedup:</label>
+        <select id="liveSpeedupSelect">
+          <option value="1">1x (Real-time)</option>
+          <option value="60">60x (1m / s)</option>
+          <option value="3600">3600x (1h / s)</option>
+          <option value="14400">14400x (1d / 6s)</option>
+          <option value="86400">86400x (1d / s)</option>
+        </select>
+        <button class="btn-outline" id="liveApplySpeedupBtn" type="button">Apply</button>
+        <button class="btn-outline" id="liveRunClearingBtn" type="button">Run Daily Clearing</button>
+        <button class="btn-outline" id="liveRunClearingExcBtn" type="button" title="Run daily clearing with 1 variance exception to trigger a Flowable task">Clearing + Exception</button>
       </span>
       <span class="presenter-group">
         <label for="liveScenarioSelect">Scenario:</label>
@@ -453,7 +523,7 @@ def render_live_panel_html() -> str:
           </div>
           <span class="shift-tag mono" id="bpmnBranchTag">branch: —</span>
         </div>
-        <svg id="bpmnSvg" class="bpmn-svg" viewBox="0 0 860 220" role="img" aria-label="Flowable BPMN portfolioMonitor process trace">
+        <svg id="bpmnSvg" class="bpmn-svg" viewBox="0 0 1000 220" role="img" aria-label="Flowable BPMN portfolioMonitor process trace">
           <defs>
             <marker id="bpmnArrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
               <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--muted)" />
@@ -466,8 +536,9 @@ def render_live_panel_html() -> str:
           <path id="flow_reclassify_gate" class="bpmn-edge" d="M 512 110 L 538 110" marker-end="url(#bpmnArrow)" />
           <path id="flow_normal" class="bpmn-edge" d="M 564 86 L 564 53 L 634 53" marker-end="url(#bpmnArrow)" />
           <path id="flow_alert" class="bpmn-edge" d="M 564 134 L 564 167 L 634 167" marker-end="url(#bpmnArrow)" />
-          <path id="flow_publish_end" class="bpmn-edge" d="M 758 53 L 792 53" marker-end="url(#bpmnArrow)" />
-          <path id="flow_triage_end" class="bpmn-edge" d="M 758 167 L 792 167" marker-end="url(#bpmnArrow)" />
+          <path id="flow_publish_end" class="bpmn-edge" d="M 758 53 L 932 53" marker-end="url(#bpmnArrow)" />
+          <path id="flow_triage_review" class="bpmn-edge" d="M 758 167 L 786 167" marker-end="url(#bpmnArrow)" />
+          <path id="flow_review_end" class="bpmn-edge" d="M 910 167 L 932 167" marker-end="url(#bpmnArrow)" />
           <text x="572" y="45" class="bpmn-edge-label">Normal</text>
           <text x="572" y="182" class="bpmn-edge-label">Alert / Drift</text>
 
@@ -501,19 +572,24 @@ def render_live_panel_html() -> str:
             <text x="697" y="65" text-anchor="middle">Snapshot</text>
           </g>
           <g id="endNormal" class="bpmn-node">
-            <circle cx="812" cy="53" r="16" />
-            <circle cx="812" cy="53" r="12" />
-            <text x="812" y="82" text-anchor="middle">Normal</text>
+            <circle cx="952" cy="53" r="16" />
+            <circle cx="952" cy="53" r="12" />
+            <text x="952" y="82" text-anchor="middle">Normal</text>
           </g>
           <g id="triage_alerts" class="bpmn-node">
             <rect x="636" y="142" width="122" height="50" rx="8" />
             <text x="697" y="164" text-anchor="middle">Triage</text>
             <text x="697" y="179" text-anchor="middle">Alerts</text>
           </g>
+          <g id="review_triaged_alerts" class="bpmn-node">
+            <rect x="788" y="142" width="122" height="50" rx="8" />
+            <text x="849" y="164" text-anchor="middle">Review Alert</text>
+            <text x="849" y="179" text-anchor="middle">(User Task)</text>
+          </g>
           <g id="endAlert" class="bpmn-node">
-            <circle cx="812" cy="167" r="16" />
-            <circle cx="812" cy="167" r="12" />
-            <text x="812" y="196" text-anchor="middle">Triaged</text>
+            <circle cx="952" cy="167" r="16" />
+            <circle cx="952" cy="167" r="12" />
+            <text x="952" y="196" text-anchor="middle">Resolved</text>
           </g>
         </svg>
         <div class="hint" style="margin-bottom:6px">BPMN Audit Trace</div>
@@ -544,6 +620,153 @@ def render_live_panel_html() -> str:
         </div>
       </div>
     </section>
+
+    <section class="card" style="margin-top:16px">
+      <div class="card-head">
+        <div>
+          <h2>Authorized &rarr; Daily Clearing &rarr; Cleared Transactions Pipeline</h2>
+          <div class="hint">Generated transactions enter <code>authorized_transactions</code> (PENDING) and move into <code>cleared_transactions</code> when each simulated day&apos;s clearing file matches them.</div>
+        </div>
+        <span class="shift-tag mono" id="clearingLastDayTag">last clearing: —</span>
+      </div>
+      <div class="clearing-kpi-row">
+        <div class="clearing-mini-kpi"><div class="k">Pending Auth</div><div class="v" id="clrPendingCount">0</div></div>
+        <div class="clearing-mini-kpi"><div class="k">Pending CHF</div><div class="v" id="clrPendingChf">CHF 0</div></div>
+        <div class="clearing-mini-kpi"><div class="k">Matched &amp; Cleared</div><div class="v" id="clrMatchedCount">0</div></div>
+        <div class="clearing-mini-kpi"><div class="k">Exceptions</div><div class="v" id="clrUnmatchedCount">0</div></div>
+        <div class="clearing-mini-kpi"><div class="k">Total Cleared DB</div><div class="v" id="clrTotalDbCount">0</div></div>
+      </div>
+      <div class="grid-2">
+        <div>
+          <div class="hint" style="margin-bottom:6px">Recent Pending Authorizations</div>
+          <div class="live-feed-box" id="clearingPendingList"><div class="live-empty">No pending authorizations yet.</div></div>
+        </div>
+        <div>
+          <div class="hint" style="margin-bottom:6px">Recent Daily Clearing Files</div>
+          <div class="live-feed-box" id="clearingBatchList"><div class="live-empty">No clearing batches run yet.</div></div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <!-- ==================== TAB 5: FLOWABLE HUMAN TASKS ==================== -->
+  <div class="tab-panel" id="panel-tasks">
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2>Flowable Task List</h2>
+          <div class="hint">Claim and resolve human tasks from active Flowable BPMN processes (Alert Case Reviews &amp; Clearing Exceptions). Requires Responder, Operator, or Admin sign-in to mutate.</div>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <button class="preset-btn active" type="button" data-task-filter="all">All Open</button>
+          <button class="preset-btn" type="button" data-task-filter="mine">Assigned to Me</button>
+          <button class="preset-btn" type="button" data-task-filter="unassigned">Unassigned</button>
+          <button class="btn-outline" id="tasksRefreshBtn" type="button">Refresh</button>
+        </div>
+      </div>
+      <div id="tasksStatusMsg" class="hint" style="margin-bottom:10px"></div>
+      <div id="tasksListContainer"><div class="live-empty">Loading Flowable tasks...</div></div>
+    </section>
+  </div>
+
+  <!-- ==================== TAB 6: PROCESS INSPECTOR (x3kcl) ==================== -->
+  <div class="tab-panel" id="panel-inspector">
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2>Process Inspector (x3kcl / Flowable 7.1)</h2>
+          <div class="hint" id="inspectorSourceHint">Inspect live and historic BPMN process instances backed by Process Inspector BFF.</div>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <button class="btn-outline" id="inspectorRefreshBtn" type="button">Refresh</button>
+          <a class="btn-outline" id="inspectorOpenExternalBtn" href="#" target="_blank" rel="noopener noreferrer" hidden style="text-decoration:none">Open Full Process Inspector &nearr;</a>
+        </div>
+      </div>
+      <div class="clearing-kpi-row" id="inspectorEnginesRow"></div>
+      <div class="table-scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>Instance ID</th>
+              <th>Process</th>
+              <th>Status</th>
+              <th>Started</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="inspectorInstancesBody">
+            <tr><td colspan="5" class="live-empty">Loading process instances...</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div id="inspectorDetailWrap" hidden>
+        <div class="hint" style="margin-top:12px" id="inspectorDetailTitle">Instance Detail</div>
+        <div class="inspector-detail-box" id="inspectorDetailBox"></div>
+      </div>
+    </section>
+  </div>
+
+  <!-- ==================== LOGIN & USER PROFILE MODAL ==================== -->
+  <div class="modal-backdrop" id="authModalBackdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="authModalTitle">
+      <div class="modal-head">
+        <h2 id="authModalTitle" style="margin:0;font-size:16px">Sign In</h2>
+        <button class="btn-outline" id="authModalCloseBtn" type="button">Close</button>
+      </div>
+      <div id="authLoginView">
+        <p class="hint" style="margin-top:0">Sign in with your Process Inspector account (<code>viewer</code>, <code>responder</code>, <code>operator</code> / <code>presenter</code>, or <code>admin</code>). Role controls presenter tools and Flowable task actions.</p>
+        <form class="modal-form" id="authLoginForm">
+          <label>Username
+            <input id="authLoginUser" type="text" autocomplete="username" placeholder="operator" required />
+          </label>
+          <label>Password
+            <input id="authLoginPass" type="password" autocomplete="current-password" required />
+          </label>
+          <div id="authLoginError" style="color:var(--danger);font-size:12px"></div>
+          <div class="modal-actions">
+            <button class="btn-outline" type="submit" id="authLoginSubmitBtn">Sign In</button>
+          </div>
+        </form>
+      </div>
+      <div id="authProfileView" hidden>
+        <div style="display:flex;align-items:center;gap:8px;margin-bottom:12px">
+          <strong id="profUsernameLbl">—</strong>
+          <span class="role-pill" id="profRoleBadge">VIEWER</span>
+          <span class="hint" id="profSourceLbl"></span>
+        </div>
+        <form class="modal-form" id="authProfileForm">
+          <label>Display Name
+            <input id="profDisplayName" type="text" maxlength="80" />
+          </label>
+          <label>Email
+            <input id="profEmail" type="email" maxlength="120" />
+          </label>
+          <label>Preferred Theme
+            <select id="profTheme">
+              <option value="dark">Dark</option>
+              <option value="light">Light</option>
+            </select>
+          </label>
+          <label>Default Simulation Speedup
+            <select id="profSpeedup">
+              <option value="1">1x (Real-time)</option>
+              <option value="60">60x (1m / s)</option>
+              <option value="3600">3600x (1h / s)</option>
+              <option value="14400">14400x (1d / 6s)</option>
+              <option value="86400">86400x (1d / s)</option>
+            </select>
+          </label>
+          <label>Analyst Notes
+            <textarea id="profNotes" rows="3" maxlength="500"></textarea>
+          </label>
+          <div id="profStatusMsg" style="font-size:12px"></div>
+          <div class="modal-actions">
+            <button class="btn-outline" type="button" id="authLogoutBtn" style="margin-right:auto">Sign Out</button>
+            <button class="btn-outline" type="submit" id="profSaveBtn">Save Profile</button>
+          </div>
+        </form>
+      </div>
+    </div>
   </div>
 """
 
@@ -605,6 +828,8 @@ def render_live_js() -> str:
   let fraudSurgeState = "NORMAL";
   let latestFraudSurge = null;
   let seriesBaselineFraudRate = null;
+  let refreshClearingStatus = () => {};
+  let refreshTasks = () => {};
   let seriesUclWarn = null;
   let seriesUclCrit = null;
   let activeWaveUntilMs = null;
@@ -1776,6 +2001,14 @@ def render_live_js() -> str:
       try { applyPortfolioSnapshot(JSON.parse(e.data)); } catch (_) {}
     });
 
+    eventSource.addEventListener("clearing_batch", () => {
+      try { refreshClearingStatus(); refreshTasks(); } catch (_) {}
+    });
+
+    eventSource.addEventListener("task_update", () => {
+      try { refreshTasks(); } catch (_) {}
+    });
+
     eventSource.addEventListener("alert", e => {
       try { addAlertCase(JSON.parse(e.data)); } catch (_) {}
     });
@@ -2253,17 +2486,530 @@ def render_live_js() -> str:
       });
     }
 
+    // Auth session, User Profile, Simulation Speedup, Daily Clearing, Tasks & Process Inspector
+    let currentAuthUser = null;
+    let currentUserProfile = null;
+    let currentTaskFilter = "all";
+
+    const buildAuthHeaders = () => {
+      const headers = { "Content-Type": "application/json" };
+      const tok = getAdminToken() || (tokInput ? tokInput.value.trim() : "");
+      if (tok) headers["X-Admin-Token"] = tok;
+      return headers;
+    };
+
+    const hasPresenterAuth = () => {
+      if (currentAuthUser && currentAuthUser.can_present) return true;
+      return Boolean(getAdminToken() || (tokInput ? tokInput.value.trim() : ""));
+    };
+
+    const syncAuthUi = () => {
+      const btn = $("authUserBtn");
+      const hint = $("livePresenterAuthHint");
+      const openLoginBtn = $("liveOpenLoginBtn");
+      if (btn) {
+        btn.hidden = false;
+        btn.textContent = currentAuthUser
+          ? `${(currentUserProfile && currentUserProfile.display_name) || currentAuthUser.username} (${currentAuthUser.role})`
+          : "Sign In";
+      }
+      if (hint) {
+        hint.textContent = currentAuthUser
+          ? (currentAuthUser.can_present
+              ? `Signed in: ${currentAuthUser.username} (${currentAuthUser.role})`
+              : `Signed in: ${currentAuthUser.username} (${currentAuthUser.role} — Operator+ needed)`)
+          : "Sign in as Operator/Admin (or token):";
+      }
+      if (openLoginBtn) openLoginBtn.textContent = currentAuthUser ? "Profile" : "Sign In";
+    };
+
+    const openAuthModal = () => {
+      const bd = $("authModalBackdrop");
+      const title = $("authModalTitle");
+      const loginView = $("authLoginView");
+      const profView = $("authProfileView");
+      if (!bd) return;
+      bd.hidden = false;
+      if (currentAuthUser) {
+        if (title) title.textContent = "User Profile";
+        if (loginView) loginView.hidden = true;
+        if (profView) profView.hidden = false;
+        if ($("profUsernameLbl")) $("profUsernameLbl").textContent = currentAuthUser.username;
+        if ($("profRoleBadge")) $("profRoleBadge").textContent = currentAuthUser.role;
+        if ($("profSourceLbl")) $("profSourceLbl").textContent = `via ${currentAuthUser.source || "process-inspector"}`;
+        const p = currentUserProfile || {};
+        if ($("profDisplayName")) $("profDisplayName").value = p.display_name || currentAuthUser.username;
+        if ($("profEmail")) $("profEmail").value = p.email || "";
+        if ($("profTheme")) $("profTheme").value = p.theme || "dark";
+        if ($("profSpeedup")) $("profSpeedup").value = String(p.default_speedup || 1);
+        if ($("profNotes")) $("profNotes").value = p.notes || "";
+      } else {
+        if (title) title.textContent = "Sign In (Process Inspector Account)";
+        if (loginView) loginView.hidden = false;
+        if (profView) profView.hidden = true;
+        if ($("authLoginError")) $("authLoginError").textContent = "";
+      }
+    };
+
+    const closeAuthModal = () => {
+      const bd = $("authModalBackdrop");
+      if (bd) bd.hidden = true;
+    };
+
+    const refreshAuthMe = () => {
+      fetch("/api/auth/me", { credentials: "same-origin", cache: "no-store" })
+        .then(r => (r.ok ? r.json() : null))
+        .then(data => {
+          if (data && data.authenticated && data.user) {
+            currentAuthUser = data.user;
+            currentUserProfile = data.profile || null;
+            if (currentUserProfile && currentUserProfile.theme) {
+              document.documentElement.setAttribute("data-theme", currentUserProfile.theme);
+            }
+          } else {
+            currentAuthUser = null;
+            currentUserProfile = null;
+          }
+          syncAuthUi();
+        })
+        .catch(() => {});
+    };
+
+    refreshClearingStatus = () => {
+      fetch("/api/clearing/status?limit=10", { credentials: "same-origin", cache: "no-store" })
+        .then(r => (r.ok ? r.json() : null))
+        .then(data => {
+          if (!data) return;
+          if ($("clrPendingCount")) $("clrPendingCount").textContent = String(data.pending_count || 0);
+          if ($("clrPendingChf")) $("clrPendingChf").textContent = "CHF " + Number(data.pending_chf || 0).toLocaleString("en-CH", { maximumFractionDigits: 2 });
+          if ($("clrMatchedCount")) $("clrMatchedCount").textContent = String(data.matched_count || 0);
+          if ($("clrUnmatchedCount")) $("clrUnmatchedCount").textContent = String(data.unmatched_count || 0);
+          if ($("clrTotalDbCount")) $("clrTotalDbCount").textContent = String(data.cleared_total_count || 0);
+          if (data.sim) {
+            if ($("liveSimClockTag")) $("liveSimClockTag").textContent = `sim: ${data.sim.sim_iso} (${data.sim.speedup}x)`;
+            if ($("clearingLastDayTag")) $("clearingLastDayTag").textContent = `last clearing: ${data.sim.last_clearing_date || "—"}`;
+            const spSel = $("liveSpeedupSelect");
+            if (spSel && document.activeElement !== spSel) spSel.value = String(data.sim.speedup || 1);
+          }
+          const pendBox = $("clearingPendingList");
+          if (pendBox) {
+            pendBox.textContent = "";
+            const rows = data.recent_pending || [];
+            if (!rows.length) {
+              const em = document.createElement("div");
+              em.className = "live-empty";
+              em.textContent = "No pending authorizations right now.";
+              pendBox.appendChild(em);
+            } else {
+              rows.forEach(item => {
+                const row = document.createElement("div");
+                row.className = "live-feed-row";
+                const left = document.createElement("span");
+                left.className = "mono";
+                left.textContent = `${item.auth_date} · ${item.account_id} · auth ${item.authorization_code}`;
+                const right = document.createElement("span");
+                right.textContent = `CHF ${Number(item.posting_amount || 0).toFixed(2)} (${item.merchant_name || item.txn_type_code})`;
+                row.appendChild(left);
+                row.appendChild(right);
+                pendBox.appendChild(row);
+              });
+            }
+          }
+          const batchBox = $("clearingBatchList");
+          if (batchBox) {
+            batchBox.textContent = "";
+            const batches = data.recent_batches || [];
+            if (!batches.length) {
+              const em = document.createElement("div");
+              em.className = "live-empty";
+              em.textContent = "No daily clearing files processed yet. Set Speedup >= 14400x or click Run Daily Clearing.";
+              batchBox.appendChild(em);
+            } else {
+              batches.forEach(b => {
+                const row = document.createElement("div");
+                row.className = "live-feed-row";
+                const left = document.createElement("span");
+                left.className = "mono";
+                left.textContent = `${b.clearing_date} · ${b.file_name}`;
+                const right = document.createElement("span");
+                right.textContent = `${b.matched_count}/${b.total_records} matched · ${b.unmatched_count} exc · CHF ${Number(b.total_cleared_chf || 0).toFixed(2)}`;
+                row.appendChild(left);
+                row.appendChild(right);
+                batchBox.appendChild(row);
+              });
+            }
+          }
+        })
+        .catch(() => {});
+    };
+
+    refreshTasks = () => {
+      const qs = currentTaskFilter === "mine" ? "?mine=1" : (currentTaskFilter === "unassigned" ? "?unassigned=1" : "");
+      fetch("/api/tasks" + qs, { credentials: "same-origin", cache: "no-store" })
+        .then(r => (r.ok ? r.json() : null))
+        .then(data => {
+          if (!data) return;
+          const tasks = data.tasks || [];
+          const badge = $("tasksTabBadge");
+          if (badge) {
+            badge.textContent = String(tasks.length);
+            badge.hidden = tasks.length === 0;
+          }
+          const box = $("tasksListContainer");
+          if (!box) return;
+          box.textContent = "";
+          if (!tasks.length) {
+            const em = document.createElement("div");
+            em.className = "live-empty";
+            em.textContent = "No open Flowable tasks. Trigger a Fraud Wave or Clearing + Exception to generate human review tasks.";
+            box.appendChild(em);
+            return;
+          }
+          tasks.forEach(t => {
+            const card = document.createElement("div");
+            card.className = "task-card";
+            const head = document.createElement("div");
+            head.className = "task-card-head";
+            const title = document.createElement("strong");
+            title.textContent = `${t.name} (${t.task_definition_key || "userTask"})`;
+            const meta = document.createElement("span");
+            meta.className = "shift-tag mono";
+            meta.textContent = `task=${t.id} · proc=${t.process_instance_id} · assignee=${t.assignee || "unassigned"}`;
+            head.appendChild(title);
+            head.appendChild(meta);
+            card.appendChild(head);
+
+            if (t.description) {
+              const desc = document.createElement("div");
+              desc.className = "hint";
+              desc.textContent = t.description;
+              card.appendChild(desc);
+            }
+            const vars = t.variables || {};
+            const varKeys = Object.keys(vars).filter(k => vars[k] !== null && vars[k] !== "" && typeof vars[k] !== "object");
+            if (varKeys.length) {
+              const vDiv = document.createElement("div");
+              vDiv.className = "mono";
+              vDiv.style.fontSize = "11.5px";
+              vDiv.style.color = "var(--muted)";
+              vDiv.textContent = varKeys.slice(0, 6).map(k => `${k}=${vars[k]}`).join(" · ");
+              card.appendChild(vDiv);
+            }
+
+            const actions = document.createElement("div");
+            actions.className = "task-actions";
+            const decSel = document.createElement("select");
+            ["APPROVED", "ESCALATED", "DISPUTED", "FALSE_POSITIVE"].forEach(optVal => {
+              const o = document.createElement("option");
+              o.value = optVal;
+              o.textContent = optVal;
+              decSel.appendChild(o);
+            });
+            const noteInput = document.createElement("input");
+            noteInput.type = "text";
+            noteInput.placeholder = "Resolution note...";
+            noteInput.style.flex = "1";
+            noteInput.style.minWidth = "160px";
+
+            const doTaskAction = (action, bodyObj) => {
+              const statusElT = $("tasksStatusMsg");
+              fetch(`/api/tasks/${encodeURIComponent(t.id)}/${action}`, {
+                method: "POST",
+                credentials: "same-origin",
+                headers: buildAuthHeaders(),
+                body: JSON.stringify(bodyObj || {})
+              })
+                .then(r => r.json().then(j => ({ ok: r.ok, status: r.status, body: j })))
+                .then(res => {
+                  if (!res.ok) throw new Error(res.body.error || `HTTP ${res.status}`);
+                  if (statusElT) statusElT.textContent = `Task ${t.id}: ${action} succeeded.`;
+                  refreshTasks();
+                  refreshInspector();
+                })
+                .catch(err => {
+                  if (statusElT) statusElT.textContent = `Task ${action} failed: ${err.message} (Sign in as Responder/Operator/Admin)`;
+                });
+            };
+
+            const claimBtn = document.createElement("button");
+            claimBtn.type = "button";
+            claimBtn.className = "btn-outline";
+            if (!t.assignee) {
+              claimBtn.textContent = "Claim";
+              claimBtn.addEventListener("click", () => doTaskAction("claim", {}));
+            } else {
+              claimBtn.textContent = "Unclaim";
+              claimBtn.addEventListener("click", () => doTaskAction("unclaim", {}));
+            }
+            const completeBtn = document.createElement("button");
+            completeBtn.type = "button";
+            completeBtn.className = "btn-outline";
+            completeBtn.textContent = "Complete Task";
+            completeBtn.addEventListener("click", () =>
+              doTaskAction("complete", { decision: decSel.value, comment: noteInput.value.trim() })
+            );
+
+            actions.appendChild(claimBtn);
+            actions.appendChild(decSel);
+            actions.appendChild(noteInput);
+            actions.appendChild(completeBtn);
+            card.appendChild(actions);
+            box.appendChild(card);
+          });
+        })
+        .catch(() => {});
+    };
+
+    const refreshInspector = () => {
+      fetch("/api/inspector/overview", { credentials: "same-origin", cache: "no-store" })
+        .then(r => (r.ok ? r.json() : null))
+        .then(data => {
+          if (!data) return;
+          const hint = $("inspectorSourceHint");
+          if (hint) {
+            hint.textContent = data.source === "process-inspector"
+              ? "Connected to x3kcl/process-inspector BFF inspecting Hackathon Flowable 7.1."
+              : (data.connected
+                  ? "Connected directly to Hackathon Flowable 7.1 REST API."
+                  : "Process Inspector offline.");
+          }
+          const extBtn = $("inspectorOpenExternalBtn");
+          if (extBtn && data.public_url) {
+            extBtn.href = data.public_url;
+            extBtn.hidden = false;
+          }
+          const engRow = $("inspectorEnginesRow");
+          if (engRow) {
+            engRow.textContent = "";
+            (data.engines || []).forEach(eng => {
+              const c = document.createElement("div");
+              c.className = "clearing-mini-kpi";
+              const k = document.createElement("div");
+              k.className = "k";
+              k.textContent = eng.name || eng.id || "Engine";
+              const v = document.createElement("div");
+              v.className = "v";
+              v.textContent = eng.status || eng.health || (eng.reachable === false ? "DOWN" : "UP");
+              c.appendChild(k);
+              c.appendChild(v);
+              engRow.appendChild(c);
+            });
+          }
+          const tbody = $("inspectorInstancesBody");
+          if (!tbody) return;
+          tbody.textContent = "";
+          const insts = data.instances || [];
+          if (!insts.length) {
+            const tr = document.createElement("tr");
+            const td = document.createElement("td");
+            td.colSpan = 5;
+            td.className = "live-empty";
+            td.textContent = "No Flowable process instances recorded yet.";
+            tr.appendChild(td);
+            tbody.appendChild(tr);
+            return;
+          }
+          insts.forEach(inst => {
+            const tr = document.createElement("tr");
+            const instId = inst.id || inst.processInstanceId || "—";
+            const engId = inst.engine_id || inst.engineId || "engine-7";
+            const defName = inst.process_definition_key || inst.processDefinitionKey || inst.processDefinitionName || "—";
+            const st = inst.status || inst.derivedStatus || "ACTIVE";
+            const started = inst.start_time || inst.startTime || "—";
+
+            [instId, defName, st, started].forEach(txt => {
+              const td = document.createElement("td");
+              td.className = "mono";
+              td.textContent = String(txt);
+              tr.appendChild(td);
+            });
+            const tdAct = document.createElement("td");
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "btn-outline";
+            btn.textContent = "Inspect";
+            btn.addEventListener("click", () => {
+              fetch(`/api/inspector/instances/${encodeURIComponent(engId)}/${encodeURIComponent(instId)}`, {
+                credentials: "same-origin",
+                cache: "no-store"
+              })
+                .then(r => (r.ok ? r.json() : null))
+                .then(d => {
+                  const wrap = $("inspectorDetailWrap");
+                  const box = $("inspectorDetailBox");
+                  const ttl = $("inspectorDetailTitle");
+                  if (wrap) wrap.hidden = false;
+                  if (ttl) ttl.textContent = `Instance ${instId} (${engId})`;
+                  if (box) box.textContent = JSON.stringify(d, null, 2);
+                })
+                .catch(() => {});
+            });
+            tdAct.appendChild(btn);
+            tr.appendChild(tdAct);
+            tbody.appendChild(tr);
+          });
+        })
+        .catch(() => {});
+    };
+
+    if ($("authUserBtn")) $("authUserBtn").addEventListener("click", openAuthModal);
+    if ($("liveOpenLoginBtn")) $("liveOpenLoginBtn").addEventListener("click", openAuthModal);
+    if ($("authModalCloseBtn")) $("authModalCloseBtn").addEventListener("click", closeAuthModal);
+
+    if ($("authLoginForm")) {
+      $("authLoginForm").addEventListener("submit", ev => {
+        ev.preventDefault();
+        const u = ($("authLoginUser") && $("authLoginUser").value.trim()) || "";
+        const p = ($("authLoginPass") && $("authLoginPass").value) || "";
+        fetch("/api/auth/login", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ username: u, password: p })
+        })
+          .then(r => r.json().then(j => ({ ok: r.ok, body: j })))
+          .then(res => {
+            if (!res.ok) throw new Error(res.body.error || "Sign in failed");
+            currentAuthUser = res.body.user;
+            currentUserProfile = res.body.profile;
+            if ($("authLoginPass")) $("authLoginPass").value = "";
+            if (currentUserProfile && currentUserProfile.theme) {
+              document.documentElement.setAttribute("data-theme", currentUserProfile.theme);
+            }
+            syncAuthUi();
+            closeAuthModal();
+            setCtrlStatus(`Signed in as ${currentAuthUser.username} (${currentAuthUser.role})`, false);
+            syncWaveControls();
+          })
+          .catch(err => {
+            if ($("authLoginError")) $("authLoginError").textContent = err.message;
+          });
+      });
+    }
+
+    if ($("authProfileForm")) {
+      $("authProfileForm").addEventListener("submit", ev => {
+        ev.preventDefault();
+        const payload = {
+          display_name: ($("profDisplayName") && $("profDisplayName").value.trim()) || "",
+          email: ($("profEmail") && $("profEmail").value.trim()) || "",
+          theme: ($("profTheme") && $("profTheme").value) || "dark",
+          default_speedup: Number(($("profSpeedup") && $("profSpeedup").value) || 1),
+          notes: ($("profNotes") && $("profNotes").value) || ""
+        };
+        fetch("/api/profile", {
+          method: "PUT",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        })
+          .then(r => r.json().then(j => ({ ok: r.ok, body: j })))
+          .then(res => {
+            if (!res.ok) throw new Error(res.body.error || "Save failed");
+            currentUserProfile = res.body.profile;
+            document.documentElement.setAttribute("data-theme", currentUserProfile.theme || "dark");
+            if ($("profStatusMsg")) {
+              $("profStatusMsg").textContent = "Profile saved.";
+              $("profStatusMsg").style.color = "var(--ok)";
+            }
+            syncAuthUi();
+          })
+          .catch(err => {
+            if ($("profStatusMsg")) {
+              $("profStatusMsg").textContent = err.message;
+              $("profStatusMsg").style.color = "var(--danger)";
+            }
+          });
+      });
+    }
+
+    if ($("authLogoutBtn")) {
+      $("authLogoutBtn").addEventListener("click", () => {
+        fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" })
+          .finally(() => {
+            currentAuthUser = null;
+            currentUserProfile = null;
+            syncAuthUi();
+            closeAuthModal();
+            setCtrlStatus("Signed out", false);
+          });
+      });
+    }
+
+    if ($("liveApplySpeedupBtn")) {
+      $("liveApplySpeedupBtn").addEventListener("click", () => {
+        if (!hasPresenterAuth()) { setCtrlStatus("Sign in as Operator/Admin first", true); return; }
+        const val = Number(($("liveSpeedupSelect") && $("liveSpeedupSelect").value) || 1);
+        fetch("/api/sim/speedup", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: buildAuthHeaders(),
+          body: JSON.stringify({ speedup: val })
+        })
+          .then(r => r.json().then(j => ({ ok: r.ok, status: r.status, body: j })))
+          .then(res => {
+            if (!res.ok) throw new Error(res.body.error || `HTTP ${res.status}`);
+            setCtrlStatus(`Simulation speedup set to ${res.body.speedup}x`, false);
+            refreshClearingStatus();
+          })
+          .catch(err => setCtrlStatus("Speedup failed: " + err.message, true));
+      });
+    }
+
+    const triggerManualClearing = (injectException) => {
+      if (!hasPresenterAuth()) { setCtrlStatus("Sign in as Operator/Admin first", true); return; }
+      fetch("/api/clearing/run", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: buildAuthHeaders(),
+        body: JSON.stringify({ inject_exception: !!injectException })
+      })
+        .then(r => r.json().then(j => ({ ok: r.ok, status: r.status, body: j })))
+        .then(res => {
+          if (!res.ok) throw new Error(res.body.error || `HTTP ${res.status}`);
+          const b = res.body.batch || {};
+          setCtrlStatus(
+            `Clearing ${b.file_name}: ${b.matched_count}/${b.total_records} matched (${b.unmatched_count} exc)`,
+            false
+          );
+          refreshClearingStatus();
+          refreshTasks();
+          refreshInspector();
+        })
+        .catch(err => setCtrlStatus("Clearing failed: " + err.message, true));
+    };
+
+    if ($("liveRunClearingBtn")) $("liveRunClearingBtn").addEventListener("click", () => triggerManualClearing(false));
+    if ($("liveRunClearingExcBtn")) $("liveRunClearingExcBtn").addEventListener("click", () => triggerManualClearing(true));
+
+    document.querySelectorAll("[data-task-filter]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        currentTaskFilter = btn.dataset.taskFilter || "all";
+        document.querySelectorAll("[data-task-filter]").forEach(b => b.classList.toggle("active", b === btn));
+        refreshTasks();
+      });
+    });
+    if ($("tasksRefreshBtn")) $("tasksRefreshBtn").addEventListener("click", refreshTasks);
+    if ($("inspectorRefreshBtn")) $("inspectorRefreshBtn").addEventListener("click", refreshInspector);
+
+    refreshAuthMe();
+    refreshClearingStatus();
+    refreshTasks();
+    refreshInspector();
+    setInterval(refreshClearingStatus, 4000);
+    setInterval(refreshTasks, 10000);
+
     const switchBtn = $("liveSwitchScenarioBtn");
     if (switchBtn) {
       switchBtn.addEventListener("click", () => {
-        const tok = getAdminToken() || (tokInput ? tokInput.value.trim() : "");
         const sel = $("liveScenarioSelect");
         const sc = sel ? sel.value : currentScenario;
-        if (!tok) { setCtrlStatus("Admin token required", true); return; }
+        if (!hasPresenterAuth()) { setCtrlStatus("Sign in as Operator/Admin or enter token", true); return; }
         if (!ALLOWED_SCENARIOS.includes(sc)) { setCtrlStatus("Invalid scenario", true); return; }
         fetch("/api/control/scenario", {
           method: "POST",
-          headers: { "Content-Type": "application/json", "X-Admin-Token": tok },
+          credentials: "same-origin",
+          headers: buildAuthHeaders(),
           body: JSON.stringify({ scenario: sc })
         })
           .then(r => {
@@ -2278,16 +3024,17 @@ def render_live_js() -> str:
     const trigBtn = $("liveTriggerBpmnBtn");
     if (trigBtn) {
       trigBtn.addEventListener("click", () => {
-        const tok = getAdminToken() || (tokInput ? tokInput.value.trim() : "");
-        if (!tok) { setCtrlStatus("Admin token required", true); return; }
+        if (!hasPresenterAuth()) { setCtrlStatus("Sign in as Operator/Admin or enter token", true); return; }
         fetch("/api/control/bpmn/trigger", {
           method: "POST",
-          headers: { "Content-Type": "application/json", "X-Admin-Token": tok },
+          credentials: "same-origin",
+          headers: buildAuthHeaders(),
           body: JSON.stringify({ trigger: "manual", scenario: currentScenario })
         })
           .then(r => {
             if (!r.ok) throw new Error("HTTP " + r.status);
             setCtrlStatus("BPMN run triggered", false);
+            setTimeout(() => { refreshTasks(); refreshInspector(); }, 1200);
           })
           .catch(err => setCtrlStatus("BPMN trigger failed: " + err.message, true));
       });
@@ -2296,17 +3043,17 @@ def render_live_js() -> str:
     const fraudWaveBtn = $("liveTriggerFraudWaveBtn");
     if (fraudWaveBtn) {
       fraudWaveBtn.addEventListener("click", () => {
-        const tok = getAdminToken() || (tokInput ? tokInput.value.trim() : "");
         const mixSel = $("liveFraudMixSelect");
         const mix = mixSel ? mixSel.value : "mixed";
-        if (!tok) { setCtrlStatus("Admin token required", true); return; }
+        if (!hasPresenterAuth()) { setCtrlStatus("Sign in as Operator/Admin or enter token", true); return; }
         if (mix !== "mixed" && !ALLOWED_FRAUD_SIGNATURES.includes(mix)) {
           setCtrlStatus("Invalid fraud signature mix", true);
           return;
         }
         fetch("/api/control/fraud-wave", {
           method: "POST",
-          headers: { "Content-Type": "application/json", "X-Admin-Token": tok },
+          credentials: "same-origin",
+          headers: buildAuthHeaders(),
           body: JSON.stringify({
             signature_mix: mix,
             duration_s: FRAUD_WAVE_DURATION_S,
@@ -2329,11 +3076,11 @@ def render_live_js() -> str:
     }
 
     const triggerStopFraudWave = () => {
-      const tok = getAdminToken() || (tokInput ? tokInput.value.trim() : "");
-      if (!tok) { setCtrlStatus("Admin token required", true); return; }
+      if (!hasPresenterAuth()) { setCtrlStatus("Sign in as Operator/Admin or enter token", true); return; }
       fetch("/api/control/fraud-wave/stop", {
         method: "POST",
-        headers: { "Content-Type": "application/json", "X-Admin-Token": tok },
+        credentials: "same-origin",
+        headers: buildAuthHeaders(),
         body: JSON.stringify({})
       })
         .then(r => {
@@ -2410,8 +3157,10 @@ def render_live_js() -> str:
     if (liveEnabled) return;
     liveEnabled = true;
     hoistFraudSurgeBanner();
-    const tabBtn = $("tab-live");
-    if (tabBtn) tabBtn.hidden = false;
+    ["tab-live", "tab-tasks", "tab-inspector", "authUserBtn"].forEach(id => {
+      const el = $(id);
+      if (el) el.hidden = false;
+    });
     syncTabDotState();
     const panel = $("panel-live");
     if (panel) panel.classList.add("live-enabled");
@@ -2420,16 +3169,22 @@ def render_live_js() -> str:
     const reqTab = window.__requestedInitialTab;
     if (!window.__userPickedTab && (!reqTab || reqTab === "live")) {
       setTab("live", { updateUrl: true, replaceUrl: true });
+    } else if (reqTab === "tasks" || reqTab === "inspector") {
+      setTab(reqTab, { updateUrl: true, replaceUrl: true });
     }
   }
 
   hoistFraudSurgeBanner();
 
-  window.__onLiveTabToggle = function onLiveTabToggle(isLive) {
+  window.__onLiveTabToggle = function onLiveTabToggle(isLive, tabName) {
     liveTabActive = !!isLive;
     if (liveTabActive && liveEnabled) {
       bootstrapLiveSession();
       scheduleRender();
+    } else if (liveEnabled && tabName === "tasks" && $("tasksRefreshBtn")) {
+      $("tasksRefreshBtn").click();
+    } else if (liveEnabled && tabName === "inspector" && $("inspectorRefreshBtn")) {
+      $("inspectorRefreshBtn").click();
     }
   };
 

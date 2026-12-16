@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Flowable 7.x BPMN 2.0 Process: clearingExceptionReview
+  Triggered automatically when a daily clearing file contains unmatched or amount-mismatch
+  authorized transactions requiring operator/admin review and resolution.
+-->
+<definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL"
+             xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+             xmlns:flowable="http://flowable.org/bpmn"
+             typeLanguage="http://www.w3.org/2001/XMLSchema"
+             expressionLanguage="http://www.w3.org/1999/XPath"
+             targetNamespace="http://hackathon.naumann.cloud/bpmn">
+
+  <process id="clearingExceptionReview" name="Clearing Exception Review" isExecutable="true">
+    <startEvent id="startClearingException" name="Clearing Mismatch Detected"/>
+    <sequenceFlow id="flow_start_resolve" sourceRef="startClearingException" targetRef="resolve_clearing_exception"/>
+    <userTask id="resolve_clearing_exception"
+              name="Resolve Clearing Exception"
+              flowable:candidateGroups="operators,admins">
+      <documentation>Review unmatched or variance clearing records from batch ${batchId} (${clearingDate}) and approve manual match, force-clear, or dispute.</documentation>
+    </userTask>
+    <sequenceFlow id="flow_resolve_end" sourceRef="resolve_clearing_exception" targetRef="endClearingResolved"/>
+    <endEvent id="endClearingResolved" name="Clearing Exception Resolved"/>
+  </process>
+
+</definitions>

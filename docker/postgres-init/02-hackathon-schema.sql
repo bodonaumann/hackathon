@@ -192,7 +192,67 @@ CREATE INDEX IF NOT EXISTS idx_cleared_txns_mcc
 CREATE INDEX IF NOT EXISTS idx_cleared_txns_type
     ON cleared_transactions (txn_type_code);
 
--- A8. CHF-normalized convenience views over Rappen-denominated tables ([DATA-2])
+-- A8. Clearing Batches (daily clearing file audit log)
+CREATE TABLE IF NOT EXISTS clearing_batches (
+    batch_id TEXT PRIMARY KEY,
+    clearing_date DATE NOT NULL,
+    file_name TEXT NOT NULL,
+    total_records INTEGER NOT NULL,
+    matched_count INTEGER NOT NULL,
+    unmatched_count INTEGER NOT NULL,
+    total_cleared_chf NUMERIC(14, 2) NOT NULL DEFAULT 0,
+    status TEXT NOT NULL CHECK (status IN ('COMPLETED', 'PARTIAL_EXCEPTIONS')),
+    created_ts_ms BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_clearing_batches_ts
+    ON clearing_batches (created_ts_ms DESC);
+
+-- A9. Authorized Transactions (pending live authorizations matched into cleared_transactions on daily clearing)
+CREATE TABLE IF NOT EXISTS authorized_transactions (
+    auth_id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL,
+    card_number_hash TEXT,
+    txn_type_code TEXT NOT NULL,
+    auth_date DATE NOT NULL,
+    auth_time TIME,
+    txn_currency TEXT NOT NULL,
+    txn_amount NUMERIC(14, 2) NOT NULL,
+    posting_currency TEXT NOT NULL,
+    posting_amount NUMERIC(14, 2) NOT NULL,
+    debit_credit_code TEXT NOT NULL CHECK (debit_credit_code IN ('DEBT', 'CRED')),
+    mcc TEXT,
+    authorization_code TEXT NOT NULL,
+    merchant_id TEXT,
+    merchant_name TEXT,
+    merchant_city TEXT,
+    merchant_country TEXT,
+    terminal_id TEXT,
+    dcc_flag BOOLEAN NOT NULL DEFAULT FALSE,
+    status TEXT NOT NULL DEFAULT 'PENDING'
+        CHECK (status IN ('PENDING', 'MATCHED', 'UNMATCHED', 'EXPIRED')),
+    clearing_batch_id TEXT REFERENCES clearing_batches (batch_id),
+    matched_transaction_id TEXT,
+    created_ts_ms BIGINT NOT NULL,
+    cleared_ts_ms BIGINT
+);
+CREATE INDEX IF NOT EXISTS idx_auth_txns_status_date
+    ON authorized_transactions (status, auth_date, created_ts_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_auth_txns_acct_code
+    ON authorized_transactions (account_id, authorization_code);
+
+-- A10. Dashboard User Profiles (linked by username to Process Inspector / OIDC identity)
+CREATE TABLE IF NOT EXISTS user_profiles (
+    username TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    email TEXT NOT NULL DEFAULT '',
+    role TEXT NOT NULL DEFAULT 'VIEWER',
+    theme TEXT NOT NULL DEFAULT 'dark' CHECK (theme IN ('dark', 'light')),
+    default_speedup INTEGER NOT NULL DEFAULT 1,
+    notes TEXT NOT NULL DEFAULT '',
+    updated_ts_ms BIGINT NOT NULL
+);
+
+-- A11. CHF-normalized convenience views over Rappen-denominated tables ([DATA-2])
 CREATE OR REPLACE VIEW accounts_chf AS
 SELECT
     a.*,

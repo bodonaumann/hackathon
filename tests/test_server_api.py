@@ -1972,6 +1972,127 @@ def test_canonical_7_table_import_seeds_live_generator_and_dataset_summary(tmp_p
     asyncio.run(_run())
 
 
+def test_auth_profiles_speedup_clearing_tasks_and_inspector_flow() -> None:
+    """End-to-end check: login via ladder RBAC, user profile CRUD, speedup, auth->clearing match, Flowable tasks & inspector."""
+    store = InMemoryEventStore()
+    store.init_schema()
+    cfg = _make_config(
+        dev_users_password="demo-pass-123",
+        session_secret="test-session-secret-xyz",
+    )
+
+    async def _run() -> None:
+        rt = LiveRuntime(config=cfg, store=store)
+        app = create_app(rt)
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+
+            # 1. Viewer login: can view/edit own profile, blocked (403) from presenter speedup & tasks
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as viewer:
+                bad = await viewer.post(
+                    "/api/auth/login", json={"username": "viewer", "password": "wrong"}
+                )
+                assert bad.status_code == 401
+
+                ok = await viewer.post(
+                    "/api/auth/login", json={"username": "viewer", "password": "demo-pass-123"}
+                )
+                assert ok.status_code == 200
+                assert ok.json()["user"]["role"] == "VIEWER"
+                assert ok.json()["user"]["can_present"] is False
+
+                me = (await viewer.get("/api/auth/me")).json()
+                assert me["authenticated"] is True
+                assert me["user"]["username"] == "viewer"
+
+                upd = await viewer.put(
+                    "/api/profile",
+                    json={
+                        "display_name": "Viewer One",
+                        "email": "viewer@bank.ch",
+                        "theme": "light",
+                        "default_speedup": 60,
+                        "notes": "Read-only observer",
+                    },
+                )
+                assert upd.status_code == 200
+                assert upd.json()["profile"]["display_name"] == "Viewer One"
+                assert upd.json()["profile"]["theme"] == "light"
+
+                denied_sp = await viewer.post("/api/sim/speedup", json={"speedup": 3600})
+                assert denied_sp.status_code == 403
+
+            # 2. Operator (presenter) login: unlocks speedup, authorized -> daily clearing + exception task, task claim/complete, inspector
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as op:
+                login = await op.post(
+                    "/api/auth/login", json={"username": "operator", "password": "demo-pass-123"}
+                )
+                assert login.status_code == 200
+                assert login.json()["user"]["can_present"] is True
+
+                # Ingest 3 live transactions -> enter authorized_transactions as PENDING
+                events = [_make_event(i, amount_chf=50.0 + i * 10.0) for i in range(1, 4)]
+                ing = rt.ingest_events(events, broadcast=True)
+                assert ing.accepted == 3
+
+                clr_before = (await op.get("/api/clearing/status")).json()
+                assert clr_before["pending_count"] == 3
+                assert clr_before["matched_count"] == 0
+
+                # Set simulation speedup
+                bad_sp = await op.post("/api/sim/speedup", json={"speedup": 999})
+                assert bad_sp.status_code == 400
+                good_sp = await op.post("/api/sim/speedup", json={"speedup": 14400})
+                assert good_sp.status_code == 200
+                assert good_sp.json()["speedup"] == 14400
+
+                # Run daily clearing with 1 injected exception -> 2 matched to cleared_transactions, 1 exception spawns Flowable task
+                clr_run = await op.post("/api/clearing/run", json={"inject_exception": True})
+                assert clr_run.status_code == 200
+                batch = clr_run.json()["batch"]
+                assert batch["total_records"] == 3
+                assert batch["matched_count"] == 2
+                assert batch["unmatched_count"] == 1
+                assert batch["status"] == "PARTIAL_EXCEPTIONS"
+
+                clr_after = (await op.get("/api/clearing/status")).json()
+                assert clr_after["pending_count"] == 0
+                assert clr_after["matched_count"] == 2
+                assert clr_after["unmatched_count"] == 1
+                assert clr_after["cleared_total_count"] == 2
+
+                # Open Flowable clearing exception task appears in /api/tasks -> claim -> complete
+                tasks_resp = (await op.get("/api/tasks")).json()
+                assert tasks_resp["count"] == 1
+                tid = tasks_resp["tasks"][0]["id"]
+                assert tasks_resp["tasks"][0]["task_definition_key"] == "resolve_clearing_exception"
+
+                claim = await op.post(f"/api/tasks/{tid}/claim", json={})
+                assert claim.status_code == 200
+                assert claim.json()["assignee"] == "operator"
+
+                comp = await op.post(
+                    f"/api/tasks/{tid}/complete",
+                    json={"decision": "APPROVED", "comment": "FX tip variance confirmed"},
+                )
+                assert comp.status_code == 200
+                assert (await op.get("/api/tasks")).json()["count"] == 0
+
+                # Process Inspector overview endpoint works cleanly
+                insp = await op.get("/api/inspector/overview")
+                assert insp.status_code == 200
+                assert "engines" in insp.json()
+                assert "instances" in insp.json()
+
+                # Logout clears session cookie
+                out = await op.post("/api/auth/logout")
+                assert out.status_code == 200
+                assert (await op.get("/api/auth/me")).json()["authenticated"] is False
+
+    asyncio.run(_run())
+
+
+
 
 
 

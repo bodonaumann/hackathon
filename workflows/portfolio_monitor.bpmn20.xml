@@ -177,7 +177,15 @@ X-Internal-Bpmn-Token: ${internalToken}]]></flowable:expression>
       </extensionElements>
     </serviceTask>
 
-    <sequenceFlow id="flow_triage_end" sourceRef="triage_alerts" targetRef="endAlert"/>
+    <sequenceFlow id="flow_triage_review" sourceRef="triage_alerts" targetRef="review_triaged_alerts"/>
+
+    <userTask id="review_triaged_alerts"
+              name="Review Alert Case"
+              flowable:candidateGroups="responders,operators,admins">
+      <documentation>Review triaged risk/fraud alert cases for scenario ${scenario} (trigger: ${trigger}, newAlertCount: ${newAlertCount}, fraudSurge: ${fraudSurge}) and record analyst disposition.</documentation>
+    </userTask>
+
+    <sequenceFlow id="flow_review_end" sourceRef="review_triaged_alerts" targetRef="endAlert"/>
 
     <endEvent id="endAlert" name="Monitor Complete (Alert Triaged)"/>
 
