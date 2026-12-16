@@ -441,25 +441,48 @@ def _build_customer_structures(
                 "dob": dob,
             }
 
-    # 2. Per-card organic spend & txn count from cleared_transactions
+    # 2. Per-plastic spend & cleared transaction stats via card_number_hash + account-level non-plastic txns
     card_spend_map: dict[str, tuple[float, int]] = {}
-    if (
-        not bundle.transactions.empty
-        and "card_number_hash" in bundle.transactions.columns
-        and "txn_role" in bundle.transactions.columns
-    ):
-        org_txns = bundle.transactions[bundle.transactions["txn_role"] == "organic_spend"]
-        if not org_txns.empty:
-            h_ser = org_txns["card_number_hash"].astype(str).str.strip()
-            valid = org_txns[h_ser != ""]
-            if not valid.empty:
-                grp = valid.groupby(valid["card_number_hash"].astype(str).str.strip())[
-                    "posting_amount"
-                ].agg(["sum", "count"])
-                card_spend_map = {
-                    str(h): (round(_safe_float(r["sum"]), 2), int(r["count"]))
-                    for h, r in grp.iterrows()
+    plastic_all_txns_map: dict[str, tuple[int, str]] = {}
+    acct_non_plastic_txns: dict[str, int] = {}
+    if not bundle.transactions.empty and "card_number_hash" in bundle.transactions.columns:
+        h_all = bundle.transactions["card_number_hash"].astype(str).str.strip()
+        has_hash = h_all != ""
+        # Account-level transactions without a plastic hash (payments, interest, fees)
+        if "account_id" in bundle.transactions.columns:
+            no_hash_df = bundle.transactions[~has_hash]
+            if not no_hash_df.empty:
+                acct_non_plastic_txns = {
+                    str(aid): int(cnt)
+                    for aid, cnt in no_hash_df["account_id"].astype(str).str.strip().value_counts().items()
                 }
+        # All cleared transactions executed by each plastic (count + last txn date)
+        with_hash = bundle.transactions[has_hash]
+        if not with_hash.empty:
+            wh_hash = h_all[has_hash]
+            if "txn_date_dt" in with_hash.columns:
+                grp_all = with_hash.groupby(wh_hash).agg(
+                    cnt=("posting_amount", "count"),
+                    last_dt=("txn_date_dt", "max"),
+                )
+                plastic_all_txns_map = {
+                    str(h): (int(r["cnt"]), _fmt_dt(r["last_dt"], ""))
+                    for h, r in grp_all.iterrows()
+                }
+            else:
+                grp_cnt = with_hash.groupby(wh_hash)["posting_amount"].count()
+                plastic_all_txns_map = {str(h): (int(cnt), "") for h, cnt in grp_cnt.items()}
+            # Organic spend per plastic
+            if "txn_role" in with_hash.columns:
+                org_txns = with_hash[with_hash["txn_role"] == "organic_spend"]
+                if not org_txns.empty:
+                    grp_org = org_txns.groupby(org_txns["card_number_hash"].astype(str).str.strip())[
+                        "posting_amount"
+                    ].agg(["sum", "count"])
+                    card_spend_map = {
+                        str(h): (round(_safe_float(r["sum"]), 2), int(r["count"]))
+                        for h, r in grp_org.iterrows()
+                    }
 
     # 3. Account structural metadata & owner mapping
     acct_meta: dict[str, dict[str, Any]] = {}
@@ -539,6 +562,7 @@ def _build_customer_structures(
                 }
             chash = str(getattr(row, "card_number_hash", "") or "").strip()
             c_spend, c_txns = card_spend_map.get(chash, (0.0, 0))
+            p_total_txns, p_last_txn = plastic_all_txns_map.get(chash, (c_txns, ""))
             explicit_ct = (
                 str(getattr(row, "card_type_code", "") or "").strip().upper()
                 or str(getattr(row, "card_hierarchy_type", "") or "").strip().upper()
@@ -551,6 +575,37 @@ def _build_customer_structures(
                 getattr(row, "issue_date_dt", None) if hasattr(row, "issue_date_dt") else None,
                 getattr(row, "issue_date", ""),
             )
+            p_valid_from = _fmt_dt(
+                getattr(row, "valid_from_date_dt", None) if hasattr(row, "valid_from_date_dt") else None,
+                getattr(row, "valid_from_date", ""),
+            )
+            p_valid_to = _fmt_dt(
+                getattr(row, "valid_to_date_dt", None) if hasattr(row, "valid_to_date_dt") else None,
+                getattr(row, "valid_to_date", ""),
+            )
+            p_id = str(getattr(row, "plastic_id", "") or "").strip()
+            p_issue_nbr = str(getattr(row, "plastic_issue_nbr", "") or "").strip()
+            p_style = str(getattr(row, "plastic_style_code", "") or "").strip()
+            p_st = str(getattr(row, "plastic_status_code", "") or "").strip()
+            p_prod_st = str(getattr(row, "production_status_code", "") or "").strip()
+            p_virt = _is_truthy(getattr(row, "is_virtual", False))
+            p_embosser = str(getattr(row, "embosser_name", "") or "").strip()
+            plastic_obj = {
+                "plastic_id": p_id,
+                "issue_nbr": p_issue_nbr,
+                "style": p_style,
+                "prod_status": p_prod_st,
+                "plastic_st": p_st,
+                "virt": p_virt,
+                "issue_date": c_issue,
+                "valid_from": p_valid_from,
+                "valid_to": p_valid_to,
+                "embosser": p_embosser,
+                "txns": p_total_txns,
+                "org_txns": c_txns,
+                "spend": c_spend,
+                "last_txn": p_last_txn,
+            }
             card_rec = {
                 "id": str(getattr(row, "card_id", "") or "").strip(),
                 "aid": aid,
@@ -560,15 +615,23 @@ def _build_customer_structures(
                 "card_type": explicit_ct if explicit_ct in _VALID_CARD_TYPES else "",
                 "prod": str(getattr(row, "product", "") or "").strip(),
                 "org": str(getattr(row, "card_organization_code", "") or "").strip(),
-                "style": str(getattr(row, "plastic_style_code", "") or "").strip(),
-                "plastic_st": str(getattr(row, "plastic_status_code", "") or "").strip(),
+                "style": p_style,
+                "plastic_id": p_id,
+                "issue_nbr": p_issue_nbr,
+                "prod_status": p_prod_st,
+                "plastic_st": p_st,
+                "valid_from": p_valid_from,
+                "valid_to": p_valid_to,
                 "branch": c_branch,
                 "status": str(getattr(row, "card_status", "") or "").strip(),
-                "virt": _is_truthy(getattr(row, "is_virtual", False)),
+                "virt": p_virt,
                 "limit": round(_safe_float(getattr(row, "spending_limit_amt", 0.0)), 0),
                 "avail": round(_safe_float(getattr(row, "available_amt", 0.0)), 0),
                 "spend": c_spend,
                 "txns": c_txns,
+                "total_txns": p_total_txns,
+                "last_txn": p_last_txn,
+                "plastics": [plastic_obj],
                 "_issue": c_issue,
                 "_explicit_kost": explicit_kost,
                 "_kost_id": c_kost_id,
@@ -712,6 +775,15 @@ def _build_customer_structures(
         if acct_n > 1 or struct_cards_n > 1 or own_cards_n > 1 or len(other_holders) > 0 or len(c_aids) > 0:
             multi_struct_cids.add(cid)
 
+    closed_accts_cnt = sum(1 for m in acct_meta.values() if m.get("man_st", "").upper() == "CLOS")
+    active_accts_cnt = len(acct_meta) - closed_accts_cnt
+    all_card_recs = [c for lst in cards_by_acct.values() for c in lst]
+    active_plastics_cnt = sum(1 for c in all_card_recs if c.get("prod_status", "").upper() == "PROD")
+    destroyed_plastics_cnt = sum(
+        1 for c in all_card_recs if c.get("prod_status", "").upper() == "DEST" or c.get("plastic_st", "").upper() == "CANI"
+    )
+    plastics_with_txns_cnt = sum(1 for c in all_card_recs if int(c.get("total_txns", 0)) > 0)
+
     portfolio_struct_kpis = {
         "total_customers": len(all_cids),
         "owner_customers": len(owner_cids),
@@ -721,6 +793,12 @@ def _build_customer_structures(
         "multi_card_accounts": sum(1 for aids in cards_by_acct.values() if len(aids) > 1),
         "shared_accounts": sum(1 for hs in holders_by_acct.values() if len(hs) > 1),
         "total_cards": len(bundle.cards),
+        "total_plastics": len(bundle.cards),
+        "active_plastics_count": active_plastics_cnt,
+        "destroyed_plastics_count": destroyed_plastics_cnt,
+        "plastics_with_txns_count": plastics_with_txns_cnt,
+        "active_accounts_count": active_accts_cnt,
+        "closed_accounts_count": closed_accts_cnt,
         "private_tla_count": priv_tla_cnt,
         "commercial_tla_count": com_tla_cnt,
         "haka_count": tot_haka,
@@ -743,6 +821,7 @@ def _build_customer_structures(
             "cname": cust_info.get(cid, {}).get("name", cid),
             "atype": m["atype"],
             "bal": m["bal"],
+            "is_closed": m.get("man_st", "").upper() == "CLOS",
             "cards_n": c_cards,
             "holders_n": c_holders,
             "cust_accts_n": c_linked,
@@ -848,6 +927,8 @@ def _build_customer_structures(
             if fp_v:
                 fp_codes_set.add(fp_v)
             owner_cid = m.get("cid", "")
+            acct_is_closed = m.get("man_st", "").upper() == "CLOS"
+            acct_plastic_txns = sum(int(card.get("total_txns", 0)) for card in acards)
             structures.append({
                 "aid": aid,
                 "tla_id": ah.get("tla_id", aid),
@@ -870,6 +951,9 @@ def _build_customer_structures(
                 "open_date": m.get("open_date", ""),
                 "auto_st": m.get("auto_st", ""),
                 "man_st": m.get("man_st", ""),
+                "is_closed": acct_is_closed,
+                "plastic_txns": acct_plastic_txns,
+                "acct_level_txns": acct_non_plastic_txns.get(aid, 0),
                 "bal": m.get("bal", 0.0),
                 "limit": ps["limit"],
                 "cash_limit": m.get("cash_limit", 0.0),
@@ -1033,6 +1117,8 @@ def _build_customer_structures(
             "watch": is_watch,
             "hidden": is_hidden,
             "out": is_out,
+            "all_closed": all(s["is_closed"] for s in structures),
+            "has_closed": any(s["is_closed"] for s in structures),
             "why": lead["why"],
             "structures": structures,
         })
@@ -1137,6 +1223,7 @@ def _serialize_dataset(
             "cname": lm.get("cname", ""),
             "atype": lm.get("atype", ""),
             "bal": lm.get("bal", 0.0),
+            "is_closed": lm.get("is_closed", False),
             "cards_n": lm.get("cards_n", 0),
             "holders_n": lm.get("holders_n", 0),
             "cust_accts_n": lm.get("cust_accts_n", 1),
@@ -1938,7 +2025,12 @@ __LIVE_CSS__
       </div>
       <div class="hier-summary-bar" id="hierarchySummaryBar"></div>
       <div class="filter-bar">
-        <input id="searchInput" type="search" placeholder="Search customer, name, TLA/account, KOST, HAKA/2.KA/ZUKA, card, branch..." />
+        <input id="searchInput" type="search" placeholder="Search customer, name, TLA/account, KOST, HAKA/2.KA/ZUKA, card, plastic ID..." />
+        <select id="fAcctStatus">
+          <option value="">All Accounts (Open &amp; Closed)</option>
+          <option value="OPEN">Active / Open Only</option>
+          <option value="CLOSED">Closed (CLOS) Only</option>
+        </select>
         <select id="fStructType">
           <option value="">All Hierarchies (Private &amp; Commercial)</option>
           <option value="PRIVATE">Private (TLA &rarr; HAKA / 2.KA / ZUKA)</option>
@@ -2283,6 +2375,7 @@ function applyFilter(patch, {jumpToCustomers = true} = {}) {
   if ("tr" in patch) document.getElementById("fTr").value = patch.tr || "";
   if ("fp" in patch) document.getElementById("fFp").value = patch.fp || "";
   if ("st" in patch) document.getElementById("fStructType").value = patch.st || "";
+  if ("ast" in patch) document.getElementById("fAcctStatus").value = patch.ast || "";
   if ("out" in patch) document.getElementById("fOut").checked = !!patch.out;
   if ("watch" in patch) document.getElementById("fWatch").checked = !!patch.watch;
   if ("hidden" in patch) document.getElementById("fHidden").checked = !!patch.hidden;
@@ -2311,7 +2404,7 @@ window.applyFilter = applyFilter;
 
 function clearFilters() {
   selectedAccountId = null;
-  applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", st:"", out:false, watch:false, hidden:false, multi:false, q:""}, {jumpToCustomers:false});
+  applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", st:"", ast:"", out:false, watch:false, hidden:false, multi:false, q:""}, {jumpToCustomers:false});
   if (activeTab === "technical") renderPCA();
 }
 
@@ -2322,17 +2415,18 @@ function syncPresetButtons() {
   const ft = document.getElementById("fTr").value;
   const fc = document.getElementById("fFp").value;
   const fst = document.getElementById("fStructType").value;
+  const fast = document.getElementById("fAcctStatus").value;
   const fo = document.getElementById("fOut").checked;
   const fw = document.getElementById("fWatch").checked;
   const fh = document.getElementById("fHidden").checked;
   const fm = document.getElementById("fMulti").checked;
   let active = "";
-  if (!f6 && !fp && !fs && !ft && !fc && !fst && !fo && !fw && !fh && !fm) active = "all";
-  else if (fm && !f6 && !fp && !fs && !ft && !fc && !fst && !fo && !fw && !fh) active = "multi";
-  else if (fw && !f6 && !fp && !fs && !ft && !fc && !fst && !fo && !fh && !fm) active = "watch";
-  else if (fh && !f6 && !fp && !fs && !ft && !fc && !fst && !fo && !fw && !fm) active = "hidden";
-  else if (fc === "MINP" && fp === "TRANSACTOR" && !f6 && !fs && !ft && !fst && !fo && !fw && !fh && !fm) active = "upgrade";
-  else if (fo && !f6 && !fp && !fs && !ft && !fc && !fst && !fw && !fh && !fm) active = "outlier";
+  if (!f6 && !fp && !fs && !ft && !fc && !fst && !fast && !fo && !fw && !fh && !fm) active = "all";
+  else if (fm && !f6 && !fp && !fs && !ft && !fc && !fst && !fast && !fo && !fw && !fh) active = "multi";
+  else if (fw && !f6 && !fp && !fs && !ft && !fc && !fst && !fast && !fo && !fh && !fm) active = "watch";
+  else if (fh && !f6 && !fp && !fs && !ft && !fc && !fst && !fast && !fo && !fw && !fm) active = "hidden";
+  else if (fc === "MINP" && fp === "TRANSACTOR" && !f6 && !fs && !ft && !fst && !fast && !fo && !fw && !fh && !fm) active = "upgrade";
+  else if (fo && !f6 && !fp && !fs && !ft && !fc && !fst && !fast && !fw && !fh && !fm) active = "outlier";
   document.querySelectorAll("#presetRow .preset-btn").forEach(b => b.classList.toggle("active", b.dataset.preset === active));
 }
 
@@ -2423,6 +2517,7 @@ function initControls() {
   fillSel("fTr", DATA.axes.trajectory_class);
   document.getElementById("fFp").onchange = () => { currentPage = 1; syncPresetButtons(); renderExplorer(); };
   document.getElementById("fStructType").onchange = () => { currentPage = 1; syncPresetButtons(); renderExplorer(); };
+  document.getElementById("fAcctStatus").onchange = () => { currentPage = 1; syncPresetButtons(); renderExplorer(); };
   document.getElementById("searchInput").oninput = () => { currentPage = 1; renderExplorer(); };
 
   document.getElementById("exportCsvBtn").onclick = exportFilteredCsv;
@@ -2847,23 +2942,28 @@ function renderCardLeafHtml(card, selfCid, aid) {
     ? `<strong>${esc(card.holder)} (this customer)</strong>`
     : `<button type="button" class="drill-link" data-jump-cid="${esc(card.cid)}" data-jump-aid="${esc(aid)}" title="Open co-holder customer view">${esc(card.holder)}</button>`;
   const styleTag = card.style === "COMG" ? `<span class="htag htag-kost" title="Commercial plastic style COMG">COMG</span>` : "";
-  const replTag = card.plastic_st === "CANI" ? `<span class="struct-tag warn" title="Canceled / replaced plastic (CANI)">CANI</span>` : "";
+  const isDest = card.prod_status === "DEST" || card.plastic_st === "CANI";
+  const plasCls = isDest ? "danger" : "multi";
+  const totTxns = Number(card.total_txns ?? card.txns ?? 0);
+  const plasLabel = card.plastic_id
+    ? `Plastic ${esc(card.plastic_id)} #${esc(card.issue_nbr || "1")} · ${esc(card.prod_status || "PROD")}${card.plastic_st ? "/" + esc(card.plastic_st) : ""}`
+    : `Plastic #${esc(card.issue_nbr || "1")} · ${esc(card.prod_status || "PROD")}`;
   return `<div class="st-card-leaf ${isSelf ? "is-self" : ""}">
     ${cardTypeBadge(card.card_type)}
-    <span class="mono">${esc(card.id)}</span>
+    <span class="mono" title="Card ID">${esc(card.id)}</span>
     <span class="struct-tag">${esc(card.prod)}${card.org ? " · " + esc(card.org) : ""}</span>
     ${styleTag}
     <span class="struct-tag ${card.virt ? "virt" : ""}">${card.virt ? "Virtual" : "Physical"}</span>
     <span class="struct-tag ${stCls}">${esc(card.status)}</span>
-    ${replTag}
+    <span class="struct-tag ${plasCls}" title="Plastic that executes transactions (${card.valid_from || "?"} → ${card.valid_to || "?"})">&rarr; ${plasLabel}</span>
     <span>${holderEl}</span>
-    <span style="color:var(--muted)">${fmtChf(card.spend)} (${card.txns} txns)</span>
+    <span style="color:var(--muted)"><strong>${totTxns} txns</strong> · ${fmtChf(card.spend)}${card.last_txn ? ` · last ${esc(card.last_txn)}` : ""}</span>
   </div>`;
 }
 
 function renderHierarchySvg(s, cardById) {
   const isCom = s.struct_type === "COMMERCIAL";
-  const nodeW = 186, nodeH = 44, colStep = 228, rowStep = 56, padX = 14, padY = 14;
+  const nodeW = 186, nodeH = 44, colStep = 222, rowStep = 56, padX = 14, padY = 14;
   const trim = (txt, maxLen) => {
     const str = String(txt || "");
     return str.length > maxLen ? str.slice(0, maxLen - 1) + "…" : str;
@@ -2871,22 +2971,50 @@ function renderHierarchySvg(s, cardById) {
   const nodeColors = kind => {
     const light = isLight();
     if (kind === "TLA") return { fill: light ? "#e0f2fe" : "#0c253a", stroke: light ? "#0284c7" : "#38bdf8", tag: light ? "#0369a1" : "#38bdf8" };
+    if (kind === "ACCOUNT") return { fill: light ? "#f1f5f9" : "#172033", stroke: light ? "#475569" : "#94a3b8", tag: light ? "#334155" : "#cbd5e1" };
     if (kind === "KOST") return { fill: light ? "#fef3c7" : "#2b2109", stroke: light ? "#d97706" : "#fbbf24", tag: light ? "#b45309" : "#fbbf24" };
     if (kind === "HAKA") return { fill: light ? "#dcfce7" : "#09291e", stroke: light ? "#059669" : "#34d399", tag: light ? "#047857" : "#34d399" };
     if (kind === "2.KA") return { fill: light ? "#ccfbf1" : "#082b2b", stroke: light ? "#0d9488" : "#2dd4bf", tag: light ? "#0f766e" : "#2dd4bf" };
+    if (kind === "PLASTIC") return { fill: light ? "#e0e7ff" : "#171c3a", stroke: light ? "#4f46e5" : "#818cf8", tag: light ? "#4338ca" : "#a5b4fc" };
+    if (kind === "PLASTIC_DEST") return { fill: light ? "#fee2e2" : "#2c1215", stroke: light ? "#dc2626" : "#f87171", tag: light ? "#b91c1c" : "#fca5a5" };
     return { fill: light ? "#ede9fe" : "#22153a", stroke: light ? "#7c3aed" : "#c4b5fd", tag: light ? "#6d28d9" : "#c4b5fd" };
   };
 
-  // Build generic tree nodes for layout: { kind, badge, title, sub, children: [] }
+  // Build generic tree nodes for layout: TLA (0 direct cards) -> Account/KOST -> Card -> Plastic (executes txns)
+  const makePlasticNodes = card => {
+    const plist = (card.plastics && card.plastics.length)
+      ? card.plastics
+      : [{
+          plastic_id: card.plastic_id || card.id,
+          issue_nbr: card.issue_nbr || "1",
+          prod_status: card.prod_status || "PROD",
+          plastic_st: card.plastic_st || "",
+          virt: card.virt,
+          txns: Number(card.total_txns ?? card.txns ?? 0),
+          spend: card.spend || 0,
+        }];
+    return plist.map(pl => {
+      const isDest = pl.prod_status === "DEST" || pl.plastic_st === "CANI";
+      const form = pl.virt ? "Virtual" : "Physical";
+      const stTxt = isDest ? `${pl.prod_status || "DEST"}/${pl.plastic_st || "CANI"}` : (pl.prod_status || "PROD");
+      return {
+        kind: isDest ? "PLASTIC_DEST" : "PLASTIC",
+        badge: `PLASTIC #${pl.issue_nbr || "1"} · ${stTxt}`,
+        title: trim(pl.plastic_id || "—", 18),
+        sub: trim(`${Number(pl.txns || 0)} txns · ${fmtChf(pl.spend || 0)} · ${form}`, 26),
+        children: [],
+      };
+    });
+  };
+
   const makeCardNode = card => {
     const ct = card.card_type || "HAKA";
-    const form = card.virt ? "Virtual" : "Physical";
     return {
       kind: ct,
       badge: `${ct} · ${card.status || "READY"}`,
       title: trim(card.id, 18),
-      sub: trim(`${card.holder || card.cid} · ${form}`, 25),
-      children: [],
+      sub: trim(`${card.holder || card.cid} · ${card.prod || ""}`, 26),
+      children: makePlasticNodes(card),
     };
   };
 
@@ -2901,19 +3029,28 @@ function renderHierarchySvg(s, cardById) {
       kind: "KOST",
       badge: `L${Number(kn.level)} · KOST${kn.source === "branch_proxy" ? " (proxy)" : ""}`,
       title: trim(kn.code, 18),
-      sub: trim(subParts.join(" · ") || "0 HAKA", 25),
+      sub: trim(subParts.join(" · ") || "0 HAKA", 26),
       children: [...directNodes, ...childKosts],
     };
+  };
+
+  const acctStatusLbl = s.is_closed ? "CLOSED (CLOS)" : "OPEN";
+  const privAcctNode = {
+    kind: "ACCOUNT",
+    badge: `ACCOUNT · ${acctStatusLbl}`,
+    title: trim(s.aid, 18),
+    sub: trim(`${s.fp === "MINP" ? "Min-Pay" : "Full-Pay"} · ${fmtChf(s.limit)} · ${s.plastic_txns || 0} txns`, 26),
+    children: (s.cards || []).map(makeCardNode),
   };
 
   const root = {
     kind: "TLA",
     badge: `L1 · TLA (${isCom ? "COMMERCIAL" : "PRIVATE"})`,
     title: trim(s.tla_id || s.aid, 18),
-    sub: trim(`${s.fp === "MINP" ? "Min-Pay" : "Full-Pay"} · ${fmtChf(s.limit)} limit`, 25),
+    sub: trim(`0 direct cards · ${acctStatusLbl}`, 26),
     children: isCom
       ? (s.kost_tree || []).map(makeKostNode)
-      : (s.cards || []).map(makeCardNode),
+      : [privAcctNode],
   };
 
   // Assign deterministic (col, row) coordinates with vertical centering of parents over children
@@ -2953,17 +3090,18 @@ function renderHierarchySvg(s, cardById) {
   };
 
   layout(root, 0);
-  const W = Math.max(480, padX * 2 + (maxCol + 1) * colStep - (colStep - nodeW));
+  const W = Math.max(540, padX * 2 + (maxCol + 1) * colStep - (colStep - nodeW));
   const H = Math.max(92, padY * 2 + Math.max(1, nextRow) * rowStep - (rowStep - nodeH));
   const textCol = isLight() ? "#0f172a" : "#f1f5f9";
   const mutedCol = isLight() ? "#475569" : "#94a3b8";
 
-  let svg = `<svg class="hier-svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="Account structure hierarchy diagram">`;
+  let svg = `<svg class="hier-svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="Account structure and plastics hierarchy diagram">`;
   edges.forEach(e => {
     const mx = e.x1 + (e.x2 - e.x1) * 0.48;
     const c = nodeColors(e.kind).stroke;
-    const dash = e.kind === "KOST" ? "" : ' stroke-dasharray="4,2"';
-    svg += `<path d="M${e.x1},${e.y1} L${mx},${e.y1} L${mx},${e.y2} L${e.x2},${e.y2}" fill="none" stroke="${c}" stroke-width="${e.kind === "KOST" ? 2.2 : 1.7}" opacity="0.85"${dash}/>`;
+    const isSolid = e.kind === "KOST" || e.kind === "ACCOUNT" || e.kind === "PLASTIC";
+    const dash = isSolid ? "" : ' stroke-dasharray="4,2"';
+    svg += `<path d="M${e.x1},${e.y1} L${mx},${e.y1} L${mx},${e.y2} L${e.x2},${e.y2}" fill="none" stroke="${c}" stroke-width="${e.kind === "KOST" || e.kind === "ACCOUNT" ? 2.2 : 1.7}" opacity="0.85"${dash}/>`;
     svg += `<circle cx="${e.x2}" cy="${e.y2}" r="2.8" fill="${c}"/>`;
   });
 
@@ -2980,15 +3118,20 @@ function renderHierarchySvg(s, cardById) {
 
   const legend = isCom
     ? `<div class="hier-svg-legend">
-        <span><i class="hier-svg-swatch" style="background:#38bdf8"></i>L1 TLA</span>
-        <span><i class="hier-svg-swatch" style="background:#fbbf24"></i>KOST Parent &rarr; Child KOST (solid, up to L4)</span>
-        <span><i class="hier-svg-swatch" style="background:#34d399"></i>HAKA attached directly to KOST (dashed)</span>
+        <span><i class="hier-svg-swatch" style="background:#38bdf8"></i>L1 TLA (0 direct cards)</span>
+        <span><i class="hier-svg-swatch" style="background:#fbbf24"></i>KOST Parent &rarr; Child KOST (up to L4)</span>
+        <span><i class="hier-svg-swatch" style="background:#34d399"></i>HAKA Card</span>
+        <span><i class="hier-svg-swatch" style="background:#818cf8"></i>Active Plastic (executes txns)</span>
+        <span><i class="hier-svg-swatch" style="background:#f87171"></i>Destroyed Plastic (DEST/CANI, 0 txns)</span>
       </div>`
     : `<div class="hier-svg-legend">
-        <span><i class="hier-svg-swatch" style="background:#38bdf8"></i>L1 TLA</span>
-        <span><i class="hier-svg-swatch" style="background:#34d399"></i>HAKA (Main)</span>
-        <span><i class="hier-svg-swatch" style="background:#2dd4bf"></i>2.KA (Secondary)</span>
-        <span><i class="hier-svg-swatch" style="background:#c4b5fd"></i>ZUKA (Partner)</span>
+        <span><i class="hier-svg-swatch" style="background:#38bdf8"></i>L1 TLA (0 direct cards)</span>
+        <span><i class="hier-svg-swatch" style="background:#94a3b8"></i>Billing Account</span>
+        <span><i class="hier-svg-swatch" style="background:#34d399"></i>HAKA</span>
+        <span><i class="hier-svg-swatch" style="background:#2dd4bf"></i>2.KA</span>
+        <span><i class="hier-svg-swatch" style="background:#c4b5fd"></i>ZUKA</span>
+        <span><i class="hier-svg-swatch" style="background:#818cf8"></i>Active Plastic (executes txns)</span>
+        <span><i class="hier-svg-swatch" style="background:#f87171"></i>Destroyed Plastic (DEST/CANI)</span>
       </div>`;
   return `<div class="hier-svg-wrap">${legend}${svg}</div>`;
 }
@@ -3198,25 +3341,27 @@ function renderCustomerDetail() {
     const cardRows = (s.cards || []).map(card => {
       const isSelf = card.cid === c.cid;
       const stCls = card.status === "READY" ? "owner" : (card.status === "BLOCKED" ? "danger" : "warn");
+      const isDest = card.prod_status === "DEST" || card.plastic_st === "CANI";
+      const plasCls = isDest ? "danger" : "owner";
       const holderCell = isSelf
         ? `<strong>${esc(card.holder)}</strong> <span class="struct-tag multi">This Customer</span>`
         : `<button type="button" class="drill-link" data-jump-cid="${esc(card.cid)}" data-jump-aid="${esc(s.aid)}">${esc(card.holder)}</button> <span class="mono" style="color:var(--muted)">${esc(card.cid)}</span>`;
       const kostCell = isCom
         ? `<span class="htag htag-kost">${esc(card.kost_path || card.branch || "MAIN")}</span>${s.kost_source === "branch_proxy" ? ' <span class="st-level-note">(branch)</span>' : ""}`
         : `<span class="mono" style="color:var(--muted)">${esc(card.branch || "—")}</span>`;
-      const styleNote = card.style === "COMG" ? ` <span class="htag htag-kost">COMG</span>` : "";
-      const replNote = card.plastic_st === "CANI" ? ` <span class="struct-tag warn">CANI</span>` : "";
+      const styleNote = card.style === "COMG" ? ` <span class="htag htag-kost">COMG</span>` : (card.style ? ` <span class="struct-tag">${esc(card.style)}</span>` : "");
+      const validTxt = (card.valid_from || card.valid_to) ? `${esc(card.valid_from || "—")} → ${esc(card.valid_to || "—")}` : "—";
+      const totTxns = Number(card.total_txns ?? card.txns ?? 0);
       return `<tr>
         <td>${cardTypeBadge(card.card_type)}</td>
         <td class="mono">${esc(card.id)}</td>
         <td>${kostCell}</td>
-        <td>${esc(card.prod)}${card.org ? " · " + esc(card.org) : ""}${styleNote}</td>
-        <td><span class="struct-tag ${card.virt ? "virt" : ""}">${card.virt ? "Virtual" : "Physical"}</span></td>
-        <td><span class="struct-tag ${stCls}">${esc(card.status)}</span>${replNote}</td>
+        <td class="mono">${esc(card.plastic_id || "—")} <span class="struct-tag">#${esc(card.issue_nbr || "1")}</span></td>
+        <td>${esc(card.prod)}${card.org ? " · " + esc(card.org) : ""}${styleNote}<div class="st-level-note">${validTxt}</div></td>
+        <td><span class="struct-tag ${card.virt ? "virt" : ""}">${card.virt ? "Virtual" : "Physical"}</span> <span class="struct-tag ${plasCls}">${esc(card.prod_status || "PROD")}${card.plastic_st ? "/" + esc(card.plastic_st) : ""}</span> <span class="struct-tag ${stCls}">${esc(card.status)}</span></td>
         <td>${holderCell}</td>
         <td class="num">${fmtChf(card.limit)}</td>
-        <td class="num">${fmtChf(card.avail)}</td>
-        <td class="num">${fmtChf(card.spend)} <span style="color:var(--muted)">(${card.txns})</span></td>
+        <td class="num"><strong>${totTxns} txns</strong> · ${fmtChf(card.spend)}${card.last_txn ? `<div class="st-level-note">last ${esc(card.last_txn)}</div>` : ""}</td>
       </tr>`;
     }).join("");
 
@@ -3225,6 +3370,7 @@ function renderCustomerDetail() {
         <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px">
           <span class="htag htag-tla">L1 &middot; TLA #${idx + 1}</span>
           <span class="mono" style="color:var(--accent);font-weight:700">${esc(s.aid)}</span>
+          <span class="struct-tag ${s.is_closed ? "warn" : "owner"}">${s.is_closed ? "CLOSED (CLOS)" : "OPEN"}</span>
           ${ownerNote}
           ${s.out ? '<span class="pill" style="background:#f43f5e22;color:var(--danger)">Unusual</span>' : ""}
         </div>
@@ -3235,7 +3381,8 @@ function renderCustomerDetail() {
         <div><span>Monthly Spend</span><strong>${fmtChf(s.spend)}/mo</strong></div>
         <div><span>Credit Limit</span><strong>${fmtChf(s.limit)}</strong></div>
         <div><span>Current Balance</span><strong>${fmtChf(s.bal)}</strong></div>
-        <div><span>Cash Limit</span><strong>${fmtChf(s.cash_limit)}</strong></div>
+        <div><span>Plastic Txns (via hash)</span><strong>${Number(s.plastic_txns || 0).toLocaleString()}</strong></div>
+        <div><span>Acct-Level Txns (pay/fee)</span><strong>${Number(s.acct_level_txns || 0).toLocaleString()}</strong></div>
         <div><span>Used / Paid / Late</span><strong class="mono">${((s.util || 0) * 100).toFixed(0)}% · ${((s.payr || 0) * 100).toFixed(0)}% · ${((s.late || 0) * 100).toFixed(0)}%</strong></div>
       </div>
       ${s.why ? `<div class="struct-card-why"><strong>Classification rationale:</strong> ${esc(s.why)}${s.sec6 ? ` · <em>Secondary affinity: ${esc(s.sec6.split(", ").map(lbl).join(", "))}</em>` : ""}</div>` : ""}
@@ -3246,16 +3393,15 @@ function renderCustomerDetail() {
               <th>Card Type</th>
               <th>Card ID</th>
               <th>${isCom ? "KOST Level" : "Branch"}</th>
-              <th>Product &amp; Network</th>
-              <th>Form</th>
-              <th>Status</th>
+              <th>Plastic ID &amp; Issue</th>
+              <th>Product / Style / Valid</th>
+              <th>Form &amp; Plastic Status</th>
               <th>Cardholder</th>
               <th class="num">Card Limit</th>
-              <th class="num">Available</th>
-              <th class="num">Total Spend (Txns)</th>
+              <th class="num">Plastic Txns &amp; Spend</th>
             </tr>
           </thead>
-          <tbody>${cardRows || `<tr><td colspan="10" style="color:var(--muted)">No cards attached to this account.</td></tr>`}</tbody>
+          <tbody>${cardRows || `<tr><td colspan="9" style="color:var(--muted)">No cards/plastics attached to this account.</td></tr>`}</tbody>
         </table>
       </div>
     </div>`;
@@ -3322,23 +3468,27 @@ function renderExplorer() {
   if (hierBar) {
     const privTla = p.private_tla_count || 0;
     const comTla = p.commercial_tla_count || 0;
-    const hakaN = p.haka_count || 0;
     const secN = p.second_card_count || 0;
     const zukaN = p.zuka_count || 0;
     const kostN = p.kost_count || 0;
-    const kostNote = (p.kost_explicit_accounts || 0) > 0
-      ? "explicit KOST levels"
-      : "KOST inferred via branch_code proxy (up to 4 levels supported)";
+    const openN = p.active_accounts_count ?? dsTotalAccounts(ds);
+    const closedN = p.closed_accounts_count || 0;
+    const totPlas = p.total_plastics || p.total_cards || 0;
+    const prodPlas = p.active_plastics_count || 0;
+    const destPlas = p.destroyed_plastics_count || 0;
+    const txnPlas = p.plastics_with_txns_count || 0;
+    const closedPct = ((closedN / Math.max(1, openN + closedN)) * 100).toFixed(1);
     hierBar.innerHTML = `
       <div class="hier-summary-group">
-        <span class="htag htag-tla">TLA</span>
-        <span><strong>${privTla.toLocaleString()}</strong> Private (&rarr; <span class="htag htag-haka">HAKA</span> <span class="htag htag-2ka">${secN} 2.KA</span> <span class="htag htag-zuka">${zukaN} ZUKA</span>)</span>
+        <span class="htag htag-tla">TLA (0 direct cards)</span>
+        <span><strong>${privTla.toLocaleString()}</strong> Private (&rarr; Acct &rarr; <span class="htag htag-haka">HAKA</span> <span class="htag htag-2ka">${secN} 2.KA</span> <span class="htag htag-zuka">${zukaN} ZUKA</span>)</span>
         <span>&middot;</span>
-        <span><strong>${comTla.toLocaleString()}</strong> Commercial (&rarr; <span class="htag htag-kost">${kostN} KOST</span> &rarr; all <span class="htag htag-haka">HAKA</span>)</span>
+        <span><strong>${comTla.toLocaleString()}</strong> Commercial (&rarr; <span class="htag htag-kost">${kostN} KOST</span> &rarr; <span class="htag htag-haka">HAKA</span>)</span>
       </div>
       <div class="hier-summary-group">
-        <span>Total: <strong>${hakaN.toLocaleString()} HAKA</strong></span>
-        ${comTla > 0 ? `<span class="st-level-note">${esc(kostNote)}</span>` : ""}
+        <span>Accounts: <strong style="color:var(--ok)">${openN.toLocaleString()} Open</strong> &middot; <strong>${closedN.toLocaleString()} Closed</strong> (${closedPct}%)</span>
+        <span>&middot;</span>
+        <span>Plastics: <strong>${totPlas.toLocaleString()}</strong> (${prodPlas} PROD / ${destPlas} DEST &middot; ${txnPlas} w/ txns)</span>
       </div>`;
   }
 
@@ -3349,6 +3499,7 @@ function renderExplorer() {
   const ft = document.getElementById("fTr").value;
   const fcon = document.getElementById("fFp").value;
   const fst = document.getElementById("fStructType").value;
+  const fast = document.getElementById("fAcctStatus").value;
   const fo = document.getElementById("fOut").checked;
   const fw = document.getElementById("fWatch").checked;
   const fh = document.getElementById("fHidden").checked;
@@ -3376,6 +3527,7 @@ function renderExplorer() {
       const matchTr = !ft || c.tr === ft || structs.some(s => s.tr === ft);
       const matchFp = !fcon || (c.fp_codes || []).includes(fcon);
       const matchSt = matchStructFilter(c.struct_types || [], c.card_counts, c.kost_n);
+      const matchAst = !fast || (fast === "OPEN" ? !c.all_closed : !!c.has_closed);
       const matchOut = !fo || c.out;
       const matchWatch = !fw || c.watch;
       const matchHidden = !fh || c.hidden;
@@ -3393,13 +3545,14 @@ function renderExplorer() {
           (s.struct_type || "").toLowerCase().includes(q) ||
           (s.cards || []).some(card =>
             card.id.toLowerCase().includes(q) ||
+            (card.plastic_id || "").toLowerCase().includes(q) ||
             (card.card_type || "").toLowerCase().includes(q) ||
             (card.kost_path || "").toLowerCase().includes(q) ||
             (card.holder || "").toLowerCase().includes(q) ||
             (card.prod || "").toLowerCase().includes(q)
           )
         );
-      return matchSeg6 && matchPay && matchSp && matchTr && matchFp && matchSt && matchOut && matchWatch && matchHidden && matchMulti && matchQ;
+      return matchSeg6 && matchPay && matchSp && matchTr && matchFp && matchSt && matchAst && matchOut && matchWatch && matchHidden && matchMulti && matchQ;
     });
   } else {
     filtered = ds.accounts.filter(a =>
@@ -3409,6 +3562,7 @@ function renderExplorer() {
       (!ft || a.tr === ft) &&
       (!fcon || a.fp === fcon) &&
       matchStructFilter([a.struct_type || "PRIVATE"], a.card_counts, a.kost_n) &&
+      (!fast || (fast === "OPEN" ? !a.is_closed : !!a.is_closed)) &&
       (!fo || a.out) &&
       (!fw || isWatch(a)) &&
       (!fh || isHiddenRisk(a)) &&
@@ -3419,11 +3573,15 @@ function renderExplorer() {
   lastFiltered = filtered;
 
   const riskScore = x => (x.pay === "DELINQUENT_DISTRESSED" ? 3 : x.tr === "EMERGING_STRESS" ? 2 : x.tr === "SILENT_ATTRITION" ? 1 : 0);
+  const isClosedItem = x => (isCustView ? !!x.all_closed : !!x.is_closed);
   filtered.sort((a, b) => {
     if (sortCol === "spend") return sortDir * (a.spend - b.spend);
     if (sortCol === "limit") return sortDir * (a.limit - b.limit);
     if (sortCol === "util") return sortDir * ((a.util || 0) - (b.util || 0));
     if (sortCol === "structs" && isCustView) return sortDir * ((a.acct_n * 10 + a.struct_cards_n) - (b.acct_n * 10 + b.struct_cards_n));
+    // Keep active/open accounts ahead of already-closed (CLOS) accounts in default risk triage
+    const cDiff = (isClosedItem(a) ? 1 : 0) - (isClosedItem(b) ? 1 : 0);
+    if (cDiff !== 0) return cDiff;
     return (riskScore(b) - riskScore(a)) || ((b.acct_n || 1) - (a.acct_n || 1)) || (b.spend - a.spend);
   });
 
@@ -3455,6 +3613,7 @@ function renderExplorer() {
     MULTI_KOST: "Multi-KOST Commercial",
   };
   const chips = [];
+  if (fast) chips.push(["Status: " + (fast === "OPEN" ? "Active / Open Only" : "Closed (CLOS) Only"), {ast:""}]);
   if (fst) chips.push(["Hierarchy: " + (stLabels[fst] || fst), {st:""}]);
   if (f6) chips.push(["Segment: " + lbl(f6), {seg6:""}]);
   if (fp) chips.push(["Pay: " + lbl(fp), {pay:""}]);
@@ -3533,7 +3692,7 @@ function renderExplorer() {
         : (c.owned_n > 0 && c.cohold_n > 0 ? `<span class="struct-tag multi">Owner + Co-Holder</span>` : "");
       return `<tr class="drill-row ${activeCustomerId === c.cid ? "is-active" : ""}" data-cid="${esc(c.cid)}" tabindex="0">
         <td>
-          <div class="cust-cell-name">${esc(c.name)} ${c.out ? '<span class="pill" style="background:#f43f5e22;color:var(--danger)">Unusual</span>' : ""}</div>
+          <div class="cust-cell-name">${esc(c.name)} ${c.all_closed ? '<span class="struct-tag warn">CLOSED</span>' : ""} ${c.out ? '<span class="pill" style="background:#f43f5e22;color:var(--danger)">Unusual</span>' : ""}</div>
           <div class="cust-cell-sub"><span class="mono">${esc(c.cid)}</span>${c.branch ? `<span>· ${esc(c.branch)}</span>` : ""} ${roleNote}</div>
         </td>
         <td><div class="struct-tags">${hierPills}${extraTags.join("")}</div></td>
@@ -3560,7 +3719,7 @@ function renderExplorer() {
       const multiAcctPill = (a.cust_accts_n || 1) > 1 ? `<span class="struct-tag multi">${a.cust_accts_n} TLAs</span>` : "";
       return `<tr class="drill-row ${highlightAccountId === a.id ? "is-active" : ""}" data-cid="${esc(a.cid || "")}" data-aid="${esc(a.id)}" tabindex="0">
         <td>
-          <div class="mono" style="font-weight:700">${esc(a.id)} ${a.out ? '<span class="pill" style="background:#f43f5e22;color:var(--danger)">Unusual</span>' : ''}</div>
+          <div class="mono" style="font-weight:700">${esc(a.id)} ${a.is_closed ? '<span class="struct-tag warn">CLOSED</span>' : ""} ${a.out ? '<span class="pill" style="background:#f43f5e22;color:var(--danger)">Unusual</span>' : ''}</div>
           ${a.cid ? `<div class="cust-cell-sub"><button type="button" class="drill-link" data-open-cid="${esc(a.cid)}" data-open-aid="${esc(a.id)}">${esc(a.cname || a.cid)}</button></div>` : ""}
         </td>
         <td><div class="struct-tags">${hierPills}${multiAcctPill}</div></td>

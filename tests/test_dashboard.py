@@ -622,3 +622,83 @@ def test_swiss_hierarchy_private_haka_2ka_zuka_and_commercial_tla_kost(tmp_path:
     assert "TLA" in html
 
 
+def test_dashboard_plastics_transactions_cardless_tla_and_closed_status(tmp_path: Path) -> None:
+    """Pin plastic-level txn visualization, cardless TLA umbrella, and open/closed status counts."""
+    ds_dir = tmp_path / "plastics_ds"
+    generate_dataset(customers_n=20, months=12, end_ym="2026-11", seed=63, out_dir=ds_dir)
+
+    accts_p = ds_dir / "accounts.csv"
+    cards_p = ds_dir / "cards.csv"
+    accts_df = pd.read_csv(accts_p, dtype=str, keep_default_na=False)
+    cards_df = pd.read_csv(cards_p, dtype=str, keep_default_na=False)
+
+    # Mark account 0 OPEN with 1 active PROD plastic + 1 destroyed DEST/CANI plastic; account 1 CLOS
+    open_aid = accts_df.loc[0, "account_id"]
+    open_cid = accts_df.loc[0, "customer_id"]
+    closed_aid = accts_df.loc[1, "account_id"]
+    accts_df.loc[0, "manual_status_code"] = ""
+    accts_df.loc[1, "manual_status_code"] = "CLOS"
+    cards_df.loc[cards_df["account_id"] == closed_aid, "card_status"] = "CLOSED"
+
+    base_c = cards_df[cards_df["account_id"] == open_aid].iloc[0].copy()
+    dest_c = base_c.copy()
+    dest_c["card_id"] = "0CDESTCARD000001"
+    dest_c["plastic_id"] = "0CDESTPLAS000001"
+    dest_c["plastic_issue_nbr"] = "4"
+    dest_c["card_number_hash"] = "HASH_DEST_0001"
+    dest_c["pan"] = "4000000000020001"
+    dest_c["card_status"] = "BLOCKED"
+    dest_c["plastic_status_code"] = "CANI"
+    dest_c["production_status_code"] = "DEST"
+    dest_c["is_virtual"] = "0"
+    cards_df = pd.concat([cards_df, pd.DataFrame([dest_c])], ignore_index=True)
+
+    accts_df.to_csv(accts_p, index=False)
+    cards_df.to_csv(cards_p, index=False)
+
+    bundle = load_dataset(ds_dir)
+    result = CustomerClassifier(seed=63).fit_predict(bundle)
+    html = render_dashboard_html(datasets={"plastics": (bundle, result)})
+    ds = _extract_embedded_data(html)["datasets"]["plastics"]
+
+    port = ds["portfolio"]
+    assert port["active_accounts_count"] + port["closed_accounts_count"] == 20
+    assert port["closed_accounts_count"] >= 1
+    assert port["total_plastics"] == len(bundle.cards)
+    assert port["active_plastics_count"] >= 1
+    assert port["destroyed_plastics_count"] >= 1
+    assert port["plastics_with_txns_count"] >= 1
+
+    cust_by_id = {c["cid"]: c for c in ds["customers"]}
+    s_open = next(s for s in cust_by_id[open_cid]["structures"] if s["aid"] == open_aid)
+    assert s_open["is_closed"] is False
+    assert s_open["plastic_txns"] > 0
+    assert s_open["acct_level_txns"] >= 0
+
+    dest_card = next(card for card in s_open["cards"] if card["id"] == "0CDESTCARD000001")
+    assert dest_card["plastic_id"] == "0CDESTPLAS000001"
+    assert dest_card["issue_nbr"] == "4"
+    assert dest_card["prod_status"] == "DEST"
+    assert dest_card["plastic_st"] == "CANI"
+    assert dest_card["total_txns"] == 0
+    assert len(dest_card["plastics"]) == 1
+    assert dest_card["plastics"][0]["plastic_id"] == "0CDESTPLAS000001"
+
+    prod_card = next(card for card in s_open["cards"] if card["id"] != "0CDESTCARD000001" and card["role"] == "OWNER")
+    assert prod_card["prod_status"] == "PROD"
+    assert prod_card["plastic_id"] != ""
+    assert prod_card["total_txns"] > 0
+    assert prod_card["plastics"][0]["txns"] == prod_card["total_txns"]
+
+    acct_by_id = {a["id"]: a for a in ds["accounts"]}
+    assert acct_by_id[open_aid]["is_closed"] is False
+    assert acct_by_id[closed_aid]["is_closed"] is True
+
+    # UI renders cardless TLA umbrella, Plastic nodes, and Open/Closed account status filter
+    assert 'id="fAcctStatus"' in html
+    assert '"PLASTIC_DEST" : "PLASTIC"' in html
+    assert "0 direct cards" in html
+    assert "Plastic ID" in html
+
+
+
