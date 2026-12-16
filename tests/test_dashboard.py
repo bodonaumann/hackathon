@@ -468,11 +468,59 @@ def test_swiss_hierarchy_private_haka_2ka_zuka_and_commercial_tla_kost(tmp_path:
     c1_c["branch_code"] = "CHZH"
     c1_c["is_virtual"] = "1"
 
-    # Commercial account 2 explicit 4-level KOST path (L1 TLA -> L2 EMEA -> L3 CH -> L4 TREASURY)
-    cards_df.loc[cards_df["account_id"] == com4_aid, "kost_path"] = "EMEA/CH/TREASURY"
+    # Commercial account 2 explicit 4-level KOST path with HAKA attached at L2, L3, AND L4
+    com4_cards = cards_df[cards_df["account_id"] == com4_aid].copy()
+    cards_df = cards_df[cards_df["account_id"] != com4_aid].copy()
+    c4_l2 = com4_cards.iloc[0].copy()
+    c4_l2["customer_id"] = com4_cid
+    c4_l2["kost_path"] = "EMEA"
+    c4_l3 = c4_l2.copy()
+    c4_l3["card_id"] = "0CCOM4L300000005"
+    c4_l3["card_number_hash"] = "HASH_COM4_0005"
+    c4_l3["pan"] = "4000000000010005"
+    c4_l3["kost_path"] = "EMEA/CH"
+    c4_l4 = c4_l2.copy()
+    c4_l4["card_id"] = "0CCOM4L400000006"
+    c4_l4["card_number_hash"] = "HASH_COM4_0006"
+    c4_l4["pan"] = "4000000000010006"
+    c4_l4["kost_path"] = "EMEA/CH/TREASURY"
+
+    # Commercial account 5 using explicit kost_id + parent_kost_id adjacency
+    com_adj_aid = accts_df.loc[5, "account_id"]
+    com_adj_cid = accts_df.loc[5, "customer_id"]
+    accts_df.loc[5, "segment_code"] = "COMMERCIAL"
+    cards_df["kost_id"] = ""
+    cards_df["parent_kost_id"] = ""
+    c5_base = cards_df[cards_df["account_id"] == com_adj_aid].iloc[0].copy()
+    cards_df = cards_df[cards_df["account_id"] != com_adj_aid].copy()
+    c5_hq = c5_base.copy()
+    c5_hq["customer_id"] = com_adj_cid
+    c5_hq["kost_id"] = "KOST-HQ"
+    c5_hq["parent_kost_id"] = ""
+    c5_sales = c5_base.copy()
+    c5_sales["card_id"] = "0CADJSALES000007"
+    c5_sales["card_number_hash"] = "HASH_ADJ_0007"
+    c5_sales["pan"] = "4000000000010007"
+    c5_sales["kost_id"] = "KOST-SALES"
+    c5_sales["parent_kost_id"] = "KOST-HQ"
+    c5_field = c5_base.copy()
+    c5_field["card_id"] = "0CADJFIELD000008"
+    c5_field["card_number_hash"] = "HASH_ADJ_0008"
+    c5_field["pan"] = "4000000000010008"
+    c5_field["kost_id"] = "KOST-FIELD"
+    c5_field["parent_kost_id"] = "KOST-SALES"
+
+    # Ensure owner customer of com_aid has branch CHZH so CHZH is L2 parent KOST and CHGE is L3 child KOST
+    custs_p = ds_dir / "customers.csv"
+    custs_df = pd.read_csv(custs_p, dtype=str, keep_default_na=False)
+    custs_df.loc[custs_df["customer_id"] == com_cid, "branch_code"] = "CHZH"
+    custs_df.to_csv(custs_p, index=False)
 
     cards_df = pd.concat(
-        [cards_df, pd.DataFrame([haka_card, sec_card, zuka_card, c1_a, c1_b, c1_c])],
+        [
+            cards_df,
+            pd.DataFrame([haka_card, sec_card, zuka_card, c1_a, c1_b, c1_c, c4_l2, c4_l3, c4_l4, c5_hq, c5_sales, c5_field]),
+        ],
         ignore_index=True,
     )
     accts_df.to_csv(accts_p, index=False)
@@ -486,11 +534,11 @@ def test_swiss_hierarchy_private_haka_2ka_zuka_and_commercial_tla_kost(tmp_path:
     # Portfolio hierarchy counts
     port = ds["portfolio"]
     assert port["private_tla_count"] >= 1
-    assert port["commercial_tla_count"] >= 2
-    assert port["haka_count"] >= 5
+    assert port["commercial_tla_count"] >= 3
+    assert port["haka_count"] >= 9
     assert port["second_card_count"] >= 1
     assert port["zuka_count"] >= 1
-    assert port["kost_count"] >= 3
+    assert port["kost_count"] >= 6
 
     cust_by_id = {c["cid"]: c for c in ds["customers"]}
 
@@ -505,19 +553,29 @@ def test_swiss_hierarchy_private_haka_2ka_zuka_and_commercial_tla_kost(tmp_path:
     assert p_roles["0C2KA00000000001"] == "2.KA"
     assert p_roles["0CZUKA0000000002"] == "ZUKA"
 
-    # 2. COMMERCIAL structure (branch proxy): TLA -> KOST (CHZH, CHGE) -> ALL cards HAKA
+    # 2. COMMERCIAL structure (branch proxy): L1 TLA -> L2 Parent KOST (CHZH, 2 direct HAKA) -> L3 Child KOST (CHGE, 1 direct HAKA)
     cs = next(s for s in cust_by_id[com_cid]["structures"] if s["aid"] == com_aid)
     assert cs["struct_type"] == "COMMERCIAL"
     assert cs["tla_id"] == com_aid
     assert cs["kost_source"] == "branch_proxy"
     assert cs["max_levels"] == 4
-    assert cs["hierarchy_depth"] == 2  # L1 TLA -> L2 KOST (2 branches)
+    assert cs["hierarchy_depth"] == 3  # L1 TLA -> L2 CHZH -> L3 CHGE
     assert cs["card_counts"] == {"HAKA": 3, "2.KA": 0, "ZUKA": 0}
     assert all(card["card_type"] == "HAKA" for card in cs["cards"])
-    kost_names = {node["code"] for node in cs["kost_tree"]}
-    assert kost_names == {"CHZH", "CHGE"}
+    assert len(cs["kost_tree"]) == 1
+    k_parent = cs["kost_tree"][0]
+    assert k_parent["level"] == 2 and k_parent["code"] == "CHZH"
+    assert k_parent["parent_code"] == com_aid
+    assert k_parent["direct_haka_count"] == 2
+    assert k_parent["child_kost_count"] == 1
+    assert k_parent["card_count"] == 3
+    k_child = k_parent["children"][0]
+    assert k_child["level"] == 3 and k_child["code"] == "CHGE"
+    assert k_child["parent_code"] == "CHZH"
+    assert k_child["direct_haka_count"] == 1
+    assert k_child["child_kost_count"] == 0
 
-    # 3. COMMERCIAL 4-level explicit hierarchy: L1 TLA -> L2 EMEA -> L3 CH -> L4 TREASURY -> HAKA
+    # 3. COMMERCIAL 4-level explicit hierarchy with HAKA attached at EVERY KOST level (L2, L3, AND L4)
     cs4 = next(s for s in cust_by_id[com4_cid]["structures"] if s["aid"] == com4_aid)
     assert cs4["struct_type"] == "COMMERCIAL"
     assert cs4["kost_source"] == "explicit"
@@ -525,22 +583,38 @@ def test_swiss_hierarchy_private_haka_2ka_zuka_and_commercial_tla_kost(tmp_path:
     assert all(card["card_type"] == "HAKA" for card in cs4["cards"])
     l2 = cs4["kost_tree"][0]
     assert l2["level"] == 2 and l2["code"] == "EMEA"
+    assert l2["direct_haka_count"] == 1 and l2["child_kost_count"] == 1 and l2["card_count"] == 3
     l3 = l2["children"][0]
-    assert l3["level"] == 3 and l3["code"] == "CH"
+    assert l3["level"] == 3 and l3["code"] == "CH" and l3["parent_code"] == "EMEA"
+    assert l3["direct_haka_count"] == 1 and l3["child_kost_count"] == 1 and l3["card_count"] == 2
     l4 = l3["children"][0]
-    assert l4["level"] == 4 and l4["code"] == "TREASURY"
-    assert len(l4["cards"]) >= 1
+    assert l4["level"] == 4 and l4["code"] == "TREASURY" and l4["parent_code"] == "CH"
+    assert l4["direct_haka_count"] == 1 and l4["child_kost_count"] == 0 and len(l4["cards"]) == 1
 
-    # 4. Account-level summary also exposes hierarchy counts & type for Account View
+    # 4. COMMERCIAL explicit parent_kost_id adjacency resolves L1 TLA -> L2 KOST-HQ -> L3 KOST-SALES -> L4 KOST-FIELD
+    cs_adj = next(s for s in cust_by_id[com_adj_cid]["structures"] if s["aid"] == com_adj_aid)
+    assert cs_adj["kost_source"] == "explicit"
+    assert cs_adj["hierarchy_depth"] == 4
+    hq = cs_adj["kost_tree"][0]
+    assert hq["code"] == "KOST-HQ" and hq["direct_haka_count"] == 1 and hq["child_kost_count"] == 1
+    sales = hq["children"][0]
+    assert sales["code"] == "KOST-SALES" and sales["parent_code"] == "KOST-HQ" and sales["direct_haka_count"] == 1
+    field = sales["children"][0]
+    assert field["code"] == "KOST-FIELD" and field["parent_code"] == "KOST-SALES" and field["direct_haka_count"] == 1
+
+    # 5. Account-level summary also exposes hierarchy counts & type for Account View
     acct_by_id = {a["id"]: a for a in ds["accounts"]}
     assert acct_by_id[priv_aid]["struct_type"] == "PRIVATE"
     assert acct_by_id[priv_aid]["card_counts"] == {"HAKA": 1, "2.KA": 1, "ZUKA": 1}
     assert acct_by_id[com_aid]["struct_type"] == "COMMERCIAL"
     assert acct_by_id[com_aid]["card_counts"] == {"HAKA": 3, "2.KA": 0, "ZUKA": 0}
     assert acct_by_id[com_aid]["kost_n"] == 2
+    assert acct_by_id[com_aid]["hierarchy_depth"] == 3
 
-    # 5. UI contains hierarchy filter and labels
+    # 6. UI contains hierarchy filter, SVG org-chart renderer, and Swiss labels
     assert 'id="fStructType"' in html
+    assert "renderHierarchySvg" in html
+    assert "hier-svg" in html
     assert "HAKA" in html
     assert "2.KA" in html
     assert "ZUKA" in html

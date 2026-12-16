@@ -329,11 +329,40 @@ def _extract_kost_levels(row: Any, fallback_row: Any | None = None) -> list[str]
     return []
 
 
+def _resolve_kost_adjacency(acards: list[dict[str, Any]]) -> dict[str, list[str]]:
+    """Resolve optional kost_id -> parent_kost_id adjacency into ancestor chains (max 3 KOST levels)."""
+    parent_map: dict[str, str] = {}
+    for card in acards:
+        kid = card.get("_kost_id", "")
+        pkid = card.get("_parent_kost_id", "")
+        if kid:
+            parent_map.setdefault(kid, pkid)
+            if pkid and not parent_map[kid]:
+                parent_map[kid] = pkid
+    resolved: dict[str, list[str]] = {}
+    for kid in parent_map:
+        chain: list[str] = []
+        seen: set[str] = set()
+        cur = kid
+        while cur and cur not in seen:
+            seen.add(cur)
+            chain.append(cur)
+            cur = parent_map.get(cur, "")
+        chain.reverse()
+        resolved[kid] = chain[:3]
+    return resolved
+
+
 def _build_kost_tree(
     cards: list[dict[str, Any]],
     source: str,
+    root_parent_code: str = "",
 ) -> tuple[list[dict[str, Any]], int, int]:
-    """Build nested Commercial KOST tree (L2..L4 under L1 TLA) -> (nodes, max_depth, total_kost_nodes)."""
+    """Build nested Commercial KOST tree (L2..L4 under L1 TLA) -> (nodes, max_depth, total_kost_nodes).
+
+    Any KOST node at L2, L3, or L4 can simultaneously have a parent (TLA or parent KOST),
+    child KOST nodes, and directly attached HAKA cards.
+    """
     root: dict[str, Any] = {"children": {}, "cards": []}
     for card in cards:
         lvls: list[str] = card.get("_kost_lvls") or [card.get("branch") or "MAIN"]
@@ -345,17 +374,20 @@ def _build_kost_tree(
     total_nodes = 0
     max_level = 1
 
-    def _convert(children_map: dict[str, Any], level: int) -> list[dict[str, Any]]:
+    def _convert(
+        children_map: dict[str, Any], level: int, parent_code: str
+    ) -> list[dict[str, Any]]:
         nonlocal total_nodes, max_level
         out: list[dict[str, Any]] = []
         for code in sorted(children_map):
             raw = children_map[code]
             total_nodes += 1
             max_level = max(max_level, level)
-            sub_children = _convert(raw["children"], level + 1)
+            sub_children = _convert(raw["children"], level + 1, code)
             leaf_cards = raw["cards"]
             card_ids = [c["id"] for c in leaf_cards]
-            sub_cnt = sum(ch["card_count"] for ch in sub_children) + len(leaf_cards)
+            direct_cnt = len(leaf_cards)
+            sub_cnt = sum(ch["card_count"] for ch in sub_children) + direct_cnt
             sub_spend = round(
                 sum(ch["spend"] for ch in sub_children) + sum(float(c["spend"]) for c in leaf_cards),
                 2,
@@ -363,7 +395,10 @@ def _build_kost_tree(
             out.append({
                 "level": level,
                 "code": code,
+                "parent_code": parent_code,
                 "source": source,
+                "direct_haka_count": direct_cnt,
+                "child_kost_count": len(sub_children),
                 "card_count": sub_cnt,
                 "spend": sub_spend,
                 "children": sub_children,
@@ -371,7 +406,7 @@ def _build_kost_tree(
             })
         return out
 
-    tree = _convert(root["children"], 2)
+    tree = _convert(root["children"], 2, root_parent_code)
     return tree, max_level, total_nodes
 
 
@@ -509,6 +544,8 @@ def _build_customer_structures(
                 or str(getattr(row, "card_hierarchy_type", "") or "").strip().upper()
             )
             explicit_kost = _extract_kost_levels(row)
+            c_kost_id = str(getattr(row, "kost_id", "") or "").strip()
+            c_parent_kost_id = str(getattr(row, "parent_kost_id", "") or "").strip()
             c_branch = str(getattr(row, "branch_code", "") or "").strip()
             c_issue = _fmt_dt(
                 getattr(row, "issue_date_dt", None) if hasattr(row, "issue_date_dt") else None,
@@ -534,6 +571,8 @@ def _build_customer_structures(
                 "txns": c_txns,
                 "_issue": c_issue,
                 "_explicit_kost": explicit_kost,
+                "_kost_id": c_kost_id,
+                "_parent_kost_id": c_parent_kost_id,
             }
             if aid:
                 cards_by_acct.setdefault(aid, []).append(card_rec)
@@ -565,17 +604,41 @@ def _build_customer_structures(
         if stype == "COMMERCIAL":
             com_tla_cnt += 1
             acct_exp_kost = m.get("_acct_kost_lvls") or []
-            has_explicit_kost = bool(acct_exp_kost) or any(bool(c.get("_explicit_kost")) for c in acards)
+            adj_map = _resolve_kost_adjacency(acards)
+            has_explicit_kost = (
+                bool(acct_exp_kost)
+                or bool(adj_map)
+                or any(bool(c.get("_explicit_kost")) for c in acards)
+            )
             kost_source = "explicit" if has_explicit_kost else "branch_proxy"
             if has_explicit_kost:
                 kost_explicit_accts += 1
+            owner_branch = cust_info.get(m["cid"], {}).get("branch", "") or next(
+                (c["branch"] for c in acards if c["role"] == "OWNER" and c.get("branch")),
+                next((c["branch"] for c in acards if c.get("branch")), "MAIN"),
+            )
             for card in acards:
                 if card["card_type"] not in _VALID_CARD_TYPES:
                     card["card_type"] = "HAKA"
-                lvls = card.get("_explicit_kost") or acct_exp_kost or [card.get("branch") or "MAIN"]
+                if has_explicit_kost:
+                    kid = card.get("_kost_id", "")
+                    lvls = (
+                        adj_map.get(kid)
+                        or card.get("_explicit_kost")
+                        or acct_exp_kost
+                        or [card.get("branch") or owner_branch or "MAIN"]
+                    )
+                else:
+                    cb = card.get("branch") or owner_branch or "MAIN"
+                    # Nest non-owner regional branches as L3 Child KOST under L2 Owner HQ KOST
+                    lvls = [owner_branch] if cb == owner_branch else [owner_branch, cb]
                 card["_kost_lvls"] = lvls[:3]
                 card["kost_path"] = " / ".join(lvls[:3])
-            kost_tree, h_depth, kost_n = _build_kost_tree(acards, kost_source) if acards else ([], 1, 0)
+            kost_tree, h_depth, kost_n = (
+                _build_kost_tree(acards, kost_source, root_parent_code=m["tla_id"])
+                if acards
+                else ([], 1, 0)
+            )
             max_levels = 4
             tot_kost += kost_n
         else:
@@ -1681,6 +1744,22 @@ tr.drill-row.is-active td { background: rgba(56,189,248,.12); }
 }
 .st-priv-group-head { display: flex; align-items: center; gap: 6px; margin-bottom: 5px; font-size: 11px; color: var(--muted); }
 .st-level-note { font-size: 11px; color: var(--muted); font-style: italic; }
+.st-kost-section-lbl {
+  font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em;
+  color: var(--muted); margin: 6px 0 3px 12px;
+}
+.hier-svg-wrap {
+  margin: 8px 0 10px; padding: 10px; background: var(--canvas-bg);
+  border: 1px solid var(--border); border-radius: 9px; overflow-x: auto;
+}
+.hier-svg { display: block; height: auto; }
+.hier-svg-legend {
+  display: flex; flex-wrap: wrap; gap: 8px 14px; font-size: 10.5px; color: var(--muted);
+  margin-bottom: 6px; align-items: center;
+}
+.hier-svg-swatch {
+  display: inline-block; width: 10px; height: 10px; border-radius: 3px; vertical-align: middle; margin-right: 4px;
+}
 
 @media (max-width: 768px) {
   header { position: static; padding: 12px 14px; }
@@ -2782,27 +2861,170 @@ function renderCardLeafHtml(card, selfCid, aid) {
   </div>`;
 }
 
+function renderHierarchySvg(s, cardById) {
+  const isCom = s.struct_type === "COMMERCIAL";
+  const nodeW = 186, nodeH = 44, colStep = 228, rowStep = 56, padX = 14, padY = 14;
+  const trim = (txt, maxLen) => {
+    const str = String(txt || "");
+    return str.length > maxLen ? str.slice(0, maxLen - 1) + "…" : str;
+  };
+  const nodeColors = kind => {
+    const light = isLight();
+    if (kind === "TLA") return { fill: light ? "#e0f2fe" : "#0c253a", stroke: light ? "#0284c7" : "#38bdf8", tag: light ? "#0369a1" : "#38bdf8" };
+    if (kind === "KOST") return { fill: light ? "#fef3c7" : "#2b2109", stroke: light ? "#d97706" : "#fbbf24", tag: light ? "#b45309" : "#fbbf24" };
+    if (kind === "HAKA") return { fill: light ? "#dcfce7" : "#09291e", stroke: light ? "#059669" : "#34d399", tag: light ? "#047857" : "#34d399" };
+    if (kind === "2.KA") return { fill: light ? "#ccfbf1" : "#082b2b", stroke: light ? "#0d9488" : "#2dd4bf", tag: light ? "#0f766e" : "#2dd4bf" };
+    return { fill: light ? "#ede9fe" : "#22153a", stroke: light ? "#7c3aed" : "#c4b5fd", tag: light ? "#6d28d9" : "#c4b5fd" };
+  };
+
+  // Build generic tree nodes for layout: { kind, badge, title, sub, children: [] }
+  const makeCardNode = card => {
+    const ct = card.card_type || "HAKA";
+    const form = card.virt ? "Virtual" : "Physical";
+    return {
+      kind: ct,
+      badge: `${ct} · ${card.status || "READY"}`,
+      title: trim(card.id, 18),
+      sub: trim(`${card.holder || card.cid} · ${form}`, 25),
+      children: [],
+    };
+  };
+
+  const makeKostNode = kn => {
+    const directCards = (kn.cards || []).map(id => cardById.get(id)).filter(Boolean);
+    const childKosts = (kn.children || []).map(makeKostNode);
+    const directNodes = directCards.map(makeCardNode);
+    const subParts = [];
+    if (directCards.length) subParts.push(`${directCards.length} HAKA`);
+    if (childKosts.length) subParts.push(`${childKosts.length} child KOST`);
+    return {
+      kind: "KOST",
+      badge: `L${Number(kn.level)} · KOST${kn.source === "branch_proxy" ? " (proxy)" : ""}`,
+      title: trim(kn.code, 18),
+      sub: trim(subParts.join(" · ") || "0 HAKA", 25),
+      children: [...directNodes, ...childKosts],
+    };
+  };
+
+  const root = {
+    kind: "TLA",
+    badge: `L1 · TLA (${isCom ? "COMMERCIAL" : "PRIVATE"})`,
+    title: trim(s.tla_id || s.aid, 18),
+    sub: trim(`${s.fp === "MINP" ? "Min-Pay" : "Full-Pay"} · ${fmtChf(s.limit)} limit`, 25),
+    children: isCom
+      ? (s.kost_tree || []).map(makeKostNode)
+      : (s.cards || []).map(makeCardNode),
+  };
+
+  // Assign deterministic (col, row) coordinates with vertical centering of parents over children
+  const laidNodes = [];
+  const edges = [];
+  let nextRow = 0;
+  let maxCol = 0;
+
+  const layout = (n, col) => {
+    if (col > maxCol) maxCol = col;
+    let yCenter;
+    if (!n.children.length) {
+      yCenter = padY + nextRow * rowStep + nodeH / 2;
+      nextRow += 1;
+    } else {
+      const childYs = n.children.map(ch => layout(ch, col + 1));
+      yCenter = (childYs[0] + childYs[childYs.length - 1]) / 2;
+      n.children.forEach((ch, i) => {
+        edges.push({
+          x1: padX + col * colStep + nodeW,
+          y1: yCenter,
+          x2: padX + (col + 1) * colStep,
+          y2: childYs[i],
+          kind: ch.kind,
+        });
+      });
+    }
+    laidNodes.push({
+      x: padX + col * colStep,
+      y: yCenter - nodeH / 2,
+      kind: n.kind,
+      badge: n.badge,
+      title: n.title,
+      sub: n.sub,
+    });
+    return yCenter;
+  };
+
+  layout(root, 0);
+  const W = Math.max(480, padX * 2 + (maxCol + 1) * colStep - (colStep - nodeW));
+  const H = Math.max(92, padY * 2 + Math.max(1, nextRow) * rowStep - (rowStep - nodeH));
+  const textCol = isLight() ? "#0f172a" : "#f1f5f9";
+  const mutedCol = isLight() ? "#475569" : "#94a3b8";
+
+  let svg = `<svg class="hier-svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="Account structure hierarchy diagram">`;
+  edges.forEach(e => {
+    const mx = e.x1 + (e.x2 - e.x1) * 0.48;
+    const c = nodeColors(e.kind).stroke;
+    const dash = e.kind === "KOST" ? "" : ' stroke-dasharray="4,2"';
+    svg += `<path d="M${e.x1},${e.y1} L${mx},${e.y1} L${mx},${e.y2} L${e.x2},${e.y2}" fill="none" stroke="${c}" stroke-width="${e.kind === "KOST" ? 2.2 : 1.7}" opacity="0.85"${dash}/>`;
+    svg += `<circle cx="${e.x2}" cy="${e.y2}" r="2.8" fill="${c}"/>`;
+  });
+
+  laidNodes.forEach(n => {
+    const c = nodeColors(n.kind);
+    svg += `<g>
+      <rect x="${n.x}" y="${n.y}" width="${nodeW}" height="${nodeH}" rx="8" fill="${c.fill}" stroke="${c.stroke}" stroke-width="1.6"/>
+      <text x="${n.x + 8}" y="${n.y + 13}" fill="${c.tag}" font-size="9.5" font-weight="800">${esc(n.badge)}</text>
+      <text x="${n.x + 8}" y="${n.y + 26}" fill="${textCol}" font-size="11" font-weight="700" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">${esc(n.title)}</text>
+      <text x="${n.x + 8}" y="${n.y + 38}" fill="${mutedCol}" font-size="9.5">${esc(n.sub)}</text>
+    </g>`;
+  });
+  svg += "</svg>";
+
+  const legend = isCom
+    ? `<div class="hier-svg-legend">
+        <span><i class="hier-svg-swatch" style="background:#38bdf8"></i>L1 TLA</span>
+        <span><i class="hier-svg-swatch" style="background:#fbbf24"></i>KOST Parent &rarr; Child KOST (solid, up to L4)</span>
+        <span><i class="hier-svg-swatch" style="background:#34d399"></i>HAKA attached directly to KOST (dashed)</span>
+      </div>`
+    : `<div class="hier-svg-legend">
+        <span><i class="hier-svg-swatch" style="background:#38bdf8"></i>L1 TLA</span>
+        <span><i class="hier-svg-swatch" style="background:#34d399"></i>HAKA (Main)</span>
+        <span><i class="hier-svg-swatch" style="background:#2dd4bf"></i>2.KA (Secondary)</span>
+        <span><i class="hier-svg-swatch" style="background:#c4b5fd"></i>ZUKA (Partner)</span>
+      </div>`;
+  return `<div class="hier-svg-wrap">${legend}${svg}</div>`;
+}
+
 function renderKostNodesHtml(nodes, cardById, selfCid, aid) {
   if (!nodes || !nodes.length) return "";
   return `<div class="st-kost-wrap">${nodes.map(node => {
     const srcLbl = node.source === "explicit" ? "KOST" : "KOST · branch proxy";
     const leafCards = (node.cards || []).map(cid => cardById.get(cid)).filter(Boolean);
-    const cardsHtml = leafCards.length
-      ? `<div class="st-cards-row">${leafCards.map(c => renderCardLeafHtml(c, selfCid, aid)).join("")}</div>`
+    const hasChildren = !!(node.children && node.children.length);
+    const parentPill = node.parent_code
+      ? `<span class="struct-tag" title="Parent node in hierarchy">Parent: ${esc(node.parent_code)}</span>`
       : "";
-    const childrenHtml = (node.children && node.children.length)
-      ? renderKostNodesHtml(node.children, cardById, selfCid, aid)
+    const directPill = `<span class="htag htag-haka">${Number(node.direct_haka_count ?? leafCards.length)} direct HAKA</span>`;
+    const childPill = hasChildren
+      ? `<span class="htag htag-kost">${Number(node.child_kost_count ?? node.children.length)} child KOST</span>`
+      : "";
+    const cardsHtml = leafCards.length
+      ? `<div class="st-kost-section-lbl">Attached HAKA Cards (${leafCards.length})</div><div class="st-cards-row">${leafCards.map(c => renderCardLeafHtml(c, selfCid, aid)).join("")}</div>`
+      : "";
+    const childrenHtml = hasChildren
+      ? `<div class="st-kost-section-lbl">Child KOSTs under ${esc(node.code)} (${node.children.length})</div>${renderKostNodesHtml(node.children, cardById, selfCid, aid)}`
       : "";
     return `<div class="st-kost-node">
       <div class="st-kost-head">
         <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px">
           <span class="htag htag-kost">L${Number(node.level)} &middot; ${esc(srcLbl)}</span>
           <strong class="mono">${esc(node.code)}</strong>
+          ${parentPill}
+          ${directPill}
+          ${childPill}
         </div>
-        <span style="color:var(--muted);font-variant-numeric:tabular-nums">${node.card_count} HAKA &middot; ${fmtChf(node.spend)}</span>
+        <span style="color:var(--muted);font-variant-numeric:tabular-nums">Subtree: ${node.card_count} HAKA &middot; ${fmtChf(node.spend)}</span>
       </div>
-      ${childrenHtml}
       ${cardsHtml}
+      ${childrenHtml}
     </div>`;
   }).join("")}</div>`;
 }
@@ -2923,6 +3145,7 @@ function renderCustomerDetail() {
           ? `<span class="struct-tag owner">Owner</span>`
           : `<span class="struct-tag coholder">Co-Holder (Owner: <button type="button" class="drill-link" data-jump-cid="${esc(s.owner_cid)}" data-jump-aid="${esc(s.aid)}">${esc(s.owner_name)}</button>)</span>`;
         const cardById = new Map((s.cards || []).map(card => [card.id, card]));
+        const diagramSvg = renderHierarchySvg(s, cardById);
         const innerTreeHtml = isCom
           ? renderKostNodesHtml(s.kost_tree || [], cardById, c.cid, s.aid)
           : renderPrivateCardGroupsHtml(s.cards || [], c.cid, s.aid);
@@ -2944,6 +3167,7 @@ function renderCustomerDetail() {
               </div>
               <div style="display:flex;flex-wrap:wrap;gap:4px">${badge(s.seg6, s.seg6_c)} ${badge(s.pay, s.pay_c)} ${badge(s.tr, s.tr_c)}</div>
             </div>
+            ${diagramSvg}
             ${innerTreeHtml || `<div class="st-cards-row"><span class="struct-tag">No cards linked</span></div>`}
           </div>
         </div>`;
