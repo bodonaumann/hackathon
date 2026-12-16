@@ -1,5 +1,12 @@
 # Spring Boot profile `hackathon` for x3kcl/process-inspector-bff.
 # Configures a single Flowable 7.1 engine pointing to hackathon's internal `flowable` service.
+server:
+  servlet:
+    session:
+      cookie:
+        domain: ${INSPECTOR_SESSION_COOKIE_DOMAIN:}
+        same-site: lax
+
 inspector:
   registry:
     source: config

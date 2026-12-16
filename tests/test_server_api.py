@@ -2137,6 +2137,77 @@ def test_auth_profiles_speedup_clearing_tasks_and_inspector_flow() -> None:
     asyncio.run(_run())
 
 
+def test_process_inspector_sso_cookie_forwarding_and_logout() -> None:
+    import time as _time
+
+    from hackathon.server.auth import AuthUser, shared_cookie_domain
+
+    assert shared_cookie_domain("hackathon.naumann.cloud", "pi-hackathon.naumann.cloud") == "naumann.cloud"
+    assert shared_cookie_domain("hackathon.naumann.cloud:443", "pi-hackathon.naumann.cloud") == "naumann.cloud"
+    assert shared_cookie_domain("localhost", "pi-hackathon.naumann.cloud") is None
+    assert shared_cookie_domain("127.0.0.1", "127.0.0.1") is None
+    assert shared_cookie_domain("a.example.com", "b.other.com") is None
+
+    logged_out: list[str] = []
+
+    async def _run() -> None:
+        cfg = ServerConfig(
+            ingest_token="tok-in",
+            admin_token="tok-ad",
+            internal_bpmn_token="tok-bp",
+            inspector_public_url="https://pi-hackathon.naumann.cloud",
+            dev_users_password="demo-password",
+            session_secret="test-secret-sso",
+        )
+        async with _running_client(config=cfg) as (client, rt):
+            async def _fake_auth(username: str, password: str) -> tuple[AuthUser | None, str]:
+                if username in {"operator", "presenter"} and password == "demo-password":
+                    return (
+                        AuthUser(
+                            username="operator",
+                            role="OPERATOR",
+                            groups=("viewers", "responders", "operators"),
+                            source="process-inspector",
+                            exp_ts=int(_time.time()) + 3600,
+                        ),
+                        "SPRING-JSESSION-ABC123",
+                    )
+                return None, ""
+
+            async def _fake_logout(jsid: str) -> None:
+                logged_out.append(jsid)
+
+            rt.auth.authenticate_with_session = _fake_auth  # type: ignore[method-assign]
+            rt.auth.logout_inspector_session = _fake_logout  # type: ignore[method-assign]
+
+            res = await client.post(
+                "/api/auth/login",
+                json={"username": "operator", "password": "demo-password"},
+                headers={"Host": "hackathon.naumann.cloud", "X-Forwarded-Proto": "https"},
+            )
+            assert res.status_code == 200
+            set_cookies = res.headers.get_list("set-cookie")
+            jsid_headers = [h for h in set_cookies if h.startswith("JSESSIONID=")]
+            assert len(jsid_headers) == 1
+            assert "SPRING-JSESSION-ABC123" in jsid_headers[0]
+            assert "Domain=naumann.cloud" in jsid_headers[0]
+            assert "HttpOnly" in jsid_headers[0]
+            assert "Secure" in jsid_headers[0]
+
+            out = await client.post(
+                "/api/auth/logout",
+                cookies={"JSESSIONID": "SPRING-JSESSION-ABC123"},
+                headers={"Host": "hackathon.naumann.cloud", "X-Forwarded-Proto": "https"},
+            )
+            assert out.status_code == 200
+            assert logged_out == ["SPRING-JSESSION-ABC123"]
+            del_headers = [h for h in out.headers.get_list("set-cookie") if h.startswith("JSESSIONID=")]
+            assert any("Domain=naumann.cloud" in h and "Max-Age=0" in h for h in del_headers)
+
+    asyncio.run(_run())
+
+
+
 
 
 

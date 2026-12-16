@@ -8,6 +8,7 @@ import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
+from urllib.parse import urlparse
 
 import anyio
 from starlette.applications import Starlette
@@ -25,7 +26,14 @@ from hackathon.live_contracts import (
     TxnEvent,
     select_resolution_for_span,
 )
-from hackathon.server.auth import ROLE_GROUPS, SESSION_COOKIE_NAME, AuthUser, role_at_least
+from hackathon.server.auth import (
+    INSPECTOR_SESSION_COOKIE_NAME,
+    ROLE_GROUPS,
+    SESSION_COOKIE_NAME,
+    AuthUser,
+    role_at_least,
+    shared_cookie_domain,
+)
 from hackathon.server.runtime import ALLOWED_SPEEDUPS, LiveRuntime, ServerConfig
 from hackathon.server.sse import SSE_HEADERS, validate_dim_key
 from hackathon.workflow import FlowableError
@@ -576,6 +584,13 @@ def create_app(
     # Auth (Process Inspector backed), User Profiles, Clearing, Speedup, Tasks, Inspector
     # -----------------------------------------------------------------------
 
+    def _inspector_cookie_domain(request: Request) -> str | None:
+        if not rt.config.inspector_public_url:
+            return None
+        insp_host = urlparse(rt.config.inspector_public_url).hostname or ""
+        req_host = request.headers.get("host") or request.url.hostname or ""
+        return shared_cookie_domain(req_host, insp_host)
+
     async def auth_login_endpoint(request: Request) -> JSONResponse:
         body = await _read_bounded_body(request, MAX_CONTROL_BODY_BYTES)
         if isinstance(body, JSONResponse):
@@ -588,7 +603,7 @@ def create_app(
             return JSONResponse({"error": "request body must be a JSON object"}, status_code=400)
         username = str(parsed.get("username", "")).strip()
         password = str(parsed.get("password", ""))
-        user = await rt.auth.authenticate(username, password)
+        user, inspector_jsid = await rt.auth.authenticate_with_session(username, password)
         if user is None:
             return JSONResponse({"error": "invalid credentials"}, status_code=401)
 
@@ -625,11 +640,28 @@ def create_app(
             path="/",
             max_age=12 * 3600,
         )
+        cookie_domain = _inspector_cookie_domain(request)
+        if inspector_jsid and cookie_domain:
+            resp.set_cookie(
+                INSPECTOR_SESSION_COOKIE_NAME,
+                inspector_jsid,
+                domain=cookie_domain,
+                httponly=True,
+                samesite="lax",
+                secure=is_https,
+                path="/",
+            )
         return resp
 
-    async def auth_logout_endpoint(_request: Request) -> JSONResponse:
+    async def auth_logout_endpoint(request: Request) -> JSONResponse:
+        jsid = request.cookies.get(INSPECTOR_SESSION_COOKIE_NAME)
+        if jsid:
+            await rt.auth.logout_inspector_session(jsid)
         resp = JSONResponse({"status": "ok"})
         resp.delete_cookie(SESSION_COOKIE_NAME, path="/")
+        cookie_domain = _inspector_cookie_domain(request)
+        if cookie_domain:
+            resp.delete_cookie(INSPECTOR_SESSION_COOKIE_NAME, path="/", domain=cookie_domain)
         return resp
 
     async def auth_me_endpoint(request: Request) -> JSONResponse:

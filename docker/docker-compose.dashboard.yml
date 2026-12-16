@@ -146,6 +146,7 @@ services:
       FLOWABLE_USER: ${FLOWABLE_USER:-rest-admin}
       ENGINE_7_PASSWORD: ${FLOWABLE_PASSWORD:?FLOWABLE_PASSWORD must be set}
       INSPECTOR_DEV_PASSWORD: ${INSPECTOR_DEV_PASSWORD:-}
+      INSPECTOR_SESSION_COOKIE_DOMAIN: ${INSPECTOR_SESSION_COOKIE_DOMAIN:-naumann.cloud}
     volumes:
       - ./inspector-hackathon.yml:/app/config/application-hackathon.yml:ro
     mem_limit: 512m

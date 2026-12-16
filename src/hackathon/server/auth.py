@@ -13,13 +13,48 @@ import hmac
 import json
 import secrets
 import time
+from contextlib import suppress
 from dataclasses import dataclass
+from http.cookies import CookieError, SimpleCookie
 from typing import Any
 
 import httpx
 
 SESSION_COOKIE_NAME = "hackathon_session"
+INSPECTOR_SESSION_COOKIE_NAME = "JSESSIONID"
 DEFAULT_SESSION_TTL_S = 12 * 3600
+
+
+def _extract_set_cookie_value(headers: httpx.Headers, cookie_name: str) -> str:
+    """Parse cookie value directly from raw Set-Cookie headers (survives cross-host Domain= mismatch)."""
+    jar = SimpleCookie()
+    for raw in headers.get_list("set-cookie"):
+        with suppress(CookieError):
+            jar.load(raw)
+        if cookie_name in jar and jar[cookie_name].value:
+            return str(jar[cookie_name].value)
+    return ""
+
+
+def shared_cookie_domain(host_a: str, host_b: str) -> str | None:
+    """Return common registrable parent domain (>= 2 labels) for two hostnames, else None."""
+    clean_a = host_a.strip().lower().split(":", 1)[0].rstrip(".")
+    clean_b = host_b.strip().lower().split(":", 1)[0].rstrip(".")
+    if not clean_a or not clean_b or clean_a == "localhost" or clean_b == "localhost":
+        return None
+    parts_a = clean_a.split(".")
+    parts_b = clean_b.split(".")
+    # Reject raw IPv4 addresses
+    if all(p.isdigit() for p in parts_a) or all(p.isdigit() for p in parts_b):
+        return None
+    common: list[str] = []
+    for pa, pb in zip(reversed(parts_a), reversed(parts_b), strict=False):
+        if pa != pb:
+            break
+        common.append(pa)
+    if len(common) < 2:
+        return None
+    return ".".join(reversed(common))
 
 ROLE_RANK: dict[str, int] = {
     "VIEWER": 1,
@@ -136,9 +171,16 @@ class AuthService:
             return None
 
     async def authenticate(self, username: str, password: str) -> AuthUser | None:
+        user, _jsid = await self.authenticate_with_session(username, password)
+        return user
+
+    async def authenticate_with_session(
+        self, username: str, password: str
+    ) -> tuple[AuthUser | None, str]:
+        """Authenticate credentials and return ``(AuthUser, inspector_jsessionid)`` for SSO."""
         uname = username.strip().lower()
         if not uname or not password:
-            return None
+            return None, ""
         exp_ts = int(time.time()) + self._ttl_s
 
         # 1. Primary path: delegate credential verification to Process Inspector BFF (/api/me)
@@ -156,18 +198,26 @@ class AuthService:
                     if role not in ROLE_RANK:
                         role = "VIEWER"
                     resolved_user = str(me.get("username") or uname).strip().lower()
-                    return AuthUser(
-                        username=resolved_user,
-                        role=role,
-                        groups=ROLE_GROUPS[role],
-                        source="process-inspector",
-                        exp_ts=exp_ts,
+                    jsid = str(
+                        resp.cookies.get(INSPECTOR_SESSION_COOKIE_NAME)
+                        or _extract_set_cookie_value(resp.headers, INSPECTOR_SESSION_COOKIE_NAME)
+                        or ""
+                    )
+                    return (
+                        AuthUser(
+                            username=resolved_user,
+                            role=role,
+                            groups=ROLE_GROUPS[role],
+                            source="process-inspector",
+                            exp_ts=exp_ts,
+                        ),
+                        jsid,
                     )
                 if resp.status_code in (401, 403):
                     # Also allow `presenter` alias to map to `operator` on Process Inspector
                     if uname == "presenter":
-                        return await self.authenticate("operator", password)
-                    return None
+                        return await self.authenticate_with_session("operator", password)
+                    return None, ""
             except httpx.HTTPError:
                 # Fall through to dev-ladder fallback ONLY when explicitly configured
                 pass
@@ -179,11 +229,31 @@ class AuthService:
             and hmac.compare_digest(password.encode("utf-8"), self._dev_password.encode("utf-8"))
         ):
             role = DEV_LADDER_ROLES[uname]
-            return AuthUser(
-                username=uname,
-                role=role,
-                groups=ROLE_GROUPS[role],
-                source="dev-ladder",
-                exp_ts=exp_ts,
+            return (
+                AuthUser(
+                    username=uname,
+                    role=role,
+                    groups=ROLE_GROUPS[role],
+                    source="dev-ladder",
+                    exp_ts=exp_ts,
+                ),
+                "",
             )
-        return None
+        return None, ""
+
+    async def logout_inspector_session(self, jsessionid: str) -> None:
+        """Best-effort server-side Spring logout on Process Inspector BFF."""
+        if not self._inspector_url or not jsessionid.strip():
+            return
+        try:
+            async with httpx.AsyncClient(
+                base_url=self._inspector_url,
+                cookies={INSPECTOR_SESSION_COOKIE_NAME: jsessionid.strip()},
+                timeout=httpx.Timeout(self._timeout_s),
+            ) as client:
+                me_resp = await client.get("/api/me")
+                xsrf = me_resp.cookies.get("XSRF-TOKEN") or client.cookies.get("XSRF-TOKEN")
+                headers = {"X-XSRF-TOKEN": xsrf} if xsrf else {}
+                await client.post("/logout", headers=headers)
+        except httpx.HTTPError:
+            pass
