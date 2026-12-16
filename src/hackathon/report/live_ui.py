@@ -10,6 +10,7 @@ from __future__ import annotations
 import html as html_lib
 import json
 
+from hackathon.contract.schema import ISO_MCC_LABELS, MCC_GROUP_LABELS
 from hackathon.live_contracts import (
     ALLOWED_FRAUD_SIGNATURES,
     ALLOWED_SCENARIOS,
@@ -869,6 +870,8 @@ def render_live_js() -> str:
     fraud_sigs_json = json.dumps(list(ALLOWED_FRAUD_SIGNATURES))
     surge_states_json = json.dumps(list(ALLOWED_SURGE_STATES))
     fraud_labels_json = json.dumps(FRAUD_SIGNATURE_LABELS)
+    mcc_labels_json = json.dumps(ISO_MCC_LABELS)
+    mcc_group_labels_json = json.dumps(MCC_GROUP_LABELS)
     return (
         r"""
 /* ==================== TAB 4: LIVE MONITOR ENGINE ==================== */
@@ -893,6 +896,8 @@ def render_live_js() -> str:
   const ALLOWED_FRAUD_SIGNATURES = __ALLOWED_FRAUD_SIGNATURES__;
   const ALLOWED_SURGE_STATES = __ALLOWED_SURGE_STATES__;
   const FRAUD_SIG_LABELS = __FRAUD_SIG_LABELS__;
+  const MCC_LABELS = Object.assign({}, __MCC_LABELS__);
+  const MCC_GROUP_LABELS = Object.assign({}, __MCC_GROUP_LABELS__);
   const SPEND_ROLES = new Set(["organic_spend", "spend"]);
   const REVERSAL_ROLES = new Set(["spend_reversal", "payment_reversal"]);
 
@@ -1028,6 +1033,18 @@ def render_live_js() -> str:
     return FRAUD_SIG_LABELS[sig] || String(sig || "");
   }
 
+  function mccDisplayLabel(rawMcc, mccGroup) {
+    const code = String(rawMcc || "").trim();
+    if (code && code.toUpperCase() !== "UNKNOWN" && MCC_LABELS[code]) {
+      return MCC_LABELS[code];
+    }
+    const grp = String(mccGroup || "").trim();
+    if (grp && MCC_GROUP_LABELS[grp]) {
+      return MCC_GROUP_LABELS[grp];
+    }
+    return "Uncategorized";
+  }
+
   function extractFraudDrivers(ev) {
     if (!ev || typeof ev !== "object") return [];
     if (Array.isArray(ev.drivers) && ev.drivers.length) return ev.drivers.map(String);
@@ -1037,7 +1054,8 @@ def render_live_js() -> str:
     const parts = [];
     if (ev.payload && ev.payload.merchant_name) parts.push(String(ev.payload.merchant_name));
     if (ev.payload && ev.payload.merchant_city) parts.push(String(ev.payload.merchant_city));
-    if (ev.mcc_group) parts.push("MCC " + String(ev.mcc_group));
+    const rawMcc = ev.payload && ev.payload.mcc ? String(ev.payload.mcc) : "";
+    if (rawMcc || ev.mcc_group) parts.push(mccDisplayLabel(rawMcc, ev.mcc_group));
     if (ev.is_fx) parts.push("FX");
     return parts;
   }
@@ -1452,18 +1470,25 @@ def render_live_js() -> str:
       }
 
       const left = document.createElement("span");
-      const acct = document.createElement("strong");
-      acct.className = "mono";
-      acct.textContent = String(ev.account_id || "");
-      left.appendChild(acct);
+      const acctBtn = document.createElement("button");
+      acctBtn.type = "button";
+      acctBtn.className = "acct-link-btn";
+      acctBtn.textContent = String(ev.account_id || "");
+      acctBtn.title = "Open account in Customer Lookup";
+      acctBtn.addEventListener("click", () => {
+        if (typeof window.applyFilter === "function") {
+          window.applyFilter({ q: String(ev.account_id || "") }, { jumpToCustomers: true });
+        }
+      });
+      left.appendChild(acctBtn);
       const flags = (isFraud ? " [FRAUD]" : "") + (ev.is_stress ? " [STRESS]" : "") + (ev.is_fx ? " [FX]" : "");
       const rawMcc = (ev.payload && ev.payload.mcc) ? String(ev.payload.mcc).trim() : "";
       const semLbl = (ev.payload && ev.payload.txn_semantic)
         ? String(ev.payload.txn_semantic).replace(/_/g, " ")
         : String(ev.txn_role || "").replace(/_/g, " ");
       const catDisp = rawMcc && rawMcc.toUpperCase() !== "UNKNOWN"
-        ? `MCC ${rawMcc}`
-        : (semLbl || `MCC ${String(ev.mcc_group || "")}`);
+        ? mccDisplayLabel(rawMcc, ev.mcc_group)
+        : (semLbl && semLbl !== "organic spend" ? semLbl : mccDisplayLabel("", ev.mcc_group));
       const cityDisp = (ev.payload && ev.payload.merchant_city) ? ` · ${String(ev.payload.merchant_city)}` : "";
       const desc = ` · ${catDisp}${cityDisp}${flags}`;
       left.appendChild(document.createTextNode(desc));
@@ -2903,7 +2928,7 @@ def render_live_js() -> str:
                 left.appendChild(makeAcctLink(item.account_id));
                 left.appendChild(document.createTextNode(` · auth ${item.authorization_code}`));
                 const right = document.createElement("span");
-                const lbl = item.merchant_name || TXN_TYPE_LABELS[item.txn_type_code] || item.txn_type_code;
+                const lbl = item.merchant_name || (item.mcc ? mccDisplayLabel(item.mcc, "") : "") || TXN_TYPE_LABELS[item.txn_type_code] || item.txn_type_code;
                 right.textContent = `${fmtChfSwiss(item.posting_amount)} · ${lbl}`;
                 row.appendChild(left);
                 row.appendChild(right);
@@ -3465,6 +3490,16 @@ def render_live_js() -> str:
     if ($("tasksRefreshBtn")) $("tasksRefreshBtn").addEventListener("click", refreshTasks);
     if ($("inspectorRefreshBtn")) $("inspectorRefreshBtn").addEventListener("click", refreshInspector);
 
+    // Hydrate live DB merchant_categories reference data (overrides/extends built-in ISO 18245 map)
+    fetch("/api/reference/mccs", { cache: "no-store" })
+      .then(r => (r.ok ? r.json() : null))
+      .then(ref => {
+        if (ref && ref.mccs) Object.assign(MCC_LABELS, ref.mccs);
+        if (ref && ref.groups) Object.assign(MCC_GROUP_LABELS, ref.groups);
+        renderTickerDom();
+      })
+      .catch(() => {});
+
     refreshAuthMe();
     setInterval(refreshClearingStatus, 4000);
     setInterval(refreshTasks, 10000);
@@ -3678,4 +3713,6 @@ def render_live_js() -> str:
         .replace("__ALLOWED_FRAUD_SIGNATURES__", fraud_sigs_json)
         .replace("__ALLOWED_SURGE_STATES__", surge_states_json)
         .replace("__FRAUD_SIG_LABELS__", fraud_labels_json)
+        .replace("__MCC_LABELS__", mcc_labels_json)
+        .replace("__MCC_GROUP_LABELS__", mcc_group_labels_json)
     )

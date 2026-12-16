@@ -18,6 +18,7 @@ from psycopg import sql
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool, PoolTimeout
 
+from hackathon.contract.schema import ISO_MCC_LABELS, MCC_GROUP_LABELS
 from hackathon.live_contracts import (
     ALLOWED_CHANNELS,
     BUCKET_MS_MAP,
@@ -1308,6 +1309,21 @@ class PostgresStore:
             }
             for r in rows
         ]
+
+    def fetch_merchant_categories(self) -> dict[str, dict[str, str]]:
+        mccs = dict(ISO_MCC_LABELS)
+        groups = dict(MCC_GROUP_LABELS)
+        with self._pool.connection() as conn:
+            rows = conn.execute(
+                "SELECT mcc, category_name, mcc_group, group_name FROM merchant_categories"
+            ).fetchall()
+        for r in rows:
+            code, cat, grp, gname = str(r[0]).strip(), str(r[1]).strip(), str(r[2]).strip(), str(r[3]).strip()
+            if code and cat:
+                mccs[code] = cat
+            if grp and gname:
+                groups[grp] = gname
+        return {"mccs": mccs, "groups": groups}
 
     def canonical_dataset_summary(self) -> dict[str, Any]:
         counts: dict[str, int] = {}

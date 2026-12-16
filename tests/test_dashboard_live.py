@@ -77,6 +77,11 @@ def test_live_tab_hidden_by_default_and_tabs_1_to_3_intact(rendered_html: str) -
     assert re.search(r"\bhidden\b", tag) is not None, "#tab-live must have hidden attribute"
     assert "Live Monitor" in rendered_html
     assert 'id="panel-live"' in rendered_html
+    # MCC reference labels embedded and resolved cleanly (never raw "MCC 5411" codes)
+    assert '"5411": "Grocery stores, supermarkets"' in rendered_html
+    assert '"5814": "Fast food"' in rendered_html
+    assert "mccDisplayLabel(" in rendered_html
+    assert "`MCC ${rawMcc}`" not in rendered_html
 
     # Tasks, Process Inspector, Presenter button, and operator findings MUST stay hidden until signed in
     for gated_id in (

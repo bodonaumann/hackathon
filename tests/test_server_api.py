@@ -1987,8 +1987,15 @@ def test_auth_profiles_speedup_clearing_tasks_and_inspector_flow() -> None:
         async with app.router.lifespan_context(app):
             transport = httpx.ASGITransport(app=app)
 
-            # 0. Anonymous caller is denied (401) on Tasks, Process Inspector, and Clearing status
+            # 0. Anonymous caller can read MCC reference data, but is denied (401) on Tasks, Process Inspector, and Clearing status
             async with httpx.AsyncClient(transport=transport, base_url="http://test") as anon:
+                mcc_ref = await anon.get("/api/reference/mccs")
+                assert mcc_ref.status_code == 200
+                ref_body = mcc_ref.json()
+                assert ref_body["mccs"]["5411"] == "Grocery stores, supermarkets"
+                assert ref_body["mccs"]["5814"] == "Fast food"
+                assert ref_body["mccs"]["4511"] == "Airlines"
+                assert ref_body["groups"]["10"] == "Groceries"
                 assert (await anon.get("/api/tasks")).status_code == 401
                 assert (await anon.get("/api/inspector/overview")).status_code == 401
                 assert (await anon.get("/api/clearing/status")).status_code == 401

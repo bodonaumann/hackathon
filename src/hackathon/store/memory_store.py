@@ -11,6 +11,7 @@ from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 from typing import Any
 
+from hackathon.contract.schema import ISO_MCC_LABELS, MCC_GROUP_LABELS
 from hackathon.live_contracts import (
     ALLOWED_CHANNELS,
     BUCKET_MS_MAP,
@@ -383,6 +384,21 @@ class InMemoryEventStore:
                 if len(rows) >= limit:
                     break
             return rows
+
+    def fetch_merchant_categories(self) -> dict[str, dict[str, str]]:
+        mccs = dict(ISO_MCC_LABELS)
+        groups = dict(MCC_GROUP_LABELS)
+        with self._lock:
+            for row in self._canonical_tables["merchant_categories"].values():
+                code = str(row.get("mcc") or "").strip()
+                cat = str(row.get("category_name") or "").strip()
+                grp = str(row.get("mcc_group") or "").strip()
+                gname = str(row.get("group_name") or "").strip()
+                if code and cat:
+                    mccs[code] = cat
+                if grp and gname:
+                    groups[grp] = gname
+        return {"mccs": mccs, "groups": groups}
 
     def canonical_dataset_summary(self) -> dict[str, Any]:
         with self._lock:

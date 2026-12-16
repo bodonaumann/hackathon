@@ -224,6 +224,10 @@ def create_app(
         summary = await anyio.to_thread.run_sync(rt.store.canonical_dataset_summary)
         return JSONResponse({**summary, "server_ts_ms": int(time.time() * 1000)})
 
+    async def reference_mccs_endpoint(_request: Request) -> JSONResponse:
+        ref = await anyio.to_thread.run_sync(rt.store.fetch_merchant_categories)
+        return JSONResponse(ref)
+
     async def snapshot_endpoint(request: Request) -> JSONResponse:
         try:
             alerts_lim = (
@@ -835,6 +839,7 @@ def create_app(
     routes = [
         Route("/api/health", health_endpoint, methods=["GET"]),
         Route("/api/dataset/summary", dataset_summary_endpoint, methods=["GET"]),
+        Route("/api/reference/mccs", reference_mccs_endpoint, methods=["GET"]),
         Route("/api/snapshot", snapshot_endpoint, methods=["GET"]),
         Route("/api/series", series_endpoint, methods=["GET"]),
         Route("/api/stream", stream_endpoint, methods=["GET"]),
