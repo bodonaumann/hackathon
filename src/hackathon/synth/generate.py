@@ -859,6 +859,7 @@ def generate_dataset(
         highest_pay_chf = 0.0
         highest_pay_date = open_date
         delinq_count = 0
+        consec_delinq = 0
 
         tx_min, tx_max = profile["txns_per_month"]  # type: ignore[misc]
         ticket_mu = float(profile["ticket_log_mu"])  # type: ignore[arg-type]
@@ -913,7 +914,10 @@ def generate_dataset(
                 ])
 
             # Payment on previous cycle's opening_rappen
+            # Canonical tokens: B (full), M (min/partial), N (no pay req - other), Z (zero bal), 1..9 (delinq cycles)
             pay_char = "Z"
+            if opening_rappen == 0:
+                consec_delinq = 0
             if opening_rappen > 0:
                 eff_pay = payment_class
                 if trajectory_class == "EMERGING_STRESS" and in_second_half:
@@ -925,6 +929,7 @@ def generate_dataset(
                 if eff_pay == "TRANSACTOR":
                     pay_ratio = 1.0
                     pay_char = "B"
+                    consec_delinq = 0
                 elif eff_pay == "CONVENIENCE_REVOLVER":
                     if rng.random() < 0.28:
                         pay_ratio = rng.uniform(0.35, 0.75)
@@ -932,9 +937,11 @@ def generate_dataset(
                     else:
                         pay_ratio = 1.0
                         pay_char = "B"
+                    consec_delinq = 0
                 elif eff_pay == "CHRONIC_REVOLVER":
                     pay_ratio = rng.uniform(0.08, 0.22)
-                    pay_char = "M"
+                    pay_char = "N" if pay_ratio >= 0.205 else "M"
+                    consec_delinq = 0
                 elif eff_pay == "CASH_GAMBLING_STRESS":
                     if rng.random() < 0.70:
                         pay_ratio = rng.uniform(0.08, 0.30)
@@ -942,19 +949,23 @@ def generate_dataset(
                     else:
                         pay_ratio = 1.0
                         pay_char = "B"
+                    consec_delinq = 0
                 else:  # DELINQUENT_DISTRESSED
                     roll = rng.random()
                     if roll < 0.38:
                         pay_ratio = 0.0
-                        pay_char = "N"
                         delinq_count += 1
+                        consec_delinq = min(9, consec_delinq + 1)
+                        pay_char = str(consec_delinq)
                     elif roll < 0.75:
                         pay_ratio = rng.uniform(0.05, 0.15)
-                        pay_char = "1"
                         delinq_count += 1
+                        consec_delinq = min(9, consec_delinq + 1)
+                        pay_char = str(consec_delinq)
                     else:
                         pay_ratio = rng.uniform(0.15, 0.40)
                         pay_char = "M"
+                        consec_delinq = 0
 
                 pay_rappen = opening_rappen if pay_ratio >= 0.999 else round(opening_rappen * pay_ratio)
                 pay_date = min(period_end, period_start + dt.timedelta(days=rng.randint(5, 22)))
@@ -986,8 +997,8 @@ def generate_dataset(
                         "", "", "", "", "", "", "", "", "", "0",
                     ])
 
-                # Late / reminder fee for delinquency
-                if pay_char in {"N", "1"}:
+                # Late / reminder fee for delinquency (1..9 billing cycles past due)
+                if pay_char in {"1", "2", "3", "4", "5", "6", "7", "8", "9"}:
                     late_rappen = 3000  # CHF 30
                     debits_rappen += late_rappen
                     txn_seq += 1

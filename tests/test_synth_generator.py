@@ -143,3 +143,15 @@ def test_five_variation_cluster_scenarios_shift_as_specified(tmp_path: Path) -> 
     base_drift = truths["baseline"]["trajectory_class"].isin(drift_classes).mean()
     abrupt_drift = truths["abrupt-drift"]["trajectory_class"].isin(drift_classes).mean()
     assert abrupt_drift > base_drift + 0.15
+
+    # 5. payment_history uses canonical 24-char B/M/N/Z/1..9 alphabet with multi-cycle 1..9 delinquency
+    allowed_ph = set("BMNZ123456789")
+    rec_accts = bundles["recession-stress"].accounts.merge(truths["recession-stress"], on="account_id")
+    assert (rec_accts["payment_history"].str.len() == 24).all()
+    assert all(set(ph) <= allowed_ph for ph in rec_accts["payment_history"])
+    dq_ph = "".join(
+        rec_accts.loc[rec_accts["payment_class"] == "DELINQUENT_DISTRESSED", "payment_history"]
+    )
+    assert any(ch in dq_ph for ch in "23456789")
+    assert "N" not in dq_ph
+

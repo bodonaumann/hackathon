@@ -1112,5 +1112,25 @@ def test_issue21_rule_based_dashboard_views_all_five_segments_and_6m_synth(tmp_p
         assert proc.returncode == 0, f"JS syntax error:\n{proc.stderr}"
 
 
+def test_dashboard_exposes_24m_payment_history_strip_on_accounts_and_structures(
+    tmp_path: Path,
+) -> None:
+    ds_dir = tmp_path / "ph_ui"
+    generate_dataset(customers_n=30, months=12, end_ym="2026-11", seed=515, out_dir=ds_dir)
+    bundle = load_dataset(ds_dir)
+    res = CustomerClassifier(seed=515).fit_predict(bundle)
+    html = render_dashboard_html(datasets={"Synth": (bundle, res)})
+    payload = _extract_embedded_data(html)
+    ds = payload["datasets"]["Synth"]
+
+    assert all(len(a.get("ph", "")) == 24 for a in ds["accounts"])
+    assert all(
+        len(s.get("ph", "")) == 24 for c in ds["customers"] for s in c.get("structures", [])
+    )
+    assert "renderPaymentHistoryStrip" in html
+    assert "ph_min_pay_rate" in payload["featureBlocks"]["payment_discipline"]
+
+
+
 
 

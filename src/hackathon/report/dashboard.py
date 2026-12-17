@@ -824,6 +824,7 @@ def _build_customer_structures(
                 ),
                 "auto_st": str(getattr(row, "auto_status_code", "") or "").strip(),
                 "man_st": str(getattr(row, "manual_status_code", "") or "").strip(),
+                "ph": str(getattr(row, "payment_history", "") or "").strip().upper()[:24],
                 "bal": round(bal, 2),
                 "limit": round(_safe_float(getattr(row, "credit_limit_amt", 0.0)), 0),
                 "cash_limit": round(_safe_float(getattr(row, "cash_limit_amt", 0.0)), 0),
@@ -1174,6 +1175,7 @@ def _build_customer_structures(
             "card_counts": ah["card_counts"],
             "kost_n": ah["kost_n"],
             "kost_source": ah["kost_source"],
+            "ph": m.get("ph", ""),
         }
 
     # 7. Customer drill-down records for all customers linked to sampled accounts
@@ -1293,6 +1295,7 @@ def _build_customer_structures(
                 "open_date": m.get("open_date", ""),
                 "auto_st": m.get("auto_st", ""),
                 "man_st": m.get("man_st", ""),
+                "ph": m.get("ph", ""),
                 "is_closed": acct_is_closed,
                 "plastic_txns": acct_plastic_txns,
                 "acct_level_txns": acct_non_plastic_txns.get(aid, 0),
@@ -2344,6 +2347,7 @@ def _serialize_dataset(
             "card_counts": lm.get("card_counts", {"HAKA": 0, "2.KA": 0, "ZUKA": 0}),
             "kost_n": lm.get("kost_n", 0),
             "kost_source": lm.get("kost_source", "none"),
+            "ph": lm.get("ph", ""),
             "seg6": str(row["customer_segment"]),
             "seg6_c": round(float(row["segment_conf"]), 3),
             "sec6": str(row["secondary_segments"]),
@@ -2905,6 +2909,25 @@ tr.drill-row.is-active td { background: rgba(56,189,248,.12); }
   font-size: 12px; color: var(--muted); margin: 8px 0 10px; padding: 7px 10px;
   background: var(--stat-bg); border-radius: 7px; border: 1px solid var(--border);
 }
+.ph-strip-wrap {
+  margin: 8px 0 10px; padding: 8px 10px; background: var(--stat-bg);
+  border: 1px solid var(--border); border-radius: 8px; font-size: 11.5px;
+}
+.ph-strip-head {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: 6px; margin-bottom: 6px; color: var(--muted);
+}
+.ph-cells { display: flex; flex-wrap: wrap; gap: 3px; }
+.ph-cell {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 20px; height: 21px; border-radius: 5px; font-size: 11px; font-weight: 700;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; border: 1px solid var(--border);
+}
+.ph-b { background: var(--ok-bg); color: var(--ok); border-color: var(--ok-border); }
+.ph-m { background: rgba(251,191,36,.16); color: var(--warn); border-color: rgba(251,191,36,.48); }
+.ph-n { background: rgba(56,189,248,.14); color: var(--accent); border-color: rgba(56,189,248,.42); }
+.ph-z { background: var(--surface); color: var(--muted); opacity: .72; }
+.ph-dq { background: rgba(244,63,94,.18); color: var(--danger); border-color: rgba(244,63,94,.52); }
 .struct-cards-table { margin-top: 8px; overflow-x: auto; border: 1px solid var(--border); border-radius: 8px; }
 .struct-cards-table table { font-size: 11.5px; }
 .struct-cards-table th, .struct-cards-table td { padding: 5px 8px; }
@@ -4947,6 +4970,35 @@ function cardTypeBadge(ct) {
   return `<span class="htag htag-haka" title="HAKA · Hauptkarte (Main card)">HAKA</span>`;
 }
 
+const PH_TOKEN_INFO = {
+  B: ["ph-b", "B · Opening balance paid in full"],
+  M: ["ph-m", "M · Minimum (not full) balance paid"],
+  N: ["ph-n", "N · No payment required (other reason)"],
+  Z: ["ph-z", "Z · No payment required (account has zero balance)"],
+};
+function renderPaymentHistoryStrip(phRaw) {
+  const ph = String(phRaw || "").trim().toUpperCase();
+  if (!ph) return "";
+  const cells = Array.from(ph).map((ch, idx) => {
+    const mLbl = idx === 0 ? "M-1 (newest)" : `M-${idx + 1}`;
+    let cls = "ph-z", desc = `${ch} · Cycle token`;
+    if (PH_TOKEN_INFO[ch]) {
+      [cls, desc] = PH_TOKEN_INFO[ch];
+    } else if (ch >= "1" && ch <= "9") {
+      cls = "ph-dq";
+      desc = `${ch} · Delinquency level: ${ch} billing ${ch === "1" ? "cycle" : "cycles"} past due`;
+    }
+    return `<span class="ph-cell ${cls}" title="${esc(mLbl + ": " + desc)}">${esc(ch)}</span>`;
+  }).join("");
+  return `<div class="ph-strip-wrap">
+    <div class="ph-strip-head">
+      <span><strong>24-Month Payment History</strong> (newest &rarr; oldest)</span>
+      <span><strong style="color:var(--ok)">B</strong> Full &middot; <strong style="color:var(--warn)">M</strong> Min/Partial &middot; <strong style="color:var(--accent)">N</strong> No Pay Req (other) &middot; <strong>Z</strong> Zero Bal &middot; <strong style="color:var(--danger)">1..9</strong> Delinquency Cycles</span>
+    </div>
+    <div class="ph-cells">${cells}</div>
+  </div>`;
+}
+
 function renderCardLeafHtml(card, selfCid, aid) {
   const isSelf = card.cid === selfCid;
   const stCls = card.status === "READY" ? "owner" : (card.status === "BLOCKED" ? "danger" : "warn");
@@ -5397,6 +5449,7 @@ function renderCustomerDetail() {
         <div><span>Acct-Level Txns (pay/fee)</span><strong>${Number(s.acct_level_txns || 0).toLocaleString()}</strong></div>
         <div><span>Used / Paid / Late</span><strong class="mono">${((s.util || 0) * 100).toFixed(0)}% · ${((s.payr || 0) * 100).toFixed(0)}% · ${((s.late || 0) * 100).toFixed(0)}%</strong></div>
       </div>
+      ${renderPaymentHistoryStrip(s.ph)}
       ${s.why ? `<div class="struct-card-why"><strong>Classification rationale:</strong> ${esc(s.why)}${s.sec6 ? ` · <em>Secondary affinity: ${esc(s.sec6.split(", ").map(lbl).join(", "))}</em>` : ""}</div>` : ""}
       <div class="struct-cards-table">
         <table>
@@ -5555,6 +5608,7 @@ function renderExplorer() {
         (c.struct_tags || []).some(t => t.toLowerCase().includes(q)) ||
         structs.some(s =>
           s.aid.toLowerCase().includes(q) ||
+          (s.ph || "").toLowerCase().includes(q) ||
           (s.tla_id || "").toLowerCase().includes(q) ||
           (s.struct_type || "").toLowerCase().includes(q) ||
           (s.cards || []).some(card =>
@@ -5582,7 +5636,7 @@ function renderExplorer() {
       (!fw || isWatch(a)) &&
       (!fh || isHiddenRisk(a)) &&
       (!fm || a.multi_struct) &&
-      (!q || a.id.toLowerCase().includes(q) || (a.tla_id || "").toLowerCase().includes(q) || (a.struct_type || "").toLowerCase().includes(q) || (a.cid || "").toLowerCase().includes(q) || (a.cname || "").toLowerCase().includes(q) || lbl(a.seg6).toLowerCase().includes(q) || (a.why || "").toLowerCase().includes(q) || a.drv.toLowerCase().includes(q))
+      (!q || a.id.toLowerCase().includes(q) || (a.ph || "").toLowerCase().includes(q) || (a.tla_id || "").toLowerCase().includes(q) || (a.struct_type || "").toLowerCase().includes(q) || (a.cid || "").toLowerCase().includes(q) || (a.cname || "").toLowerCase().includes(q) || lbl(a.seg6).toLowerCase().includes(q) || (a.why || "").toLowerCase().includes(q) || a.drv.toLowerCase().includes(q))
     );
   }
   lastFiltered = filtered;
@@ -5780,11 +5834,11 @@ function exportFilteredCsv() {
       lines.push([c.cid,c.name,c.branch,c.lang,(c.struct_types||[]).join("; "),c.owned_n,c.cohold_n,c.acct_n,c.kost_n||0,cc.HAKA||0,cc["2.KA"]||0,cc.ZUKA||0,c.own_cards_n,c.struct_cards_n,c.coholders_n,c.multi_struct,(c.struct_tags||[]).join("; "),c.seg6,(c.all_seg6||[]).join("; "),c.pay,c.sp,c.tr,c.spend,c.limit,c.bal,c.util,c.payr,c.late,c.why||""].map(escCsv).join(","));
     });
   } else {
-    const cols = ["account_id","tla_id","structure_type","hierarchy_depth","kost_count","haka_count","second_card_count","zuka_count","customer_id","customer_name","account_type_code","cards_count","holders_count","customer_linked_accounts","multi_structure","customer_segment","segment_conf","secondary_segments","payment_class","payment_conf","spend_persona","spend_conf","trajectory_class","trajectory_conf","is_outlier","mean_cycle_spend_chf","credit_limit_chf","current_balance_chf","median_utilization","median_pay_ratio","full_pay_rate","missed_or_late_rate","pay_ratio_delta","spend_velocity_ratio","fixed_payment_code","segment_code","product","plain_reason","top_drivers"];
+    const cols = ["account_id","tla_id","structure_type","hierarchy_depth","kost_count","haka_count","second_card_count","zuka_count","customer_id","customer_name","account_type_code","cards_count","holders_count","customer_linked_accounts","multi_structure","customer_segment","segment_conf","secondary_segments","payment_class","payment_conf","spend_persona","spend_conf","trajectory_class","trajectory_conf","is_outlier","mean_cycle_spend_chf","credit_limit_chf","current_balance_chf","median_utilization","median_pay_ratio","full_pay_rate","missed_or_late_rate","pay_ratio_delta","spend_velocity_ratio","payment_history","fixed_payment_code","segment_code","product","plain_reason","top_drivers"];
     lines = [cols.join(",")];
     lastFiltered.forEach(a => {
       const cc = a.card_counts || {};
-      lines.push([a.id,a.tla_id||a.id,a.struct_type||"PRIVATE",a.hierarchy_depth||2,a.kost_n||0,cc.HAKA||0,cc["2.KA"]||0,cc.ZUKA||0,a.cid||"",a.cname||"",a.atype||"",a.cards_n||0,a.holders_n||1,a.cust_accts_n||1,!!a.multi_struct,a.seg6,a.seg6_c,a.sec6||"",a.pay,a.pay_c,a.sp,a.sp_c,a.tr,a.tr_c,a.out,a.spend,a.limit,a.bal||0,a.util,a.payr,a.fpr,a.late,a.pdel,a.svel,a.fp,a.seg,a.prod,a.why||"",a.drv].map(escCsv).join(","));
+      lines.push([a.id,a.tla_id||a.id,a.struct_type||"PRIVATE",a.hierarchy_depth||2,a.kost_n||0,cc.HAKA||0,cc["2.KA"]||0,cc.ZUKA||0,a.cid||"",a.cname||"",a.atype||"",a.cards_n||0,a.holders_n||1,a.cust_accts_n||1,!!a.multi_struct,a.seg6,a.seg6_c,a.sec6||"",a.pay,a.pay_c,a.sp,a.sp_c,a.tr,a.tr_c,a.out,a.spend,a.limit,a.bal||0,a.util,a.payr,a.fpr,a.late,a.pdel,a.svel,a.ph||"",a.fp,a.seg,a.prod,a.why||"",a.drv].map(escCsv).join(","));
     });
   }
   const blob = new Blob([lines.join("\n")], {type: "text/csv;charset=utf-8"});

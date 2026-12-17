@@ -27,6 +27,6 @@ Every scenario generates realistic linked tables with latent ground truth on all
 ## Realism Checklist
 
 - `account_statements` math reconciles: `closing_balance = opening_balance + total_debits - total_credits` (in Rappen, bounded >= 0).
-- `payment_history` (24 chars: `B`, `M`, `N`, `1`, `Z`) aligns with statement payment outcomes.
+- `payment_history` (24 chars: `B`, `M`, `N`, `Z`, `1..9`) aligns with statement payment outcomes (`N`/`Z` = no payment required; `1..9` = consecutive billing cycles delinquent).
 - `fixed_payment_code` (`FULL`/`MINP`) is imperfectly correlated with actual payment behavior (real `MINP` accounts still frequently pay full).
 - At least 15–30% of accounts carry additional cardholders (`customers` > `accounts`, `cards` > `customers`).

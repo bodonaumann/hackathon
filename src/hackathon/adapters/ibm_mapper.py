@@ -162,6 +162,7 @@ def _emit_statement_and_payment_txns(
     highest_pay_chf = 0.0
     highest_pay_date = dt.date(end_ym[0], end_ym[1], 1)
     delinq_cnt = 0
+    consec_delinq = 0
 
     for c_idx in range(months):
         offset = -(months - 1 - c_idx)
@@ -213,12 +214,15 @@ def _emit_statement_and_payment_txns(
         if due_base_r == 0:
             pay_r = 0
             tok = "Z"
+            consec_delinq = 0
         elif missed_cycle:
             pay_r = 0 if rng.random() < 0.7 else round(due_base_r * 0.03)
-            tok = str(min(3, delinq_cnt))
+            consec_delinq = min(9, consec_delinq + 1)
+            tok = str(consec_delinq)
         elif pay_profile == "transactor":
             pay_r = opening_r if opening_r > 0 else max(0, debits_r - credits_r)
             tok = "B"
+            consec_delinq = 0
         elif pay_profile == "conv_revolver":
             if c_idx % 3 == 1:
                 pay_r = round(due_base_r * rng.uniform(0.35, 0.65))
@@ -226,10 +230,12 @@ def _emit_statement_and_payment_txns(
             else:
                 pay_r = opening_r if opening_r > 0 else max(0, debits_r - credits_r)
                 tok = "B"
+            consec_delinq = 0
         else:  # chronic_revolver
             pay_r = max(2000, round(due_base_r * rng.uniform(0.08, 0.22)))
             pay_r = min(pay_r, max(0, opening_r + debits_r - credits_r))
             tok = "M"
+            consec_delinq = 0
 
         if pay_r > 0:
             credits_r += pay_r
