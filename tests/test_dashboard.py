@@ -833,5 +833,284 @@ def test_issue20_segment_profiles_charts_ai_insights_and_6m_synth(tmp_path: Path
         assert proc.returncode == 0, f"JS syntax error:\n{proc.stderr}"
 
 
+def test_issue21_rule_based_priority_boundaries() -> None:
+    """Pin exact Issue #21 rule thresholds and priority waterfall order."""
+    from hackathon.report import dashboard as dash_mod
+
+    eval_fn = getattr(dash_mod, "evaluate_rule_segment", None)
+    assert callable(eval_fn), "evaluate_rule_segment must be defined in hackathon.report.dashboard"
+
+    assert list(getattr(dash_mod, "RULE_SEGMENTS", ())) == [
+        "HIGH_VALUE_HIGH_ENGAGEMENT",
+        "TRAVEL_ORIENTED",
+        "FREQUENT_SHOPPERS",
+        "DECLINING_ACTIVITY",
+        "OTHERS",
+    ]
+
+    # 1. Exact High-Value / High-Engagement boundary (>=1000, >=6, <=30) & top priority override
+    assert (
+        eval_fn(
+            total_spend_12m=1000.0,
+            txn_count_6m=6,
+            days_since_last_txn=30.0,
+            travel_spend_share=0.9,
+            spend_trend=-0.6,
+        )
+        == "HIGH_VALUE_HIGH_ENGAGEMENT"
+    )
+
+    # 2. Travel-Oriented (>=0.5 travel share, >=2 txns in 6m) overrides Frequent Shoppers & Declining
+    assert (
+        eval_fn(
+            total_spend_12m=850.0,
+            txn_count_6m=8,
+            days_since_last_txn=15.0,
+            travel_spend_share=0.5,
+            spend_trend=-0.5,
+        )
+        == "TRAVEL_ORIENTED"
+    )
+    # Travel share >= 0.5 but txn_count_6m < 2 must NOT match Travel-Oriented
+    assert (
+        eval_fn(
+            total_spend_12m=1500.0,
+            txn_count_6m=1,
+            days_since_last_txn=40.0,
+            travel_spend_share=0.8,
+            spend_trend=0.0,
+        )
+        == "OTHERS"
+    )
+
+    # 3. Frequent Shoppers (>=6 txns in 6m, <1000 CHF 12m spend, <=60 days recency) overrides Declining
+    assert (
+        eval_fn(
+            total_spend_12m=999.99,
+            txn_count_6m=6,
+            days_since_last_txn=60.0,
+            travel_spend_share=0.49,
+            spend_trend=-0.5,
+        )
+        == "FREQUENT_SHOPPERS"
+    )
+    # Frequent shopper with recency > 60 days falls through
+    assert (
+        eval_fn(
+            total_spend_12m=500.0,
+            txn_count_6m=7,
+            days_since_last_txn=61.0,
+            travel_spend_share=0.1,
+            spend_trend=0.0,
+        )
+        == "OTHERS"
+    )
+
+    # 4. Declining Activity (spend_trend <= -0.3 OR days_since_last_txn > 90)
+    assert (
+        eval_fn(
+            total_spend_12m=1400.0,
+            txn_count_6m=4,
+            days_since_last_txn=25.0,
+            travel_spend_share=0.1,
+            spend_trend=-0.3,
+        )
+        == "DECLINING_ACTIVITY"
+    )
+    assert (
+        eval_fn(
+            total_spend_12m=1400.0,
+            txn_count_6m=0,
+            days_since_last_txn=90.1,
+            travel_spend_share=0.0,
+            spend_trend=0.0,
+        )
+        == "DECLINING_ACTIVITY"
+    )
+
+    # 5. Others fallback when none of rules 1..4 match
+    assert (
+        eval_fn(
+            total_spend_12m=1400.0,
+            txn_count_6m=4,
+            days_since_last_txn=90.0,
+            travel_spend_share=0.2,
+            spend_trend=-0.29,
+        )
+        == "OTHERS"
+    )
+
+
+def test_issue21_rule_based_dashboard_views_all_five_segments_and_6m_synth(tmp_path: Path) -> None:
+    """Pin Issue #21 rule-based segmentation, all 5 segments, charts, AI insights, and 6m synth load."""
+    import shutil
+    import subprocess
+
+    ds_dir = tmp_path / "synth_6m_rules"
+    generate_dataset(customers_n=60, months=6, end_ym="2026-11", seed=2026, out_dir=ds_dir)
+
+    # Craft 5 deterministic accounts (0..4) exercising all 5 rule segments end-to-end
+    accts_df = pd.read_csv(ds_dir / "accounts.csv", dtype=str, keep_default_na=False)
+    txns_p = ds_dir / "cleared_transactions.csv"
+    txns_df = pd.read_csv(txns_p, dtype=str, keep_default_na=False)
+    stmts_df = pd.read_csv(ds_dir / "account_statements.csv", dtype=str, keep_default_na=False)
+
+    ref_date_str = max(
+        pd.to_datetime(txns_df["txn_date"], format="mixed", dayfirst=True).max(),
+        pd.to_datetime(stmts_df["period_end_date"], format="mixed", dayfirst=True).max(),
+    ).strftime("%Y-%m-%d")
+    ref_dt = pd.Timestamp(ref_date_str)
+
+    target_aids = [accts_df.loc[i, "account_id"] for i in range(5)]
+    target_cids = [accts_df.loc[i, "customer_id"] for i in range(5)]
+    template_row = txns_df[txns_df["debit_credit_code"] == "DEBT"].iloc[0].copy()
+    txns_df = txns_df[~txns_df["account_id"].isin(target_aids)].copy()
+
+    crafted_rows: list[pd.Series] = []
+    seq = 900000
+
+    def _add_txn(aid: str, days_ago: int, amt: float, mcc: str = "5411") -> None:
+        nonlocal seq
+        seq += 1
+        r = template_row.copy()
+        d_str = (ref_dt - pd.Timedelta(days=days_ago)).strftime("%Y-%m-%d")
+        r["transaction_id"] = f"2026{seq:012d}"
+        r["account_id"] = aid
+        r["txn_type_code"] = "1030"
+        r["debit_credit_code"] = "DEBT"
+        r["txn_date"] = d_str
+        r["posting_date"] = d_str
+        r["txn_amount"] = f"{amt:.2f}"
+        r["posting_amount"] = f"{amt:.2f}"
+        r["txn_currency"] = "CHF"
+        r["posting_currency"] = "CHF"
+        r["merchant_country"] = "CHE"
+        r["mcc"] = mcc
+        crafted_rows.append(r)
+
+    # Account 0 -> HIGH_VALUE_HIGH_ENGAGEMENT (>=1000 CHF, >=6 txns in 6m, <=30d recency)
+    for idx_t in range(6):
+        _add_txn(target_aids[0], 5 + idx_t * 10, 250.0, "5411")
+    # Account 1 -> TRAVEL_ORIENTED (<1000 CHF so not HV, >=50% travel MCC 4511, >=2 txns in 6m)
+    _add_txn(target_aids[1], 10, 400.0, "4511")
+    _add_txn(target_aids[1], 25, 200.0, "7011")
+    _add_txn(target_aids[1], 30, 100.0, "5411")
+    # Account 2 -> FREQUENT_SHOPPERS (>=6 txns, <1000 CHF, <=60d recency, <50% travel)
+    for idx_t in range(7):
+        _add_txn(target_aids[2], 12 + idx_t * 6, 80.0, "5311")
+    # Account 3 -> DECLINING_ACTIVITY (inactive > 90 days)
+    _add_txn(target_aids[3], 120, 300.0, "5411")
+    _add_txn(target_aids[3], 140, 300.0, "5411")
+    # Account 4 -> OTHERS (3 txns < 6, <50% travel, active 20d ago <=90, growing/flat spend_trend > -0.3)
+    _add_txn(target_aids[4], 140, 200.0, "5411")
+    _add_txn(target_aids[4], 45, 150.0, "5411")
+    _add_txn(target_aids[4], 20, 150.0, "5411")
+
+    txns_df = pd.concat([txns_df, pd.DataFrame(crafted_rows)], ignore_index=True)
+    txns_df.to_csv(txns_p, index=False)
+
+    bundle = load_dataset(ds_dir)
+    result = CustomerClassifier(seed=2026).fit_predict(bundle)
+    html = render_dashboard_html(datasets={"Synth · Last 6 Months": (bundle, result)})
+    payload = _extract_embedded_data(html)
+    ds = payload["datasets"]["Synth · Last 6 Months"]
+
+    # AC 1: 5 rule-based segments in exact priority order; every customer in exactly 1 primary segment
+    expected_order = [
+        "HIGH_VALUE_HIGH_ENGAGEMENT",
+        "TRAVEL_ORIENTED",
+        "FREQUENT_SHOPPERS",
+        "DECLINING_ACTIVITY",
+        "OTHERS",
+    ]
+    assert payload["ruleSegments"] == expected_order
+    assert set(payload["ruleFocusSegments"]) == {
+        "HIGH_VALUE_HIGH_ENGAGEMENT",
+        "TRAVEL_ORIENTED",
+        "FREQUENT_SHOPPERS",
+        "DECLINING_ACTIVITY",
+    }
+    rule_details = ds["rule_segment_details"]
+    assert list(rule_details.keys()) == expected_order
+
+    total_rule_custs = sum(int(d["customer_count"]) for d in rule_details.values())
+    assert total_rule_custs == ds["portfolio"]["segmented_customers"] == len(bundle.customers)
+    assert sum(int(d["account_count"]) for d in rule_details.values()) == len(bundle.accounts)
+
+    # Verify crafted customers 0..4 landed in their exact expected rule segments
+    cust_by_id = {c["cid"]: c for c in ds["customers"]}
+    assert cust_by_id[target_cids[0]]["rule_seg"] == "HIGH_VALUE_HIGH_ENGAGEMENT"
+    assert cust_by_id[target_cids[1]]["rule_seg"] == "TRAVEL_ORIENTED"
+    assert cust_by_id[target_cids[2]]["rule_seg"] == "FREQUENT_SHOPPERS"
+    assert cust_by_id[target_cids[3]]["rule_seg"] == "DECLINING_ACTIVITY"
+    assert cust_by_id[target_cids[4]]["rule_seg"] == "OTHERS"
+
+    # Sampling cap invariance for rule-based customer counts
+    ds_sampled = _extract_embedded_data(
+        render_dashboard_html(datasets={"Synth · Last 6 Months": (bundle, result)}, max_accounts=15)
+    )["datasets"]["Synth · Last 6 Months"]
+    assert (
+        sum(int(d["customer_count"]) for d in ds_sampled["rule_segment_details"].values())
+        == len(bundle.customers)
+    )
+
+    # AC 2, AC 3, AC 4: All 5 rule segments populated here; check metrics, trends, 2..4 sentence narrative, AI insights
+    assert len(ds["rule_segment_trend_months"]) == 6
+    for idx_s, seg_key in enumerate(expected_order, start=1):
+        d = rule_details[seg_key]
+        assert d["customer_count"] >= 1
+        assert d["priority_rank"] == idx_s
+        assert str(d["rule_formula"]).strip()
+        assert str(d["definition"]).strip()
+        assert len(d["monthly_trend"]) == 6
+        assert d["total_spend_chf"] > 0
+        assert d["avg_spend_12m_chf"] > 0
+        assert d["avg_txn_count_6m"] >= 0
+        assert 0.0 <= d["avg_travel_spend_share_pct"] <= 100.0
+        ch_sum = sum(float(ch["share_pct"]) for ch in d["channels"])
+        assert ch_sum == pytest.approx(100.0, abs=0.5)
+        assert len(d["categories"]) >= 1
+
+        narrative = str(d["narrative_summary"]).strip()
+        assert 2 <= _count_sentences(narrative) <= 4, f"Bad sentence count for {seg_key}: {narrative}"
+        naive_dots = [s.strip() for s in narrative.split(".") if s.strip()]
+        assert 2 <= len(naive_dots) <= 4, f"Decimals/abbrevs leaked into narrative: {narrative}"
+
+        ins = d["ai_insights"]
+        assert str(ins["campaign_offer"]).strip()
+        assert str(ins["retention_upsell_strategy"]).strip()
+        assert str(ins["risk_or_opportunity"]).strip()
+        assert ins["risk_level"] in {"opportunity", "watch", "high_risk"}
+
+    # AC 5: UI tab, overview switcher, profile detail, 3 SVG chart containers, comparison matrix, rule glossary, lookup filter
+    for elem_id in (
+        "tab-rules",
+        "panel-rules",
+        "overviewSegModeToggle",
+        "ruleSegProfilePicker",
+        "ruleSegmentProfileDetail",
+        "ruleCategoryBarChart",
+        "ruleChannelPieChart",
+        "ruleTrendLineChart",
+        "ruleSegmentCompareTable",
+        "ruleDefinitionsPanel",
+        "fRuleSeg",
+    ):
+        assert f'id="{elem_id}"' in html, f"Missing UI element #{elem_id}"
+    assert "window.openRuleSegmentProfile" in html
+
+    # Verify emitted JS parses cleanly in Node
+    node_bin = shutil.which("node")
+    if node_bin is not None:
+        m = re.search(r"<script>(.*)</script>", html, flags=re.DOTALL)
+        assert m is not None
+        js_file = tmp_path / "issue21_check.js"
+        js_file.write_text(m.group(1), encoding="utf-8")
+        proc = subprocess.run(
+            [node_bin, "--check", str(js_file)], capture_output=True, text=True, check=False
+        )
+        assert proc.returncode == 0, f"JS syntax error:\n{proc.stderr}"
+
+
 
 
