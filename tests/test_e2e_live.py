@@ -346,6 +346,10 @@ def test_compose_hardening_isolation_and_zero_secrets() -> None:
     assert "add-external-user" in pga_svc
     assert "/misc/ping" in pga_svc
     assert "Hackathon PostgreSQL 17" in pga_svc
+    assert '"Group": "Servers"' in pga_svc
+    assert '"Host": "db"' in pga_svc
+    assert '"PassFile": "/.pgpass"' in pga_svc
+    assert "browser_tree_state" in pga_svc
 
     # Zero hardcoded passwords or tokens in YAML
     secret_env_re = re.compile(
