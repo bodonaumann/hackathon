@@ -3708,7 +3708,7 @@ function calcJSD(pMap, qMap, keys) {
   return Math.max(0, Math.min(1, jsd));
 }
 
-const VALID_TABS = ["live", "tasks", "overview", "segments", "rules", "customers", "technical"];
+const VALID_TABS = ["live", "tasks", "vlm", "overview", "segments", "rules", "customers", "technical"];
 
 function readTabFromUrl() {
   try {
@@ -3740,7 +3740,7 @@ function syncTabUrl(name, replace = false) {
 function setTab(name, { updateUrl = true, replaceUrl = false, fromUser = false } = {}) {
   let target = VALID_TABS.includes(name) ? name : "overview";
   const targetBtn = document.getElementById("tab-" + target);
-  if (["live", "tasks"].includes(target) && (!targetBtn || targetBtn.hidden)) {
+  if (["live", "tasks", "vlm"].includes(target) && (!targetBtn || targetBtn.hidden)) {
     target = "overview";
   }
   if (fromUser) window.__userPickedTab = true;
@@ -3753,7 +3753,7 @@ function setTab(name, { updateUrl = true, replaceUrl = false, fromUser = false }
   document.querySelectorAll(".tab-panel").forEach(p => p.classList.toggle("active", p.id === "panel-" + target));
   const dsSelWrap = document.querySelector(".ds-selector");
   if (dsSelWrap) {
-    dsSelWrap.style.display = ["live", "tasks"].includes(target) ? "none" : "";
+    dsSelWrap.style.display = ["live", "tasks", "vlm"].includes(target) ? "none" : "";
   }
   if (updateUrl) syncTabUrl(target, replaceUrl);
   if (target === "technical") requestAnimationFrame(renderPCA);

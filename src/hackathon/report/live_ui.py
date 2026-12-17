@@ -921,33 +921,7 @@ def render_live_panel_html() -> str:
 
   <!-- ==================== TAB 6: VLM GATE & HERMES WORKSPACE (SIGNED-IN) ==================== -->
   <div class="tab-panel" id="panel-vlm">
-    <section class="card" id="vlmSummaryCard">
-      <div class="card-head">
-        <div>
-          <h2>VLM Gate &amp; GPU Cluster Telemetry</h2>
-          <div class="hint">Live priority gate status, queue lanes, active model residents, and per-node GPU health (same view as MikroTik <code>/gpu</code>).</div>
-        </div>
-        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-          <span class="status-pill" id="vlmGateStatePill">PROBING</span>
-          <button class="btn-outline" id="vlmRefreshBtn" type="button">Refresh</button>
-        </div>
-      </div>
-      <div class="vlm-grid" id="vlmTotalsGrid"></div>
-
-      <div id="vlmClusterCard" style="border-top:1px solid var(--border);padding-top:12px;margin-top:6px">
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px">
-          <strong style="font-size:14px">Cluster VLM Queue &amp; Live Consumption Flow</strong>
-          <div id="vlmClusterPills" style="display:inline-flex;gap:6px;flex-wrap:wrap"></div>
-        </div>
-        <div class="vlm-grid" id="vlmClusterTiles"></div>
-        <div class="vlm-lanes" id="vlmClusterLanes"></div>
-        <div class="vlm-flow" id="vlmClusterFlow">
-          <div class="live-empty">Loading VLM Gate cluster flow...</div>
-        </div>
-      </div>
-    </section>
-
-    <section class="card" id="vlmConsoleCard" style="margin-top:14px">
+    <section class="card" id="vlmConsoleCard">
       <div class="card-head">
         <div>
           <h2>Interactive VLM Gate &amp; Hermes Workspace Prompt</h2>
@@ -1002,6 +976,32 @@ def render_live_panel_html() -> str:
         <textarea id="vlmPromptInput" rows="2" maxlength="16000" placeholder="Ask VLM Gate a question (Ctrl+Enter to send)..." required></textarea>
         <button class="task-btn-primary" id="vlmSendBtn" type="submit">Send to VLM Gate</button>
       </form>
+    </section>
+
+    <section class="card" id="vlmSummaryCard" style="margin-top:14px">
+      <div class="card-head">
+        <div>
+          <h2>VLM Gate &amp; GPU Cluster Telemetry</h2>
+          <div class="hint">Live priority gate status, queue lanes, active model residents, and per-node GPU health (same view as MikroTik <code>/gpu</code>).</div>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <span class="status-pill" id="vlmGateStatePill">PROBING</span>
+          <button class="btn-outline" id="vlmRefreshBtn" type="button">Refresh</button>
+        </div>
+      </div>
+      <div class="vlm-grid" id="vlmTotalsGrid"></div>
+
+      <div id="vlmClusterCard" style="border-top:1px solid var(--border);padding-top:12px;margin-top:6px">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px">
+          <strong style="font-size:14px">Cluster VLM Queue &amp; Live Consumption Flow</strong>
+          <div id="vlmClusterPills" style="display:inline-flex;gap:6px;flex-wrap:wrap"></div>
+        </div>
+        <div class="vlm-grid" id="vlmClusterTiles"></div>
+        <div class="vlm-lanes" id="vlmClusterLanes"></div>
+        <div class="vlm-flow" id="vlmClusterFlow">
+          <div class="live-empty">Loading VLM Gate cluster flow...</div>
+        </div>
+      </div>
     </section>
 
     <section class="card" id="vlmHostsCard" style="margin-top:14px">

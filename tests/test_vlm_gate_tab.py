@@ -499,6 +499,18 @@ def test_dashboard_vlm_tab_hidden_until_signed_in_and_docker_nginx_wired(tmp_pat
     assert 'vlmTab.hidden = !signedIn' in html
     assert 'panel-vlm' in html
 
+    # Every data-tab="<name>" button in the rendered HTML MUST be registered in VALID_TABS
+    valid_tabs_match = re.search(r"const\s+VALID_TABS\s*=\s*(\[[^\]]+\])", html)
+    assert valid_tabs_match is not None, "Missing VALID_TABS declaration"
+    valid_tabs = json.loads(valid_tabs_match.group(1))
+    assert "vlm" in valid_tabs, f"'vlm' missing from VALID_TABS: {valid_tabs}"
+    for btn_tab in re.findall(r'\bdata-tab="([^"]+)"', html):
+        assert btn_tab in valid_tabs, f"Tab button data-tab={btn_tab!r} missing from VALID_TABS"
+    assert '["live", "tasks", "vlm"].includes(target)' in html
+
+    # Interactive prompt card appears above the fold at the top of #panel-vlm
+    assert html.index('id="panel-vlm"') < html.index('id="vlmConsoleCard"') < html.index('id="vlmSummaryCard"')
+
     # Nginx allows GET/POST on /api/vlm/ with extended timeout for VLM / Hermes turns
     nginx_conf = (DOCKER_DIR / "nginx.conf").read_text(encoding="utf-8")
     assert "location /api/vlm/" in nginx_conf
