@@ -511,6 +511,22 @@ def test_dashboard_vlm_tab_hidden_until_signed_in_and_docker_nginx_wired(tmp_pat
     # Interactive prompt card appears above the fold at the top of #panel-vlm
     assert html.index('id="panel-vlm"') < html.index('id="vlmConsoleCard"') < html.index('id="vlmSummaryCard"')
 
+    # Operator tabs (Tasks, VLM Gate, Process Inspector, pgAdmin) are grouped inside the expandable Operator menu
+    menu_match = re.search(
+        r'<div[^>]*\bid="operatorMenuDropdown"[^>]*>(.*?)</div>', html, flags=re.DOTALL
+    )
+    assert menu_match is not None, "Missing #operatorMenuDropdown expandable operator menu"
+    menu_inner = menu_match.group(1)
+    for op_item_id in ("tab-tasks", "tab-vlm", "tab-inspector", "tab-pgadmin"):
+        assert f'id="{op_item_id}"' in menu_inner, (
+            f"Operator tab #{op_item_id} must live inside #operatorMenuDropdown"
+        )
+    trig_match = re.search(r'<button[^>]*\bid="operatorMenuBtn"[^>]*>', html)
+    assert trig_match is not None, "Missing #operatorMenuBtn trigger"
+    assert 'aria-haspopup="true"' in trig_match.group(0)
+    assert 'aria-expanded="false"' in trig_match.group(0)
+    assert re.search(r"\bhidden\b", trig_match.group(0)) is not None
+
     # Nginx allows GET/POST on /api/vlm/ with extended timeout for VLM / Hermes turns
     nginx_conf = (DOCKER_DIR / "nginx.conf").read_text(encoding="utf-8")
     assert "location /api/vlm/" in nginx_conf

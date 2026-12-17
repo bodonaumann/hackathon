@@ -85,6 +85,9 @@ def test_live_tab_hidden_by_default_and_tabs_1_to_3_intact(rendered_html: str) -
 
     # Tasks, Process Inspector, pgAdmin, Presenter button, and operator findings MUST stay hidden until signed in
     for gated_id in (
+        "operatorMenuWrap",
+        "operatorMenuBtn",
+        "operatorMenuDropdown",
         "tab-tasks",
         "tab-vlm",
         "tab-inspector",

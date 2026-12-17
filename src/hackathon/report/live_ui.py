@@ -549,32 +549,74 @@ a.tab-btn[hidden] { display: none !important; }
   padding: 9px 11px; border-radius: 9px; border: 1px solid var(--border);
   background: var(--surface2); color: var(--text); font-size: 13px; font-family: inherit;
 }
+
+/* ==================== EXPANDABLE OPERATOR MENU ==================== */
+.subbar { position: relative; z-index: 28; }
+.op-menu-wrap { position: relative; display: inline-flex; align-items: center; }
+.op-menu-wrap[hidden] { display: none !important; }
+.op-menu-trigger {
+  display: inline-flex; align-items: center; gap: 6px;
+}
+.op-menu-caret {
+  display: inline-block; font-size: 11px; line-height: 1; transition: transform .15s ease;
+}
+.op-menu-trigger[aria-expanded="true"] .op-menu-caret { transform: rotate(180deg); }
+.op-menu-dropdown {
+  position: absolute; top: calc(100% + 7px); left: 0; z-index: 45;
+  min-width: 224px; padding: 6px;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+  box-shadow: 0 12px 28px rgba(0,0,0,.38);
+  display: flex; flex-direction: column; gap: 4px;
+}
+.op-menu-dropdown[hidden] { display: none !important; }
+.op-menu-dropdown .tab-btn {
+  width: 100%; border-radius: 8px; padding: 8px 11px;
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  text-align: left; background: transparent; border-color: transparent;
+}
+.op-menu-dropdown .tab-btn[hidden] { display: none !important; }
+.op-menu-dropdown .tab-btn:hover {
+  background: var(--surface2); border-color: var(--border); color: var(--text);
+}
+.op-menu-dropdown .tab-btn.active {
+  background: var(--accent); color: var(--accent-ink); border-color: var(--accent);
+}
 @media print {
-  #vlmPromptForm, .vlm-quick-chips, #vlmClearChatBtn, #vlmWsDiffBtn, #vlmWsResetBtn { display: none !important; }
+  #vlmPromptForm, .vlm-quick-chips, #vlmClearChatBtn, #vlmWsDiffBtn, #vlmWsResetBtn, #operatorMenuWrap { display: none !important; }
 }
 """
 
 
 def render_live_tab_button() -> str:
-    """Return feature-gated live tabs (Live Monitor, Tasks, Process Inspector, pgAdmin — hidden offline)."""
+    """Return feature-gated Live Monitor tab + expandable Operator menu (Tasks, VLM Gate, Inspector, pgAdmin)."""
     return (
         '<button class="tab-btn" id="tab-live" data-tab="live" hidden>'
         'Live Monitor <span class="live-dot offline" id="liveTabDot" aria-hidden="true"></span>'
         '<span class="live-surge-pill" id="liveTabSurgeBadge" hidden>SURGE</span>'
         "</button>"
-        '<button class="tab-btn" id="tab-tasks" data-tab="tasks" hidden>'
+        '<div class="op-menu-wrap" id="operatorMenuWrap" hidden>'
+        '<button class="tab-btn op-menu-trigger" id="operatorMenuBtn" type="button" aria-haspopup="true" aria-expanded="false" hidden>'
+        '<span id="operatorMenuLabel">Operator</span>'
+        '<span class="live-dot offline" id="operatorMenuDot" aria-hidden="true"></span>'
+        '<span class="tab-count-pill" id="operatorMenuBadge" hidden>0</span>'
+        '<span class="op-menu-caret" aria-hidden="true">&#9662;</span>'
+        "</button>"
+        '<div class="op-menu-dropdown" id="operatorMenuDropdown" role="menu" hidden>'
+        '<button class="tab-btn" id="tab-tasks" data-tab="tasks" role="menuitem" hidden>'
         'Tasks <span class="tab-count-pill" id="tasksTabBadge" hidden>0</span>'
         "</button>"
-        '<button class="tab-btn" id="tab-vlm" data-tab="vlm" hidden>'
+        '<button class="tab-btn" id="tab-vlm" data-tab="vlm" role="menuitem" hidden>'
         'VLM Gate <span class="live-dot offline" id="vlmTabDot" aria-hidden="true"></span>'
         '<span class="tab-count-pill" id="vlmTabBadge" hidden>0</span>'
         "</button>"
-        '<a class="tab-btn" id="tab-inspector" href="#" target="_blank" rel="noopener noreferrer" hidden>'
+        '<a class="tab-btn" id="tab-inspector" href="#" target="_blank" rel="noopener noreferrer" role="menuitem" hidden>'
         "Process Inspector &#8599;"
         "</a>"
-        '<a class="tab-btn" id="tab-pgadmin" href="#" target="_blank" rel="noopener noreferrer" hidden>'
+        '<a class="tab-btn" id="tab-pgadmin" href="#" target="_blank" rel="noopener noreferrer" role="menuitem" hidden>'
         "pgAdmin &#8599;"
         "</a>"
+        "</div>"
+        "</div>"
     )
 
 
@@ -2913,11 +2955,20 @@ def render_live_js() -> str:
         // Hide legacy token clutter once signed in via session cookie
         legacyWrap.hidden = signedIn;
       }
-      // Tasks tab, Full Process Inspector link, operator pgAdmin link, and all operator findings remain hidden until signed in
+      // Expandable Operator menu (Tasks, VLM Gate, Process Inspector, pgAdmin) stays hidden until signed in
+      const opWrap = $("operatorMenuWrap");
+      const opBtn = $("operatorMenuBtn");
+      const opDrop = $("operatorMenuDropdown");
       const tasksTab = $("tab-tasks");
       const vlmTab = $("tab-vlm");
       const inspTab = $("tab-inspector");
       const pgadminTab = $("tab-pgadmin");
+      if (opWrap) opWrap.hidden = !signedIn;
+      if (opBtn) opBtn.hidden = !signedIn;
+      if (!signedIn && opDrop) {
+        opDrop.hidden = true;
+        if (opBtn) opBtn.setAttribute("aria-expanded", "false");
+      }
       if (tasksTab) tasksTab.hidden = !signedIn;
       if (vlmTab) vlmTab.hidden = !signedIn;
       if ($("vlmModeWorkspaceBtn")) {
@@ -3479,6 +3530,7 @@ def render_live_js() -> str:
             badge.textContent = String(tasks.length);
             badge.hidden = tasks.length === 0;
           }
+          syncOperatorMenuBadges();
           renderTasksList(tasks);
           if (openTaskId) {
             const updated = tasks.find(x => x.id === openTaskId);
@@ -3842,11 +3894,15 @@ def render_live_js() -> str:
     const renderVlmOverview = (ov) => {
       latestVlmOverview = ov;
       const dot = $("vlmTabDot");
+      const opDot = $("operatorMenuDot");
       const badge = $("vlmTabBadge");
       const statePill = $("vlmGateStatePill");
       const online = Boolean(ov && ov.online);
       if (dot) {
         dot.className = "live-dot " + (online ? "" : "offline");
+      }
+      if (opDot) {
+        opDot.className = "live-dot " + (online ? "" : "offline");
       }
       const gpu = (ov && ov.gpu) || {};
       const gt = gpu.totals || {};
@@ -3860,6 +3916,7 @@ def render_live_js() -> str:
         badge.textContent = String(consumingN);
         badge.hidden = consumingN <= 0;
       }
+      syncOperatorMenuBadges();
       if (statePill) {
         statePill.textContent = online
           ? (consumingN > 0 ? `CONSUMING (${consumingN})` : "VLM GATE LIVE")
@@ -4402,6 +4459,51 @@ def render_live_js() -> str:
       }
     }, 5000);
 
+    // ==================== EXPANDABLE OPERATOR MENU INTERACTIONS ====================
+    function closeOperatorMenu() {
+      const drop = $("operatorMenuDropdown");
+      const trig = $("operatorMenuBtn");
+      if (drop) drop.hidden = true;
+      if (trig) trig.setAttribute("aria-expanded", "false");
+    }
+
+    function syncOperatorMenuBadges() {
+      const opBadge = $("operatorMenuBadge");
+      if (!opBadge) return;
+      const tCnt = Array.isArray(cachedTasks) ? cachedTasks.length : 0;
+      const vCnt = Number((((latestVlmOverview && latestVlmOverview.cluster) || {}).totals || {}).nodes_consuming || 0);
+      const total = tCnt + vCnt;
+      opBadge.textContent = String(total);
+      opBadge.hidden = total <= 0;
+    }
+
+    const opBtnEl = $("operatorMenuBtn");
+    const opDropEl = $("operatorMenuDropdown");
+    const opWrapEl = $("operatorMenuWrap");
+    if (opBtnEl && opDropEl) {
+      opBtnEl.addEventListener("click", ev => {
+        ev.stopPropagation();
+        const nextOpen = opDropEl.hidden;
+        opDropEl.hidden = !nextOpen;
+        opBtnEl.setAttribute("aria-expanded", nextOpen ? "true" : "false");
+      });
+      opDropEl.addEventListener("click", ev => {
+        const hit = ev.target && typeof ev.target.closest === "function" ? ev.target.closest(".tab-btn") : null;
+        if (hit) closeOperatorMenu();
+      });
+      document.addEventListener("click", ev => {
+        if (!opDropEl.hidden && opWrapEl && !opWrapEl.contains(ev.target)) {
+          closeOperatorMenu();
+        }
+      });
+      document.addEventListener("keydown", ev => {
+        if (ev.key === "Escape" && !opDropEl.hidden) {
+          closeOperatorMenu();
+          opBtnEl.focus();
+        }
+      });
+    }
+
     // Visibility, theme, resize, print hooks
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden && liveTabActive) scheduleRender();
@@ -4450,6 +4552,20 @@ def render_live_js() -> str:
 
   window.__onLiveTabToggle = function onLiveTabToggle(isLive, tabName) {
     liveTabActive = !!isLive;
+    const opBtn = $("operatorMenuBtn");
+    const opLbl = $("operatorMenuLabel");
+    const opDrop = $("operatorMenuDropdown");
+    if (opBtn) {
+      const isOpTab = tabName === "tasks" || tabName === "vlm";
+      opBtn.classList.toggle("active", isOpTab);
+      opBtn.setAttribute("aria-expanded", "false");
+      if (opLbl) {
+        opLbl.textContent = tabName === "tasks"
+          ? "Operator · Tasks"
+          : (tabName === "vlm" ? "Operator · VLM Gate" : "Operator");
+      }
+    }
+    if (opDrop) opDrop.hidden = true;
     if (liveTabActive && liveEnabled) {
       bootstrapLiveSession();
       scheduleRender();
