@@ -39,6 +39,7 @@ from hackathon.server.auth import (
 )
 from hackathon.server.runtime import ALLOWED_SPEEDUPS, LiveRuntime, ServerConfig
 from hackathon.server.sse import SSE_HEADERS, validate_dim_key
+from hackathon.server.vlm_gate import MAX_VLM_MESSAGES, MAX_VLM_PROMPT_CHARS
 from hackathon.workflow import FlowableError
 
 # Operational payload caps documented in SPEC.md [API-1].
@@ -980,6 +981,110 @@ def create_app(
             return JSONResponse({"error": "diagram not found"}, status_code=404)
         return JSONResponse(data)
 
+    async def vlm_overview_endpoint(request: Request) -> JSONResponse:
+        _user, auth_err = _require_authenticated(request)
+        if auth_err is not None:
+            return auth_err
+        data = await rt.vlm_gate.overview()
+        return JSONResponse(data, headers={"Cache-Control": "no-store"})
+
+    async def vlm_prompt_endpoint(request: Request) -> JSONResponse:
+        user, auth_err = _require_authenticated(request)
+        if auth_err is not None:
+            return auth_err
+        assert user is not None
+        body = await _read_bounded_body(request, 64 * 1024)
+        if isinstance(body, JSONResponse):
+            return body
+        try:
+            parsed = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return JSONResponse({"error": f"invalid JSON body: {exc}"}, status_code=400)
+        if not isinstance(parsed, dict):
+            return JSONResponse({"error": "request body must be a JSON object"}, status_code=400)
+
+        mode = str(parsed.get("mode") or "chat").strip().lower()
+        if mode not in {"chat", "workspace"}:
+            return JSONResponse({"error": "mode must be 'chat' or 'workspace'"}, status_code=400)
+        model = str(parsed.get("model") or "").strip()[:120]
+        host = str(parsed.get("host") or "").strip()[:64]
+
+        if mode == "workspace":
+            if not role_at_least(user.role, "OPERATOR"):
+                return JSONResponse(
+                    {"error": f"workspace Hermes Agent requires OPERATOR or ADMIN (current: {user.role})"},
+                    status_code=403,
+                )
+            prompt = str(parsed.get("prompt") or "").strip()
+            if not prompt:
+                raw_msgs = parsed.get("messages")
+                if isinstance(raw_msgs, list) and raw_msgs:
+                    last = raw_msgs[-1]
+                    if isinstance(last, dict):
+                        prompt = str(last.get("content") or "").strip()
+            if not prompt or len(prompt) > MAX_VLM_PROMPT_CHARS:
+                return JSONResponse({"error": "prompt must be 1..16000 chars"}, status_code=400)
+            session_id = str(parsed.get("session_id") or "").strip()[:80]
+            try:
+                res = await rt.vlm_gate.run_workspace_prompt(
+                    prompt=prompt, model=model, session_id=session_id
+                )
+            except RuntimeError as exc:
+                return JSONResponse({"error": str(exc)}, status_code=502)
+            return JSONResponse(res, headers={"Cache-Control": "no-store"})
+
+        # mode == "chat" -> route multi-turn chat through VLM Gate
+        messages: list[dict[str, str]] = []
+        raw_msgs = parsed.get("messages")
+        if isinstance(raw_msgs, list) and raw_msgs:
+            for item in raw_msgs[-MAX_VLM_MESSAGES:]:
+                if not isinstance(item, dict):
+                    continue
+                role = str(item.get("role") or "user").strip().lower()
+                if role not in {"system", "user", "assistant"}:
+                    continue
+                content = str(item.get("content") or "").strip()
+                if content:
+                    messages.append({"role": role, "content": content[:MAX_VLM_PROMPT_CHARS]})
+        else:
+            prompt = str(parsed.get("prompt") or "").strip()
+            if prompt:
+                messages.append({"role": "user", "content": prompt[:MAX_VLM_PROMPT_CHARS]})
+
+        if not messages:
+            return JSONResponse({"error": "messages or prompt required"}, status_code=400)
+        try:
+            res = await rt.vlm_gate.chat(messages=messages, model=model, host=host)
+        except RuntimeError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=502)
+        return JSONResponse(res, headers={"Cache-Control": "no-store"})
+
+    async def vlm_workspace_action_endpoint(request: Request) -> JSONResponse:
+        user, auth_err = _require_authenticated(request)
+        if auth_err is not None:
+            return auth_err
+        assert user is not None
+        if not role_at_least(user.role, "OPERATOR"):
+            return JSONResponse(
+                {"error": f"requires role OPERATOR or higher (current: {user.role})"},
+                status_code=403,
+            )
+        body = await _read_bounded_body(request, 4096)
+        if isinstance(body, JSONResponse):
+            return body
+        try:
+            parsed = json.loads(body.decode("utf-8")) if body.strip() else {}
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return JSONResponse({"error": f"invalid JSON body: {exc}"}, status_code=400)
+        action = str((parsed or {}).get("action") or "").strip().lower()
+        if action not in {"diff", "reset"}:
+            return JSONResponse({"error": "action must be 'diff' or 'reset'"}, status_code=400)
+        try:
+            res = await rt.vlm_gate.workspace_action(action)
+        except RuntimeError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=502)
+        return JSONResponse(res, headers={"Cache-Control": "no-store"})
+
     routes = [
         Route("/api/health", health_endpoint, methods=["GET"]),
         Route("/api/dataset/summary", dataset_summary_endpoint, methods=["GET"]),
@@ -1009,6 +1114,9 @@ def create_app(
             inspector_instance_diagram_endpoint,
             methods=["GET"],
         ),
+        Route("/api/vlm/overview", vlm_overview_endpoint, methods=["GET"]),
+        Route("/api/vlm/prompt", vlm_prompt_endpoint, methods=["POST"]),
+        Route("/api/vlm/workspace/action", vlm_workspace_action_endpoint, methods=["POST"]),
         Route("/api/ingest/events", ingest_events_endpoint, methods=["POST"]),
         Route("/api/control/scenario", control_scenario_endpoint, methods=["POST"]),
         Route("/api/control/bpmn/trigger", control_bpmn_trigger_endpoint, methods=["POST"]),

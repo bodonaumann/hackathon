@@ -29,7 +29,7 @@ param(
     [string]$WorkspaceHost = "",
     [string]$WorkspaceUser = "hackathon",
     [string]$SshKeyPath = "$env:USERPROFILE\.ssh\hackathon_ed25519",
-    [int]$LocalPort = 8000,
+    [int]$LocalPort = 8787,
     [string]$ApiBase = "",
     [Parameter(Mandatory = $true)]
     [string]$ModelId,
@@ -46,7 +46,7 @@ if ([string]::IsNullOrWhiteSpace($ApiBase)) {
     if ([string]::IsNullOrWhiteSpace($WorkspaceHost)) {
         throw "Provide either -WorkspaceHost (SSH tunnel mode) or -ApiBase (direct HTTPS endpoint)."
     }
-    $ApiBase = "http://127.0.0.1:$LocalPort/v1"
+    $ApiBase = "http://127.0.0.1:$LocalPort/api/vlm/v1"
 }
 $ApiBase = $ApiBase.TrimEnd("/")
 
@@ -79,10 +79,10 @@ $envPath = Join-Path $hermesDir ".env"
 $configYaml = @"
 model:
   default: $ModelId
-  provider: h100-cluster
+  provider: vlm-gate
 providers:
-  h100-cluster:
-    name: Hackathon H100 vLLM Cluster
+  vlm-gate:
+    name: Hackathon VLM Gate Cluster
     api: $ApiBase
     key_env: HACKATHON_LLM_API_KEY
     default_model: $ModelId
@@ -116,7 +116,7 @@ try {
 $tunnelScript = Join-Path $hermesDir "start-hackathon-tunnel.ps1"
 if (-not [string]::IsNullOrWhiteSpace($WorkspaceHost)) {
     $tunnelBody = @"
-# Forward local 127.0.0.1:$LocalPort -> Workspace VM 127.0.0.1:8000 (nginx -> Azure H100 VMs)
+# Forward local 127.0.0.1:$LocalPort -> Workspace-1 VM 127.0.0.1:8787 (nginx -> VLM Gate pool)
 param([switch]`$Background)
 `$sshArgs = @(
     "-N",
@@ -124,14 +124,14 @@ param([switch]`$Background)
     "-o", "ServerAliveInterval=30",
     "-o", "ServerAliveCountMax=3",
     "-i", "$SshKeyPath",
-    "-L", "127.0.0.1:$LocalPort:127.0.0.1:8000",
+    "-L", "127.0.0.1:$LocalPort:127.0.0.1:8787",
     "$WorkspaceUser@$WorkspaceHost"
 )
 if (`$Background) {
     Start-Process -FilePath "ssh" -ArgumentList `$sshArgs -WindowStyle Minimized
-    Write-Host "Started SSH tunnel in background -> http://127.0.0.1:$LocalPort/v1"
+    Write-Host "Started SSH tunnel in background -> http://127.0.0.1:$LocalPort/api/vlm/v1"
 } else {
-    Write-Host "Starting SSH tunnel (Ctrl+C to stop) -> http://127.0.0.1:$LocalPort/v1"
+    Write-Host "Starting SSH tunnel (Ctrl+C to stop) -> http://127.0.0.1:$LocalPort/api/vlm/v1"
     & ssh @sshArgs
 }
 "@

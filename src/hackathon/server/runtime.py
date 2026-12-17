@@ -34,6 +34,7 @@ from hackathon.server.sse import (
     DEFAULT_REPLAY_CAP,
     SseHub,
 )
+from hackathon.server.vlm_gate import VlmGateClient
 from hackathon.store import EventStore, InMemoryEventStore, PostgresStore
 from hackathon.stream.alerts import AlertDetector
 from hackathon.stream.fraud import (
@@ -135,6 +136,10 @@ class ServerConfig:
     inspector_api_password: str = field(default="", repr=False)
     session_secret: str = field(default="", repr=False)
     dev_users_password: str = field(default="", repr=False)
+    vlm_gate_url: str = ""
+    vlm_api_key: str = field(default="", repr=False)
+    workspace_agent_url: str = ""
+    workspace_agent_token: str = field(default="", repr=False)
 
     def __post_init__(self) -> None:
         if self.initial_scenario not in ALLOWED_SCENARIOS:
@@ -187,6 +192,11 @@ class ServerConfig:
             or _env_str(env, "ADMIN_TOKEN"),
             dev_users_password=_env_str(env, "DEV_USERS_PASSWORD")
             or _env_str(env, "INSPECTOR_DEV_PASSWORD"),
+            vlm_gate_url=_env_str(env, "VLM_GATE_URL") or _env_str(env, "VLM_UPSTREAM_URL"),
+            vlm_api_key=_env_str(env, "VLM_API_KEY") or _env_str(env, "HACKATHON_LLM_API_KEY"),
+            workspace_agent_url=_env_str(env, "WORKSPACE_AGENT_INTERNAL_URL")
+            or _env_str(env, "WORKSPACE_AGENT_URL"),
+            workspace_agent_token=_env_str(env, "WORKSPACE_AGENT_TOKEN"),
         )
 
 
@@ -265,6 +275,12 @@ class LiveRuntime:
             inspector_url=self.config.inspector_url,
             session_secret=self.config.session_secret,
             dev_password=self.config.dev_users_password,
+        )
+        self.vlm_gate = VlmGateClient(
+            vlm_gate_url=self.config.vlm_gate_url,
+            vlm_api_key=self.config.vlm_api_key,
+            workspace_agent_url=self.config.workspace_agent_url,
+            workspace_agent_token=self.config.workspace_agent_token,
         )
 
         self.bpmn_handlers = BpmnTaskHandlers(

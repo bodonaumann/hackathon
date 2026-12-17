@@ -412,6 +412,146 @@ a.tab-btn[hidden] { display: none !important; }
   font-size: 10px; font-weight: 800; background: var(--accent); color: var(--accent-ink);
 }
 .tab-count-pill[hidden] { display: none; }
+
+/* ==================== TAB 6: VLM GATE & HERMES WORKSPACE ==================== */
+.vlm-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 10px; margin: 8px 0 14px;
+}
+.vlm-tile {
+  background: var(--surface2); border: 1px solid var(--border); border-radius: 9px;
+  padding: 9px 11px; min-width: 0; font-variant-numeric: tabular-nums;
+}
+.vlm-tile .k {
+  color: var(--muted); font-size: 10.5px; text-transform: uppercase; letter-spacing: .05em;
+}
+.vlm-tile .b { float: right; color: var(--muted); font-size: 10.5px; margin-left: 6px; font-weight: 700; }
+.vlm-tile .v { font-size: 16px; font-weight: 800; margin-top: 3px; color: var(--text); }
+.vlm-tile .s { color: var(--muted); font-size: 11px; margin-top: 2px; }
+.vlm-tile.good .v { color: var(--ok); }
+.vlm-tile.warn .v { color: var(--warn); }
+.vlm-tile.bad .v { color: var(--danger); }
+
+.vlm-lanes { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 12px; }
+.vlm-lane-chip {
+  background: var(--surface2); border: 1px solid var(--border); border-radius: 999px;
+  padding: 2px 10px; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums;
+}
+.vlm-lane-chip b { color: var(--text); margin-left: 4px; }
+
+.vlm-flow {
+  display: grid;
+  grid-template-columns: minmax(195px, 235px) minmax(105px, 1fr) minmax(290px, 1.45fr);
+  gap: 0; align-items: stretch; margin: 8px 0 6px;
+}
+@media (max-width: 860px) {
+  .vlm-flow { grid-template-columns: 1fr; gap: 10px; }
+  .vlm-flow-mid { display: none; }
+}
+.vlm-flow-src {
+  background: var(--surface2); border: 1px solid var(--border); border-radius: 10px;
+  padding: 12px; display: flex; flex-direction: column; justify-content: center; gap: 7px; align-self: center;
+}
+.vlm-flow-src .src-title { font-size: 13px; font-weight: 700; color: var(--text); }
+.vlm-flow-src .src-sub { font-size: 11px; color: var(--muted); }
+.vlm-flow-src .src-big { font-size: 30px; font-weight: 800; line-height: 1.05; font-variant-numeric: tabular-nums; }
+.vlm-flow-src .src-big.active { color: var(--ok); }
+.vlm-flow-src .src-pills { display: flex; flex-wrap: wrap; gap: 5px; }
+.vlm-flow-mid { position: relative; align-self: stretch; min-height: 80px; }
+.vlm-flow-svg { position: absolute; inset: 0; width: 100%; height: 100%; display: block; overflow: visible; }
+.vlm-flow-path { fill: none; stroke-width: 2.2; stroke-linecap: round; stroke: var(--border); }
+.vlm-flow-path.consuming {
+  stroke: var(--ok); stroke-width: 2.8; stroke-dasharray: 8 6;
+  animation: vlmFlowDash 0.9s linear infinite;
+}
+.vlm-flow-path.leased { stroke: var(--warn); stroke-dasharray: 5 5; }
+.vlm-flow-path.offline { stroke: var(--danger); stroke-dasharray: 3 6; opacity: .55; }
+@keyframes vlmFlowDash { to { stroke-dashoffset: -28; } }
+
+.vlm-flow-nodes { display: flex; flex-direction: column; gap: 8px; justify-content: center; }
+.vlm-flow-node {
+  background: var(--surface2); border: 1px solid var(--border); border-radius: 10px;
+  padding: 9px 12px;
+}
+.vlm-flow-node.consuming { border-color: var(--ok); box-shadow: inset 3px 0 0 var(--ok); }
+.vlm-flow-node.leased { border-color: var(--warn); box-shadow: inset 3px 0 0 var(--warn); }
+.vlm-flow-node.offline { opacity: .6; }
+.vlm-fn-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
+.vlm-fn-name { font-weight: 700; color: var(--accent); font-size: 13px; }
+.vlm-fn-meta {
+  display: flex; flex-wrap: wrap; gap: 6px 10px; margin-top: 5px;
+  font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums;
+}
+.vlm-fn-res {
+  color: var(--text); font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 11px;
+  background: var(--bg); border: 1px solid var(--border); padding: 1px 6px; border-radius: 4px;
+}
+.vlm-fn-tps { color: var(--ok); font-weight: 700; }
+.vlm-ubar { height: 5px; background: var(--bg); border-radius: 99px; overflow: hidden; margin-top: 6px; }
+.vlm-ubar > span { display: block; height: 100%; background: var(--accent); }
+.vlm-flow-node.consuming .vlm-ubar > span { background: var(--ok); }
+
+.vlm-hosts-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); gap: 12px;
+}
+.vlm-host-card {
+  background: var(--surface2); border: 1px solid var(--border); border-radius: 10px; padding: 11px 13px;
+}
+.vlm-host-card.offline { opacity: .65; }
+.vlm-host-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }
+
+.vlm-toolbar {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: 10px; margin-bottom: 10px;
+}
+.vlm-toolbar select {
+  background: var(--surface2); color: var(--text); border: 1px solid var(--border);
+  padding: 6px 10px; border-radius: 8px; font-size: 12.5px;
+}
+.vlm-ws-bar {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+  background: var(--surface2); border: 1px solid var(--border); border-left: 3px solid var(--accent);
+  border-radius: 9px; padding: 8px 12px; margin-bottom: 10px; font-size: 12px;
+}
+.vlm-ws-bar[hidden] { display: none !important; }
+.vlm-diff-pre {
+  background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+  padding: 10px; margin: 0 0 10px; max-height: 240px; overflow: auto;
+  font-size: 11.5px; font-family: ui-monospace, Menlo, Consolas, monospace; white-space: pre-wrap;
+}
+.vlm-diff-pre[hidden] { display: none !important; }
+.vlm-quick-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+.vlm-transcript {
+  background: var(--bg); border: 1px solid var(--border); border-radius: 10px;
+  padding: 12px; min-height: 190px; max-height: 430px; overflow-y: auto;
+  display: flex; flex-direction: column; gap: 10px; margin-bottom: 10px;
+}
+.vlm-msg {
+  padding: 9px 12px; border-radius: 9px; border: 1px solid var(--border);
+  font-size: 13px; line-height: 1.48; white-space: pre-wrap; word-break: break-word;
+}
+.vlm-msg.user {
+  align-self: flex-end; max-width: 86%;
+  background: rgba(56,189,248,.13); border-color: rgba(56,189,248,.4);
+}
+.vlm-msg.assistant {
+  align-self: flex-start; max-width: 94%;
+  background: var(--surface2);
+}
+.vlm-msg.error { border-color: var(--danger); color: var(--danger); }
+.vlm-msg-meta {
+  display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px;
+  font-size: 11px; color: var(--muted); font-family: ui-monospace, Menlo, Consolas, monospace;
+}
+.vlm-prompt-form { display: flex; gap: 8px; align-items: flex-end; flex-wrap: wrap; }
+.vlm-prompt-form textarea {
+  flex: 1 1 320px; min-height: 54px; max-height: 160px; resize: vertical;
+  padding: 9px 11px; border-radius: 9px; border: 1px solid var(--border);
+  background: var(--surface2); color: var(--text); font-size: 13px; font-family: inherit;
+}
+@media print {
+  #vlmPromptForm, .vlm-quick-chips, #vlmClearChatBtn, #vlmWsDiffBtn, #vlmWsResetBtn { display: none !important; }
+}
 """
 
 
@@ -424,6 +564,10 @@ def render_live_tab_button() -> str:
         "</button>"
         '<button class="tab-btn" id="tab-tasks" data-tab="tasks" hidden>'
         'Tasks <span class="tab-count-pill" id="tasksTabBadge" hidden>0</span>'
+        "</button>"
+        '<button class="tab-btn" id="tab-vlm" data-tab="vlm" hidden>'
+        'VLM Gate <span class="live-dot offline" id="vlmTabDot" aria-hidden="true"></span>'
+        '<span class="tab-count-pill" id="vlmTabBadge" hidden>0</span>'
         "</button>"
         '<a class="tab-btn" id="tab-inspector" href="#" target="_blank" rel="noopener noreferrer" hidden>'
         "Process Inspector &#8599;"
@@ -772,6 +916,102 @@ def render_live_panel_html() -> str:
           <button class="task-btn-primary" id="taskCompleteSubmitBtn" type="submit">Complete Task</button>
         </div>
       </form>
+    </section>
+  </div>
+
+  <!-- ==================== TAB 6: VLM GATE & HERMES WORKSPACE (SIGNED-IN) ==================== -->
+  <div class="tab-panel" id="panel-vlm">
+    <section class="card" id="vlmSummaryCard">
+      <div class="card-head">
+        <div>
+          <h2>VLM Gate &amp; GPU Cluster Telemetry</h2>
+          <div class="hint">Live priority gate status, queue lanes, active model residents, and per-node GPU health (same view as MikroTik <code>/gpu</code>).</div>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <span class="status-pill" id="vlmGateStatePill">PROBING</span>
+          <button class="btn-outline" id="vlmRefreshBtn" type="button">Refresh</button>
+        </div>
+      </div>
+      <div class="vlm-grid" id="vlmTotalsGrid"></div>
+
+      <div id="vlmClusterCard" style="border-top:1px solid var(--border);padding-top:12px;margin-top:6px">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px">
+          <strong style="font-size:14px">Cluster VLM Queue &amp; Live Consumption Flow</strong>
+          <div id="vlmClusterPills" style="display:inline-flex;gap:6px;flex-wrap:wrap"></div>
+        </div>
+        <div class="vlm-grid" id="vlmClusterTiles"></div>
+        <div class="vlm-lanes" id="vlmClusterLanes"></div>
+        <div class="vlm-flow" id="vlmClusterFlow">
+          <div class="live-empty">Loading VLM Gate cluster flow...</div>
+        </div>
+      </div>
+    </section>
+
+    <section class="card" id="vlmConsoleCard" style="margin-top:14px">
+      <div class="card-head">
+        <div>
+          <h2>Interactive VLM Gate &amp; Hermes Workspace Prompt</h2>
+          <div class="hint">Chat directly with models behind <code>vlm-gate</code> or switch to <strong>Hermes Workspace Agent</strong> (Operator/Admin) to inspect &amp; request code changes in Workspace #3.</div>
+        </div>
+        <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+          <button class="preset-btn active" id="vlmModeChatBtn" type="button">VLM Gate Chat</button>
+          <button class="preset-btn" id="vlmModeWorkspaceBtn" type="button">Hermes Workspace Agent</button>
+        </div>
+      </div>
+
+      <div class="vlm-toolbar">
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <label class="hint" for="vlmModelSelect">Model</label>
+          <select id="vlmModelSelect" aria-label="VLM Model">
+            <option value="auto">auto (resident)</option>
+          </select>
+          <label class="hint" for="vlmHostSelect">Node</label>
+          <select id="vlmHostSelect" aria-label="Target VLM Node">
+            <option value="auto">auto (priority gate)</option>
+          </select>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <span class="hint mono" id="vlmRunStateLbl">idle</span>
+          <button class="btn-outline" id="vlmClearChatBtn" type="button">Clear Session</button>
+        </div>
+      </div>
+
+      <div class="vlm-ws-bar" id="vlmWorkspaceBar" hidden>
+        <div>
+          <strong>Workspace #3 (Hermes Agent):</strong>
+          <span class="mono" id="vlmWsStatusTxt">probing...</span>
+        </div>
+        <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+          <button class="btn-outline" id="vlmWsDiffBtn" type="button">View Git Diff</button>
+          <button class="btn-outline" id="vlmWsResetBtn" type="button">Reset Scratch Edits</button>
+        </div>
+      </div>
+      <pre class="vlm-diff-pre" id="vlmWsDiffPre" hidden></pre>
+
+      <div class="vlm-quick-chips">
+        <button class="preset-btn" type="button" data-vlm-preset="chat:Summarize how the 3-axis Swiss credit-card customer segmentation and SPC fraud surge detector work.">Explain 3-Axis &amp; Fraud Architecture</button>
+        <button class="preset-btn" type="button" data-vlm-preset="chat:Which resident model are you running on, and how should an operator triage a velocity-burst alert?">Probe Resident Model &amp; Triage</button>
+        <button class="preset-btn" type="button" data-vlm-preset="workspace:Check git status and recent 3 commits in this workspace repository, and summarize the server routes in src/hackathon/server/app.py.">Hermes: Inspect Workspace Repo</button>
+      </div>
+
+      <div class="vlm-transcript" id="vlmChatTranscript" aria-live="polite">
+        <div class="live-empty" id="vlmChatEmpty">Send a prompt below to query the VLM Gate or run Hermes Agent in Workspace #3.</div>
+      </div>
+
+      <form class="vlm-prompt-form" id="vlmPromptForm">
+        <textarea id="vlmPromptInput" rows="2" maxlength="16000" placeholder="Ask VLM Gate a question (Ctrl+Enter to send)..." required></textarea>
+        <button class="task-btn-primary" id="vlmSendBtn" type="submit">Send to VLM Gate</button>
+      </form>
+    </section>
+
+    <section class="card" id="vlmHostsCard" style="margin-top:14px">
+      <div class="card-head">
+        <div>
+          <h2>GPU Worker Nodes</h2>
+          <div class="hint">Per-host thermal, utilisation, VRAM, and power tiles from <code>vlm-gate</code> workers.</div>
+        </div>
+      </div>
+      <div class="vlm-hosts-grid" id="vlmHostsGrid"><div class="live-empty">Loading GPU hosts...</div></div>
     </section>
   </div>
 
@@ -2675,9 +2915,17 @@ def render_live_js() -> str:
       }
       // Tasks tab, Full Process Inspector link, operator pgAdmin link, and all operator findings remain hidden until signed in
       const tasksTab = $("tab-tasks");
+      const vlmTab = $("tab-vlm");
       const inspTab = $("tab-inspector");
       const pgadminTab = $("tab-pgadmin");
       if (tasksTab) tasksTab.hidden = !signedIn;
+      if (vlmTab) vlmTab.hidden = !signedIn;
+      if ($("vlmModeWorkspaceBtn")) {
+        $("vlmModeWorkspaceBtn").disabled = !canPresent;
+        $("vlmModeWorkspaceBtn").title = canPresent
+          ? "Run prompt via Hermes Agent CLI in Workspace #3"
+          : "Requires OPERATOR or ADMIN role";
+      }
       if (inspTab) {
         if (inspectorPublicUrl) inspTab.href = inspectorPublicUrl;
         inspTab.hidden = !(signedIn && inspectorPublicUrl);
@@ -2705,9 +2953,10 @@ def render_live_js() -> str:
         if ($("taskDetailView")) $("taskDetailView").hidden = true;
         if ($("tasksListView")) $("tasksListView").hidden = false;
         const activePanel = document.querySelector(".tab-panel.active");
-        if (activePanel && activePanel.id === "panel-tasks") {
+        if (activePanel && (activePanel.id === "panel-tasks" || activePanel.id === "panel-vlm")) {
           setTab("live", { updateUrl: true, replaceUrl: true });
         }
+        resetVlmSessionUi();
       } else {
         if (latestFraudSurge) applyFraudSurge(latestFraudSurge);
       }
@@ -2765,8 +3014,9 @@ def render_live_js() -> str:
           if (currentAuthUser) {
             refreshClearingStatus();
             refreshTasks();
+            refreshVlmOverview();
             const reqTab = window.__requestedInitialTab;
-            if (reqTab === "tasks") {
+            if (reqTab === "tasks" || reqTab === "vlm") {
               setTab(reqTab, { updateUrl: true, replaceUrl: true });
             }
           }
@@ -3270,6 +3520,7 @@ def render_live_js() -> str:
             closeAuthModal();
             refreshClearingStatus();
             refreshTasks();
+            refreshVlmOverview();
             setCtrlStatus(`Signed in as ${currentAuthUser.username} (${currentAuthUser.role})`, false);
             syncWaveControls();
           })
@@ -3526,6 +3777,631 @@ def render_live_js() -> str:
     setInterval(syncWaveControls, 1000);
     syncWaveControls();
 
+    // ==================== VLM GATE & HERMES WORKSPACE TAB ====================
+    let vlmMode = "chat";
+    let vlmChatHistory = [];
+    let vlmWorkspaceSessionId = "";
+    let vlmPromptInFlight = false;
+    let latestVlmOverview = null;
+
+    const makeVlmTile = (label, value, sub, band) => {
+      const d = document.createElement("div");
+      d.className = "vlm-tile" + (band ? " " + band : "");
+      const k = document.createElement("div");
+      k.className = "k";
+      if (band) {
+        const b = document.createElement("span");
+        b.className = "b";
+        b.textContent = band === "good" ? "ok" : (band === "bad" ? "crit" : band);
+        k.appendChild(b);
+      }
+      k.appendChild(document.createTextNode(String(label || "")));
+      const v = document.createElement("div");
+      v.className = "v";
+      v.textContent = String(value != null ? value : "—");
+      d.appendChild(k);
+      d.appendChild(v);
+      if (sub) {
+        const s = document.createElement("div");
+        s.className = "s";
+        s.textContent = String(sub);
+        d.appendChild(s);
+      }
+      return d;
+    };
+
+    const drawVlmFlowSvg = () => {
+      const flowBox = $("vlmClusterFlow");
+      if (!flowBox) return;
+      const svg = flowBox.querySelector("svg.vlm-flow-svg");
+      const srcEl = flowBox.querySelector(".vlm-flow-src");
+      const midEl = flowBox.querySelector(".vlm-flow-mid");
+      const nodeEls = flowBox.querySelectorAll(".vlm-flow-node");
+      if (!svg || !srcEl || !midEl || !nodeEls.length) return;
+      const midRect = midEl.getBoundingClientRect();
+      if (midRect.width < 10 || midRect.height < 10) return;
+      svg.setAttribute("viewBox", `0 0 ${Math.round(midRect.width)} ${Math.round(midRect.height)}`);
+      while (svg.firstChild) svg.removeChild(svg.firstChild);
+      const srcRect = srcEl.getBoundingClientRect();
+      const y0 = Math.max(8, Math.min(midRect.height - 8, srcRect.top + srcRect.height / 2 - midRect.top));
+      const x1 = midRect.width;
+      const c1 = Math.round(x1 * 0.44);
+      const c2 = Math.round(x1 * 0.56);
+      const svgNs = svg.namespaceURI || ($("bpmnSvg") && $("bpmnSvg").namespaceURI) || "";
+      nodeEls.forEach(nel => {
+        const nr = nel.getBoundingClientRect();
+        const y1 = Math.max(8, Math.min(midRect.height - 8, nr.top + nr.height / 2 - midRect.top));
+        const p = svgNs ? document.createElementNS(svgNs, "path") : document.createElement("path");
+        const stateCls = nel.dataset.flowState || "idle";
+        p.setAttribute("class", `vlm-flow-path ${stateCls}`);
+        p.setAttribute("d", `M 0 ${y0.toFixed(1)} C ${c1} ${y0.toFixed(1)}, ${c2} ${y1.toFixed(1)}, ${x1} ${y1.toFixed(1)}`);
+        svg.appendChild(p);
+      });
+    };
+
+    const renderVlmOverview = (ov) => {
+      latestVlmOverview = ov;
+      const dot = $("vlmTabDot");
+      const badge = $("vlmTabBadge");
+      const statePill = $("vlmGateStatePill");
+      const online = Boolean(ov && ov.online);
+      if (dot) {
+        dot.className = "live-dot " + (online ? "" : "offline");
+      }
+      const gpu = (ov && ov.gpu) || {};
+      const gt = gpu.totals || {};
+      const cl = (ov && ov.cluster) || {};
+      const ct = cl.totals || {};
+      const tp = cl.throughput || {};
+      const st = (ov && ov.status) || {};
+      const ws = (ov && ov.workspace) || {};
+      const consumingN = Number(ct.nodes_consuming || 0);
+      if (badge) {
+        badge.textContent = String(consumingN);
+        badge.hidden = consumingN <= 0;
+      }
+      if (statePill) {
+        statePill.textContent = online
+          ? (consumingN > 0 ? `CONSUMING (${consumingN})` : "VLM GATE LIVE")
+          : (ov && ov.configured ? "GATE OFFLINE" : "UNCONFIGURED");
+      }
+
+      // 1. Summary Totals KPI strip
+      const totalsEl = $("vlmTotalsGrid");
+      if (totalsEl) {
+        totalsEl.textContent = "";
+        const hostsTotal = Number(gt.hosts || (gpu.hosts || []).length || 0);
+        const hostsOnline = Number(gt.online || 0);
+        const routerMode = (st.router && st.router.mode) || "vlm-gate";
+        const wsSummary = ws.online
+          ? `${ws.branch || "HEAD"} @ ${ws.head_sha || "—"}`
+          : (ws.configured ? "offline" : "not configured");
+        const wsSub = ws.online
+          ? ((ws.dirty_files && ws.dirty_files.length) ? `${ws.dirty_files.length} modified file(s)` : "clean working tree")
+          : (ws.error || "");
+        [
+          makeVlmTile("Hosts Online", `${hostsOnline} / ${hostsTotal}`, "vlm-gate workers", hostsOnline > 0 && hostsOnline === hostsTotal ? "good" : (hostsOnline > 0 ? "warn" : "bad")),
+          makeVlmTile("GPU Power (Online)", `${Number(gt.gpu_w || 0).toFixed(1)} W`, "live draw", online ? "good" : ""),
+          makeVlmTile("System Power Est.", `${Number(gt.system_w || 0).toFixed(1)} W`, "online nodes", ""),
+          makeVlmTile("Gate Router", routerMode, `lanes: operator=${st.priority ?? 0}, agent=${st.agent_priority ?? 0.5}`, online ? "good" : ""),
+          makeVlmTile("Workspace #3 (Hermes)", wsSummary, wsSub, ws.online ? "good" : (ws.configured ? "warn" : "")),
+        ].forEach(t => totalsEl.appendChild(t));
+      }
+
+      // 2. Populate Model & Host selectors without clobbering active user selection
+      const mSel = $("vlmModelSelect");
+      if (mSel && Array.isArray(ov && ov.models) && ov.models.length) {
+        const prev = mSel.value;
+        const ids = ov.models.map(m => String(m.id));
+        if (!ids.includes("auto")) ids.push("auto");
+        mSel.textContent = "";
+        ids.forEach(id => {
+          const o = document.createElement("option");
+          o.value = id;
+          o.textContent = id === "auto" ? "auto (gate resident)" : id;
+          mSel.appendChild(o);
+        });
+        mSel.value = ids.includes(prev) ? prev : ids[0];
+      }
+
+      const nodes = Array.isArray(cl.nodes) && cl.nodes.length
+        ? cl.nodes
+        : (Array.isArray(st.hosts) ? st.hosts : []);
+      const hSel = $("vlmHostSelect");
+      if (hSel) {
+        const prevH = hSel.value;
+        const hostIds = ["auto", ...nodes.map(n => String(n.host)).filter(Boolean)];
+        hSel.textContent = "";
+        hostIds.forEach(hid => {
+          const o = document.createElement("option");
+          o.value = hid;
+          const nObj = nodes.find(x => x.host === hid);
+          o.textContent = hid === "auto"
+            ? "auto (priority gate)"
+            : `${hid}${nObj && nObj.label ? " · " + nObj.label : ""}`;
+          hSel.appendChild(o);
+        });
+        hSel.value = hostIds.includes(prevH) ? prevH : "auto";
+      }
+
+      // 3. Cluster Queue Tiles, Lanes & SVG Consumption Flow
+      const cTiles = $("vlmClusterTiles");
+      const cLanes = $("vlmClusterLanes");
+      const cFlow = $("vlmClusterFlow");
+      const cPills = $("vlmClusterPills");
+      const fl = cl.flap || {};
+      const cq = fl.cluster_queue || {};
+      const dr = cl.drain || {};
+      if (cPills) {
+        cPills.textContent = "";
+        const p1 = document.createElement("span");
+        p1.className = "status-pill";
+        p1.textContent = fl.online ? (fl.armed === false ? "DISARMED" : "ARMED") : (online ? "GATE LIVE" : "OFFLINE");
+        const p2 = document.createElement("span");
+        p2.className = "status-pill";
+        p2.textContent = String(dr.phase || (consumingN > 0 ? "running" : "idle")).toUpperCase();
+        cPills.appendChild(p1);
+        cPills.appendChild(p2);
+      }
+      if (cTiles) {
+        cTiles.textContent = "";
+        const tpVal = tp.gen_tok_s != null ? `${Number(tp.gen_tok_s).toFixed(1)} tok/s` : "—";
+        const tpSub = tp.nodes_online != null
+          ? `${tp.nodes_measured ?? 0}/${tp.nodes_online} nodes measured`
+          : "priority gate throughput";
+        [
+          makeVlmTile("Total Queued", String(ct.waiting ?? 0), `drain ${ct.drain_waiting ?? 0} + DB ${ct.cluster_queued ?? 0} + gates ${ct.gate_pending ?? 0}`, (ct.waiting || 0) > 0 ? "good" : ""),
+          makeVlmTile("Drain Backlog", String(ct.drain_waiting ?? 0), `staged ${dr.staged_waiting ?? 0} · library ${dr.library_waiting ?? 0}`, ""),
+          makeVlmTile("Cluster DB Queue", fl.online ? `${cq.queued ?? 0} / ${cq.claimed ?? 0}` : "0 / 0", fl.online ? `done ${cq.done ?? 0}` : "direct gate mode", fl.online ? "good" : ""),
+          makeVlmTile("Nodes Consuming", `${consumingN} / ${ct.nodes_total ?? nodes.length}`, `${ct.nodes_online ?? nodes.filter(n => n.online).length} online`, consumingN > 0 ? "good" : ""),
+          makeVlmTile("Cluster Throughput", tpVal, tpSub, tp.gen_tok_s != null ? "good" : ""),
+        ].forEach(t => cTiles.appendChild(t));
+      }
+      if (cLanes) {
+        cLanes.textContent = "";
+        const byLane = cq.queuedByLane || {};
+        const sumGate = (lk) => nodes.reduce((acc, n) => acc + Number(((n.depth || {})[lk]) || 0), 0);
+        [
+          ["PROD", byLane.PROD ?? sumGate("prod")],
+          ["OPERATOR", byLane.OPERATOR ?? sumGate("operator")],
+          ["AGENT", byLane.AGENT ?? sumGate("agent")],
+          ["STAGED", dr.staged_waiting ?? byLane.STAGED ?? 0],
+          ["STUDY", byLane.STUDY ?? sumGate("study")],
+          ["BATCH", byLane.BATCH ?? sumGate("batch")],
+        ].forEach(([lbl, val]) => {
+          const chip = document.createElement("span");
+          chip.className = "vlm-lane-chip";
+          chip.appendChild(document.createTextNode(lbl + " "));
+          const b = document.createElement("b");
+          b.textContent = String(val ?? 0);
+          chip.appendChild(b);
+          cLanes.appendChild(chip);
+        });
+      }
+      if (cFlow) {
+        cFlow.textContent = "";
+        if (!nodes.length) {
+          const em = document.createElement("div");
+          em.className = "live-empty";
+          em.textContent = (ov && ov.error) ? `VLM Gate unreachable: ${ov.error}` : "No VLM Gate worker nodes reported.";
+          cFlow.appendChild(em);
+        } else {
+          const src = document.createElement("div");
+          src.className = "vlm-flow-src";
+          const stTitle = document.createElement("div");
+          stTitle.className = "src-title";
+          stTitle.textContent = "VLM Priority Gate";
+          const stBig = document.createElement("div");
+          const activeTotal = Number(ct.waiting || 0) + Number(ct.in_flight || consumingN || 0);
+          stBig.className = "src-big" + (activeTotal > 0 ? " active" : "");
+          stBig.textContent = String(activeTotal);
+          const stSub = document.createElement("div");
+          stSub.className = "src-sub";
+          stSub.textContent = `${ct.waiting ?? 0} queued · ${ct.in_flight ?? consumingN} in flight`;
+          src.appendChild(stTitle);
+          src.appendChild(stBig);
+          src.appendChild(stSub);
+
+          const mid = document.createElement("div");
+          mid.className = "vlm-flow-mid";
+          const svgNs = ($("bpmnSvg") && $("bpmnSvg").namespaceURI) || "";
+          const svg = svgNs ? document.createElementNS(svgNs, "svg") : document.createElement("svg");
+          svg.setAttribute("class", "vlm-flow-svg");
+          mid.appendChild(svg);
+
+          const right = document.createElement("div");
+          right.className = "vlm-flow-nodes";
+          nodes.forEach(n => {
+            const state = !n.online ? "offline" : (n.consuming ? "consuming" : (n.leased_by ? "leased" : "idle"));
+            const card = document.createElement("div");
+            card.className = `vlm-flow-node ${state}`;
+            card.dataset.flowState = state;
+
+            const top = document.createElement("div");
+            top.className = "vlm-fn-top";
+            const nm = document.createElement("span");
+            nm.className = "vlm-fn-name";
+            nm.textContent = `${n.host}${n.label ? " · " + n.label : ""}`;
+            const badgeEl = document.createElement("span");
+            badgeEl.className = "status-pill";
+            badgeEl.textContent = state.toUpperCase();
+            top.appendChild(nm);
+            top.appendChild(badgeEl);
+
+            const meta = document.createElement("div");
+            meta.className = "vlm-fn-meta";
+            const resSpan = document.createElement("span");
+            resSpan.className = "vlm-fn-res";
+            resSpan.textContent = n.resident || "idle";
+            meta.appendChild(resSpan);
+            if (n.gen_tok_s != null) {
+              const tpsSpan = document.createElement("span");
+              tpsSpan.className = "vlm-fn-tps";
+              tpsSpan.textContent = `${Number(n.gen_tok_s).toFixed(1)} tok/s`;
+              meta.appendChild(tpsSpan);
+            }
+            if (n.in_flight_lane) {
+              const lnSpan = document.createElement("span");
+              lnSpan.textContent = `lane: ${n.in_flight_lane}`;
+              meta.appendChild(lnSpan);
+            }
+            if (n.temp_c != null) {
+              const tSpan = document.createElement("span");
+              tSpan.textContent = `${n.temp_c}°C · GPU ${n.util_gpu ?? 0}%`;
+              meta.appendChild(tSpan);
+            }
+
+            card.appendChild(top);
+            card.appendChild(meta);
+            if (n.mem_total_mib) {
+              const pct = Math.max(0, Math.min(100, Math.round((Number(n.mem_used_mib || 0) / Number(n.mem_total_mib)) * 100)));
+              const bar = document.createElement("div");
+              bar.className = "vlm-ubar";
+              const fill = document.createElement("span");
+              fill.style.width = `${pct}%`;
+              bar.appendChild(fill);
+              card.appendChild(bar);
+            }
+            right.appendChild(card);
+          });
+
+          cFlow.appendChild(src);
+          cFlow.appendChild(mid);
+          cFlow.appendChild(right);
+          requestAnimationFrame(drawVlmFlowSvg);
+        }
+      }
+
+      // 4. Workspace #3 status bar
+      updateVlmWorkspaceBar(ws);
+
+      // 5. Per-Host GPU Cards
+      const hostsEl = $("vlmHostsGrid");
+      if (hostsEl) {
+        hostsEl.textContent = "";
+        const gHosts = Array.isArray(gpu.hosts) && gpu.hosts.length ? gpu.hosts : nodes;
+        if (!gHosts.length) {
+          const em = document.createElement("div");
+          em.className = "live-empty";
+          em.textContent = "No GPU hosts configured.";
+          hostsEl.appendChild(em);
+        } else {
+          gHosts.forEach(h => {
+            const hc = document.createElement("div");
+            hc.className = "vlm-host-card" + (h.online ? "" : " offline");
+            const hh = document.createElement("div");
+            hh.className = "vlm-host-head";
+            const hTitle = document.createElement("strong");
+            hTitle.textContent = `${h.host}${h.label ? " · " + h.label : ""}`;
+            const hPill = document.createElement("span");
+            hPill.className = "status-pill";
+            hPill.textContent = h.online ? "LIVE" : "OFFLINE";
+            hh.appendChild(hTitle);
+            hh.appendChild(hPill);
+            hc.appendChild(hh);
+
+            const tg = document.createElement("div");
+            tg.className = "vlm-grid";
+            const tiles = Array.isArray(h.tiles) && h.tiles.length
+              ? h.tiles
+              : [
+                  { label: "GPU temp", value: h.temp_c != null ? `${h.temp_c} °C` : "—", band: "good" },
+                  { label: "GPU util", value: h.util_gpu != null ? `${h.util_gpu} %` : "—", band: "good" },
+                  { label: "VRAM", value: h.mem_total_mib ? `${h.mem_used_mib ?? 0} / ${h.mem_total_mib} MiB` : "—", band: "good" },
+                  { label: "Power", value: h.power_w != null ? `${h.power_w} W` : "—", band: "good" },
+                ];
+            tiles.forEach(t => tg.appendChild(makeVlmTile(t.label, t.value, t.sub, t.band)));
+            hc.appendChild(tg);
+            hostsEl.appendChild(hc);
+          });
+        }
+      }
+    };
+
+    const updateVlmWorkspaceBar = (ws) => {
+      const wsBar = $("vlmWorkspaceBar");
+      const wsTxt = $("vlmWsStatusTxt");
+      if (!wsBar || !wsTxt) return;
+      wsBar.hidden = vlmMode !== "workspace";
+      if (!ws || !ws.configured) {
+        wsTxt.textContent = "not configured";
+        return;
+      }
+      if (!ws.online) {
+        wsTxt.textContent = `offline (${ws.error || "unreachable"})`;
+        return;
+      }
+      const dirtyN = Array.isArray(ws.dirty_files) ? ws.dirty_files.length : 0;
+      const dirtyLbl = dirtyN > 0 ? `${dirtyN} changed (${ws.dirty_files.slice(0, 3).join(", ")})` : "clean";
+      wsTxt.textContent = `${ws.branch || "HEAD"} @ ${ws.head_sha || "—"} · ${dirtyLbl} · ${ws.hermes_version || "hermes"}`;
+    };
+
+    function refreshVlmOverview() {
+      if (!currentAuthUser) return;
+      fetch("/api/vlm/overview", { credentials: "same-origin", cache: "no-store" })
+        .then(r => (r.ok ? r.json() : null))
+        .then(data => {
+          if (data) renderVlmOverview(data);
+        })
+        .catch(() => {});
+    }
+
+    const setVlmMode = (nextMode) => {
+      if (nextMode === "workspace" && !(currentAuthUser && currentAuthUser.can_present)) {
+        return;
+      }
+      vlmMode = nextMode === "workspace" ? "workspace" : "chat";
+      if ($("vlmModeChatBtn")) $("vlmModeChatBtn").classList.toggle("active", vlmMode === "chat");
+      if ($("vlmModeWorkspaceBtn")) $("vlmModeWorkspaceBtn").classList.toggle("active", vlmMode === "workspace");
+      if ($("vlmWorkspaceBar")) $("vlmWorkspaceBar").hidden = vlmMode !== "workspace";
+      if ($("vlmWsDiffPre") && vlmMode !== "workspace") $("vlmWsDiffPre").hidden = true;
+      if ($("vlmPromptInput")) {
+        $("vlmPromptInput").placeholder = vlmMode === "workspace"
+          ? "Ask Hermes Agent to inspect files, run tests, or make changes in Workspace #3 (Ctrl+Enter to send)..."
+          : "Ask VLM Gate a question (Ctrl+Enter to send)...";
+      }
+      if ($("vlmSendBtn") && !vlmPromptInFlight) {
+        $("vlmSendBtn").textContent = vlmMode === "workspace" ? "Run in Workspace (Hermes)" : "Send to VLM Gate";
+      }
+      if (latestVlmOverview && latestVlmOverview.workspace) {
+        updateVlmWorkspaceBar(latestVlmOverview.workspace);
+      }
+    };
+
+    const appendVlmTranscriptMsg = (role, text, metaItems, isError) => {
+      const box = $("vlmChatTranscript");
+      if (!box) return;
+      const emptyEl = $("vlmChatEmpty");
+      if (emptyEl) emptyEl.hidden = true;
+      const div = document.createElement("div");
+      div.className = `vlm-msg ${role}` + (isError ? " error" : "");
+      div.textContent = String(text || "");
+      if (Array.isArray(metaItems) && metaItems.length) {
+        const meta = document.createElement("div");
+        meta.className = "vlm-msg-meta";
+        metaItems.filter(Boolean).forEach(item => {
+          const sp = document.createElement("span");
+          sp.textContent = String(item);
+          meta.appendChild(sp);
+        });
+        div.appendChild(meta);
+      }
+      box.appendChild(div);
+      box.scrollTop = box.scrollHeight;
+    };
+
+    function resetVlmSessionUi() {
+      vlmChatHistory = [];
+      vlmWorkspaceSessionId = "";
+      latestVlmOverview = null;
+      const box = $("vlmChatTranscript");
+      if (box) {
+        box.textContent = "";
+        const em = document.createElement("div");
+        em.className = "live-empty";
+        em.id = "vlmChatEmpty";
+        em.textContent = "Send a prompt below to query the VLM Gate or run Hermes Agent in Workspace #3.";
+        box.appendChild(em);
+      }
+      if ($("vlmWsDiffPre")) {
+        $("vlmWsDiffPre").textContent = "";
+        $("vlmWsDiffPre").hidden = true;
+      }
+      if ($("vlmRunStateLbl")) $("vlmRunStateLbl").textContent = "idle";
+    }
+
+    if ($("vlmRefreshBtn")) $("vlmRefreshBtn").addEventListener("click", refreshVlmOverview);
+    if ($("vlmModeChatBtn")) $("vlmModeChatBtn").addEventListener("click", () => setVlmMode("chat"));
+    if ($("vlmModeWorkspaceBtn")) $("vlmModeWorkspaceBtn").addEventListener("click", () => setVlmMode("workspace"));
+    if ($("vlmClearChatBtn")) $("vlmClearChatBtn").addEventListener("click", resetVlmSessionUi);
+
+    document.querySelectorAll("[data-vlm-preset]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const raw = String(btn.dataset.vlmPreset || "");
+        const colon = raw.indexOf(":");
+        const targetMode = colon > 0 ? raw.slice(0, colon) : "chat";
+        const promptTxt = colon > 0 ? raw.slice(colon + 1) : raw;
+        if (targetMode === "workspace" && !(currentAuthUser && currentAuthUser.can_present)) {
+          appendVlmTranscriptMsg("assistant", "Hermes Workspace Agent mode requires OPERATOR or ADMIN sign-in.", [], true);
+          return;
+        }
+        setVlmMode(targetMode);
+        if ($("vlmPromptInput")) {
+          $("vlmPromptInput").value = promptTxt;
+          $("vlmPromptInput").focus();
+        }
+      });
+    });
+
+    if ($("vlmWsDiffBtn")) {
+      $("vlmWsDiffBtn").addEventListener("click", () => {
+        const pre = $("vlmWsDiffPre");
+        if (!pre) return;
+        if (!pre.hidden) { pre.hidden = true; return; }
+        fetch("/api/vlm/workspace/action", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: buildAuthHeaders(),
+          body: JSON.stringify({ action: "diff" })
+        })
+          .then(r => r.json().then(j => ({ ok: r.ok, body: j })))
+          .then(res => {
+            if (!res.ok) throw new Error(res.body.error || "Failed to load diff");
+            pre.textContent = res.body.diff || "(No uncommitted changes in Workspace #3.)";
+            pre.hidden = false;
+            if (res.body.workspace) updateVlmWorkspaceBar({ configured: true, ...res.body.workspace });
+          })
+          .catch(err => appendVlmTranscriptMsg("assistant", "Workspace diff failed: " + err.message, [], true));
+      });
+    }
+
+    if ($("vlmWsResetBtn")) {
+      $("vlmWsResetBtn").addEventListener("click", () => {
+        fetch("/api/vlm/workspace/action", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: buildAuthHeaders(),
+          body: JSON.stringify({ action: "reset" })
+        })
+          .then(r => r.json().then(j => ({ ok: r.ok, body: j })))
+          .then(res => {
+            if (!res.ok) throw new Error(res.body.error || "Reset failed");
+            if ($("vlmWsDiffPre")) $("vlmWsDiffPre").hidden = true;
+            if (res.body.workspace) updateVlmWorkspaceBar({ configured: true, ...res.body.workspace });
+            appendVlmTranscriptMsg("assistant", "Workspace #3 uncommitted edits reset cleanly to HEAD.", ["git checkout -- ."]);
+            refreshVlmOverview();
+          })
+          .catch(err => appendVlmTranscriptMsg("assistant", "Workspace reset failed: " + err.message, [], true));
+      });
+    }
+
+    const submitVlmPrompt = () => {
+      if (vlmPromptInFlight || !currentAuthUser) return;
+      const inp = $("vlmPromptInput");
+      if (!inp) return;
+      const text = inp.value.trim();
+      if (!text) return;
+      const model = ($("vlmModelSelect") && $("vlmModelSelect").value) || "auto";
+      const host = ($("vlmHostSelect") && $("vlmHostSelect").value) || "auto";
+
+      inp.value = "";
+      vlmPromptInFlight = true;
+      const sendBtn = $("vlmSendBtn");
+      const stateLbl = $("vlmRunStateLbl");
+      if (sendBtn) {
+        sendBtn.disabled = true;
+        sendBtn.textContent = vlmMode === "workspace" ? "Hermes running..." : "Querying VLM Gate...";
+      }
+      if (stateLbl) stateLbl.textContent = vlmMode === "workspace" ? "hermes agent active..." : "vlm-gate in flight...";
+
+      appendVlmTranscriptMsg(
+        "user",
+        text,
+        [vlmMode === "workspace" ? "mode: hermes-workspace-3" : `mode: vlm-gate (${host})`, `model: ${model}`],
+        false
+      );
+
+      let payload;
+      if (vlmMode === "workspace") {
+        payload = { mode: "workspace", model, prompt: text, session_id: vlmWorkspaceSessionId };
+      } else {
+        vlmChatHistory.push({ role: "user", content: text });
+        payload = { mode: "chat", model, host, messages: vlmChatHistory.slice(-24) };
+      }
+
+      // Poll overview faster while request is running so live GPU CONSUMING animation updates
+      const fastPoll = setInterval(refreshVlmOverview, 1500);
+      setTimeout(refreshVlmOverview, 350);
+
+      fetch("/api/vlm/prompt", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: buildAuthHeaders(),
+        body: JSON.stringify(payload)
+      })
+        .then(r => r.json().then(j => ({ ok: r.ok, status: r.status, body: j })))
+        .then(res => {
+          if (!res.ok) throw new Error(res.body.error || `HTTP ${res.status}`);
+          const b = res.body;
+          if (b.mode === "workspace") {
+            if (b.session_id) vlmWorkspaceSessionId = b.session_id;
+            const ws = b.workspace || {};
+            const dirtyCnt = Array.isArray(ws.dirty_files) ? ws.dirty_files.length : 0;
+            appendVlmTranscriptMsg(
+              "assistant",
+              b.reply,
+              [
+                "Hermes Agent · Workspace #3",
+                ws.branch ? `${ws.branch}@${ws.head_sha || ""}` : "",
+                dirtyCnt > 0 ? `${dirtyCnt} file(s) modified` : "working tree clean",
+                b.duration_ms != null ? `${(b.duration_ms / 1000).toFixed(1)}s` : "",
+                b.session_id ? `session: ${b.session_id}` : "",
+              ],
+              false
+            );
+            updateVlmWorkspaceBar({ configured: true, ...ws });
+          } else {
+            vlmChatHistory.push({ role: "assistant", content: b.reply || "" });
+            const gm = b.gate_meta || {};
+            const us = b.usage || {};
+            appendVlmTranscriptMsg(
+              "assistant",
+              b.reply,
+              [
+                gm.host ? `node: ${gm.host}` : "",
+                gm.resident ? `resident: ${gm.resident}` : "",
+                gm.lane ? `lane: ${gm.lane}` : "",
+                gm.gen_tok_s != null ? `${Number(gm.gen_tok_s).toFixed(1)} tok/s` : "",
+                us.total_tokens ? `${us.total_tokens} tok` : "",
+                b.duration_ms != null ? `${(b.duration_ms / 1000).toFixed(2)}s` : "",
+              ],
+              false
+            );
+          }
+        })
+        .catch(err => {
+          if (vlmMode === "chat" && vlmChatHistory.length && vlmChatHistory[vlmChatHistory.length - 1].role === "user") {
+            vlmChatHistory.pop();
+          }
+          appendVlmTranscriptMsg("assistant", "Error: " + err.message, [], true);
+        })
+        .finally(() => {
+          clearInterval(fastPoll);
+          vlmPromptInFlight = false;
+          if (sendBtn) {
+            sendBtn.disabled = false;
+            sendBtn.textContent = vlmMode === "workspace" ? "Run in Workspace (Hermes)" : "Send to VLM Gate";
+          }
+          if (stateLbl) stateLbl.textContent = "idle";
+          refreshVlmOverview();
+        });
+    };
+
+    if ($("vlmPromptForm")) {
+      $("vlmPromptForm").addEventListener("submit", ev => {
+        ev.preventDefault();
+        submitVlmPrompt();
+      });
+    }
+    if ($("vlmPromptInput")) {
+      $("vlmPromptInput").addEventListener("keydown", ev => {
+        if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) {
+          ev.preventDefault();
+          submitVlmPrompt();
+        }
+      });
+    }
+    window.addEventListener("resize", () => {
+      const p = $("panel-vlm");
+      if (p && p.classList.contains("active")) drawVlmFlowSvg();
+    });
+    setInterval(() => {
+      const p = $("panel-vlm");
+      if (currentAuthUser && p && p.classList.contains("active") && !document.hidden && !vlmPromptInFlight) {
+        refreshVlmOverview();
+      }
+    }, 5000);
+
     // Visibility, theme, resize, print hooks
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden && liveTabActive) scheduleRender();
@@ -3579,6 +4455,8 @@ def render_live_js() -> str:
       scheduleRender();
     } else if (liveEnabled && tabName === "tasks" && $("tasksRefreshBtn")) {
       $("tasksRefreshBtn").click();
+    } else if (liveEnabled && tabName === "vlm" && $("vlmRefreshBtn")) {
+      $("vlmRefreshBtn").click();
     }
   };
 

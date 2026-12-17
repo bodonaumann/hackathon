@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
-# azure-hackathon-setup.sh — Provision a clean Azure account for the hackathon:
-#   1. init-key     : (Admin login) Create RG + scoped Service Principal API key + SSH key + LLM bearer key.
-#   2. provision    : (SP API key ONLY) Provision VNet, H100 GPU VM(s) running vLLM, Central Workspace VM
-#                     (central repo + Hermes CLI + H100 nginx pool), optional Web VM serving the dashboard,
-#                     and Windows team handoff bundle.
-#   3. all          : Run init-key then provision end-to-end.
-#   4. scale-h100   : (SP API key) Add H100 GPU VM(s) and refresh the Workspace VM nginx upstream pool.
-#   5. web          : (SP API key) Provision/update only the page-serving Web VM.
-#   6. verify-local : Prove workspace + Hermes CLI + model endpoint + web dashboard stack on this repo machine.
-#   7. teardown     : (SP API key) Delete the hackathon Resource Group and all Azure VMs/disks/IPs.
+# azure-hackathon-setup.sh - Provision a clean Azure account for the hackathon:
+#   1. init-key            : (Admin login) Create RG + scoped Service Principal API key + SSH key + VLM gate & workspace agent keys.
+#   2. bootstrap-workspace : (SP API key ONLY) Create VNet, NSGs, and 3 Workspace VMs (2 team/operator workspaces + 1 dedicated
+#                            Hermes Agent workspace), each with the GitHub repo + Hermes CLI configured for vlm-gate.
+#   3. provision           : (SP API key ONLY) One-shot provision of VNet, VLM GPU VM(s) behind vlm-gate, 3 Workspace VMs,
+#                            optional 3 Demo VMs serving the dashboard, and Windows team handoff bundle.
+#   4. all                 : Run init-key then provision end-to-end.
+#   5. scale-h100          : (SP API key) Add VLM H100 GPU VM(s) and refresh Workspace-1 nginx vlm-gate pool.
+#   6. demo / web          : (SP API key) Provision/update the 3 page-serving Demo VMs.
+#   7. verify-local        : Prove workspace + Hermes CLI -> vlm-gate + standalone Compose + live dashboard on this machine.
+#   8. teardown            : (SP API key) Delete the hackathon Resource Group and all Azure VMs/disks/IPs.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -23,13 +24,16 @@ ADMIN_USER="${ADMIN_USER:-hackathon}"
 REPO_URL="${REPO_URL:-https://github.com/bodonaumann/hackathon.git}"
 REPO_BRANCH="${REPO_BRANCH:-main}"
 
-WORKSPACE_SKU="${WORKSPACE_SKU:-Standard_D4s_v6}"
+# Quota-aware defaults: 3x D2s_v6 (6/10 Dsv6 vCPUs) + 3x D2ds_v6 (6/10 Ddsv6 vCPUs) + 1x NCC40ads_H100_v5 (40/40 NCCads vCPUs)
+WORKSPACE_SKU="${WORKSPACE_SKU:-Standard_D2s_v6}"
+WORKSPACE_COUNT="${WORKSPACE_COUNT:-3}"
 H100_SKU="${H100_SKU:-Standard_NCC40ads_H100_v5}"
 H100_COUNT="${H100_COUNT:-1}"
 H100_SPOT="${H100_SPOT:-false}"
-WEB_SKU="${WEB_SKU:-Standard_D2s_v6}"
-WITH_WEB="${WITH_WEB:-false}"
-WEB_DOMAIN="${WEB_DOMAIN:-}"
+DEMO_SKU="${DEMO_SKU:-${WEB_SKU:-Standard_D2ds_v6}}"
+DEMO_COUNT="${DEMO_COUNT:-3}"
+WITH_DEMO="${WITH_DEMO:-${WITH_WEB:-false}}"
+DEMO_DOMAINS="${DEMO_DOMAINS:-${WEB_DOMAIN:-}}"
 MODEL_DOMAIN="${MODEL_DOMAIN:-}"
 
 MODEL_ID="${MODEL_ID:-Qwen/Qwen3-32B-FP8}"
@@ -41,6 +45,10 @@ ALLOWED_CIDR="${ALLOWED_CIDR:-}"
 VM_IMAGE="${VM_IMAGE:-Canonical:ubuntu-24_04-lts:server:latest}"
 VNET_NAME="${VNET_NAME:-vnet-hackathon}"
 SUBNET_NAME="${SUBNET_NAME:-snet-main}"
+
+VLM_GATE_PORT=8787
+VLM_RAW_GATE_PORT=11435
+WORKSPACE_AGENT_PORT=8790
 
 DRY_RUN="false"
 LOCAL_MODEL_API="${LOCAL_MODEL_API:-http://172.16.62.253:8787/api/vlm/v1}"
@@ -65,40 +73,42 @@ usage() {
 Usage: scripts/azure-hackathon-setup.sh <command> [options]
 
 Commands:
-  init-key            Create RG, scoped Service Principal (API key), SSH key, and LLM bearer key (uses admin az login).
-  bootstrap-workspace Recommended: use SP API key to create VNet, NSGs, and ONLY the Central Workspace VM (with az CLI,
-                      Hermes CLI, /srv/hackathon, and scoped SP creds copied over SSH) as the operator base.
-  provision           One-shot fallback: create VNet, H100 VM(s), Workspace VM, optional Web VM, and team bundle from laptop.
+  init-key            Create RG, scoped Service Principal (API key), SSH key, VLM gate key, and workspace agent key.
+  bootstrap-workspace Recommended: use SP API key to create VNet, NSGs, and 3 Workspace VMs (2 operator/team workspaces +
+                      1 dedicated Hermes Agent workspace), each with /srv/hackathon + Hermes CLI wired to vlm-gate.
+  provision           One-shot fallback: create VNet, VLM H100 VM(s), 3 Workspace VMs, optional 3 Demo VMs, and team bundle.
   all                 Run init-key followed by provision.
-  scale-h100          Ensure --h100-count H100 VMs exist and refresh Workspace VM nginx pool (uses SP API key).
-  web                 Provision only the page-serving Web VM (uses SP API key).
-  verify-local        Prove workspace, Hermes CLI -> model endpoint, standalone Compose, and live page on this machine.
+  scale-h100          Ensure --h100-count VLM H100 VMs exist and refresh Workspace-1 nginx vlm-gate pool.
+  demo (or web)       Provision only the 3 page-serving Demo VMs (uses SP API key).
+  verify-local        Prove workspace, Hermes CLI -> vlm-gate endpoint, standalone Compose, and live page on this machine.
   teardown            Delete the Resource Group and all Azure resources (uses SP API key).
 
 Options:
   --state-dir PATH       Local secret/state dir outside git (default: ~/.config/hackathon/azure-cloud)
   --rg NAME              Azure Resource Group (default: rg-hackathon)
-  --location REGION      Azure region (default: eastus2; also check centralus, swedencentral, westeurope for quota)
+  --location REGION      Azure region (default: eastus2; also check centralus, swedencentral, westeurope)
   --sp-name NAME         Service Principal display name (default: sp-hackathon-ops)
   --admin-user USER      Linux VM admin username (default: hackathon)
   --repo-url URL         Central git repo URL (default: https://github.com/bodonaumann/hackathon.git)
   --repo-branch BRANCH   Git branch to check out on VMs (default: main)
-  --workspace-sku SKU    Workspace VM SKU (default: Standard_D4s_v6)
-  --h100-sku SKU         H100 VM SKU (default: Standard_NCC40ads_H100_v5; non-confidential: Standard_NC40ads_H100_v5)
-  --h100-count N         Number of H100 VMs to spin up (default: 1)
-  --spot                 Use Azure Spot priority for H100 VMs (cheaper, preemptible)
-  --model ID             HuggingFace model ID for vLLM (default: Qwen/Qwen3-32B-FP8)
+  --workspace-sku SKU    Workspace VM SKU (default: Standard_D2s_v6)
+  --workspace-count N    Number of Workspace VMs (default: 3; #1=#2 team/operator, #3 dashboard Hermes Agent runner)
+  --h100-sku SKU         VLM GPU VM SKU (default: Standard_NCC40ads_H100_v5; non-confidential: Standard_NC40ads_H100_v5)
+  --h100-count N         Number of VLM H100 VMs to spin up (default: 1)
+  --spot                 Use Azure Spot priority for H100 VMs
+  --model ID             HuggingFace model ID for vLLM + vlm-gate (default: Qwen/Qwen3-32B-FP8)
   --vllm-image IMAGE     vLLM container image (default: vllm/vllm-openai:latest)
   --max-model-len N      vLLM --max-model-len (default: 32768)
   --hf-token TOKEN       Optional HuggingFace token for gated models
-  --with-web             Also provision the dedicated page-serving Web VM
-  --web-sku SKU          Web VM SKU (default: Standard_D2s_v6)
-  --web-domain HOST      Public DNS domain for automatic Caddy HTTPS on Web VM (optional)
-  --model-domain HOST    Optional DNS domain for direct HTTPS model gateway on Workspace VM
+  --with-demo            Also provision the 3 dedicated page-serving Demo VMs (alias: --with-web)
+  --demo-sku SKU         Demo VM SKU (default: Standard_D2ds_v6; alias: --web-sku)
+  --demo-count N         Number of Demo VMs (default: 3)
+  --demo-domains CSV     Comma-separated public DNS domains for Demo VMs 1..N (alias: --web-domain)
+  --model-domain HOST    Optional DNS domain for direct HTTPS vlm-gate gateway on Workspace-1 VM
   --allowed-cidr CIDR    CIDR allowed for SSH (default: auto-detect caller public IP /32)
-  --model-api URL        (verify-local) OpenAI-compatible base URL (default: http://172.16.62.253:8787/api/vlm/v1)
+  --model-api URL        (verify-local) OpenAI-compatible vlm-gate URL (default: http://172.16.62.253:8787/api/vlm/v1)
   --web-url URL          (verify-local) Live dashboard URL to probe (default: https://hackathon.naumann.cloud)
-  --dry-run              Print planned commands & validate generated configs without calling mutating Azure ops
+  --dry-run              Print planned commands & validate generated configs without mutating Azure
   -h, --help             Show this help
 EOF
 }
@@ -182,10 +192,7 @@ az_cmd() {
     printf '[dry-run] az' >&2
     local a
     for a in "$@"; do
-      case "$a" in
-        *AZURE_CLIENT_SECRET*|*-p) printf ' %q' "$a" >&2 ;;
-        *) printf ' %q' "$a" >&2 ;;
-      esac
+      printf ' %q' "$a" >&2
     done
     printf '\n' >&2
     return 0
@@ -195,7 +202,7 @@ az_cmd() {
 
 load_env_file() {
   local env_file="$STATE_DIR/azure.env"
-  [ -f "$env_file" ] || die "Missing $env_file — run 'init-key' first."
+  [ -f "$env_file" ] || die "Missing $env_file - run 'init-key' first."
   # shellcheck disable=SC1090
   set -a && source "$env_file" && set +a
   [ -n "${AZURE_TENANT_ID:-}" ] || die "AZURE_TENANT_ID missing in $env_file"
@@ -204,10 +211,13 @@ load_env_file() {
   [ -n "${AZURE_CLIENT_SECRET:-}" ] || die "AZURE_CLIENT_SECRET missing in $env_file"
   [ -n "${HACKATHON_LLM_API_KEY:-}" ] || die "HACKATHON_LLM_API_KEY missing in $env_file"
   [ -n "${SSH_KEY_PATH:-}" ] || die "SSH_KEY_PATH missing in $env_file"
+  if [ -z "${WORKSPACE_AGENT_TOKEN:-}" ]; then
+    WORKSPACE_AGENT_TOKEN="wsa-$(python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest()[:40])' "$HACKATHON_LLM_API_KEY")"
+    export WORKSPACE_AGENT_TOKEN
+  fi
 }
 
 sp_login() {
-  # Isolate Service Principal credentials so we prove provisioning never relies on the admin az session.
   local cfg_dir
   cfg_dir="$(make_tmp_dir)"
   export AZURE_CONFIG_DIR="$cfg_dir"
@@ -226,6 +236,26 @@ sp_login() {
   log "Authenticated to Azure strictly via Service Principal ($AZURE_CLIENT_ID) in isolated AZURE_CONFIG_DIR."
 }
 
+demo_domain_for_index() {
+  # Args: 1-based demo VM index
+  local idx="$1"
+  if [ -z "$DEMO_DOMAINS" ]; then
+    printf ''
+    return
+  fi
+  python3 - "$DEMO_DOMAINS" "$idx" <<'PY'
+import sys
+parts = [p.strip() for p in sys.argv[1].split(",") if p.strip()]
+idx = int(sys.argv[2]) - 1
+if 0 <= idx < len(parts):
+    print(parts[idx])
+elif len(parts) == 1 and idx == 0:
+    print(parts[0])
+else:
+    print("")
+PY
+}
+
 render_hermes_config() {
   local api_url="$1"
   local model_id="$2"
@@ -233,10 +263,10 @@ render_hermes_config() {
   cat <<EOF
 model:
   default: ${model_id}
-  provider: h100-cluster
+  provider: vlm-gate
 providers:
-  h100-cluster:
-    name: Hackathon H100 vLLM Cluster
+  vlm-gate:
+    name: Hackathon VLM Gate Cluster
     api: ${api_url}
     key_env: ${key_env}
     default_model: ${model_id}
@@ -255,39 +285,39 @@ EOF
 }
 
 render_nginx_upstream() {
-  # Args: 0 or more H100 private IPs
+  # Args: 0 or more VLM machine private IPs (each serving vlm-gate node-bridge on :8787)
   if [ "$#" -eq 0 ]; then
-    cat <<'EOF'
+    cat <<EOF
 server {
-    listen 127.0.0.1:8000;
+    listen 0.0.0.0:${VLM_GATE_PORT};
     server_name _;
 
     location / {
         default_type application/json;
-        return 503 '{"error":"no H100 VMs provisioned yet - run scripts/operator.sh h100-up"}\n';
+        return 503 '{"error":"no VLM machines provisioned yet - run scripts/operator.sh h100-up"}\n';
     }
 }
 EOF
     return
   fi
   local ip
-  printf 'upstream hackathon_vllm_pool {\n'
+  printf 'upstream hackathon_vlm_gate_pool {\n'
   printf '    least_conn;\n'
   for ip in "$@"; do
-    printf '    server %s:8000 max_fails=2 fail_timeout=15s;\n' "$ip"
+    printf '    server %s:%d max_fails=2 fail_timeout=15s;\n' "$ip" "$VLM_GATE_PORT"
   done
   printf '}\n\n'
-  cat <<'EOF'
+  cat <<EOF
 server {
-    listen 127.0.0.1:8000;
+    listen 0.0.0.0:${VLM_GATE_PORT};
     server_name _;
     client_max_body_size 32m;
 
     location / {
-        proxy_pass http://hackathon_vllm_pool;
+        proxy_pass http://hackathon_vlm_gate_pool;
         proxy_http_version 1.1;
         proxy_set_header Connection "";
-        proxy_set_header Host $host;
+        proxy_set_header Host \$host;
         proxy_buffering off;
         proxy_read_timeout 600s;
         proxy_next_upstream error timeout http_502 http_503 http_504;
@@ -298,12 +328,13 @@ EOF
 
 render_h100_cloud_init() {
   local out_file="$1"
+  local vm_label="${2:-vm-hackathon-h100-1}"
   cat >"$out_file" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 
-# Install NVIDIA open server driver + Docker + NVIDIA Container Toolkit
+# Install NVIDIA open server driver + Docker + NVIDIA Container Toolkit + git/python3
 if ! command -v nvidia-smi >/dev/null 2>&1; then
   KVER="\$(uname -r)"
   apt-get update -qq
@@ -312,7 +343,7 @@ if ! command -v nvidia-smi >/dev/null 2>&1; then
     MOD_PKG="\$(apt-cache search "^linux-modules-nvidia-[0-9]+-server-open-\${KVER}\$" | awk '{print \$1}' | sort -V | tail -n1)"
   fi
   VER="\$(echo "\$MOD_PKG" | sed -E 's/^linux-modules-nvidia-([0-9]+)-server-open-.*/\\1/')"
-  apt-get install -y -qq curl gnupg ca-certificates docker.io "\$MOD_PKG" "nvidia-utils-\${VER}-server" "libnvidia-compute-\${VER}-server"
+  apt-get install -y -qq git curl gnupg ca-certificates python3 python3-venv docker.io "\$MOD_PKG" "nvidia-utils-\${VER}-server" "libnvidia-compute-\${VER}-server"
   curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey | gpg --dearmor -o /usr/share/keyrings/nvidia-container-toolkit.gpg
   curl -fsSL https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list \
     | sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit.gpg] https://#g' \
@@ -322,32 +353,103 @@ if ! command -v nvidia-smi >/dev/null 2>&1; then
   systemctl enable --now docker
   modprobe nvidia || true
   modprobe nvidia_uvm || true
+else
+  apt-get update -qq
+  apt-get install -y -qq git curl ca-certificates python3 python3-venv
 fi
 
+# Clone hackathon repo so scripts/vlm_gate.py and hackathon.server.vlm_gate node-bridge are available
+mkdir -p /srv/hackathon /etc/hackathon
+chown -R '${ADMIN_USER}:${ADMIN_USER}' /srv/hackathon
+su - '${ADMIN_USER}' -c '
+  set -euo pipefail
+  curl -LsSf https://astral.sh/uv/install.sh | sh
+  export PATH="\$HOME/.local/bin:\$PATH"
+  if [ ! -d /srv/hackathon/.git ]; then
+    git clone --branch "${REPO_BRANCH}" "${REPO_URL}" /srv/hackathon
+  fi
+  cd /srv/hackathon && uv sync
+'
+
+# Run vLLM strictly on loopback 127.0.0.1:8000 (all VNet traffic enters via vlm-gate)
 mkdir -p /var/cache/hackathon-hf
 docker rm -f hackathon-vllm >/dev/null 2>&1 || true
 docker run -d --name hackathon-vllm --restart unless-stopped \
   --shm-size=16g --gpus all \
-  -p 0.0.0.0:8000:8000 \
+  -p 127.0.0.1:8000:8000 \
   -v /var/cache/hackathon-hf:/root/.cache/huggingface \
   -e HUGGING_FACE_HUB_TOKEN='${HF_TOKEN}' \
   '${VLLM_IMAGE}' \
-  --host 0.0.0.0 --port 8000 \
+  --host 127.0.0.1 --port 8000 \
   --model '${MODEL_ID}' \
   --api-key '${HACKATHON_LLM_API_KEY}' \
   --trust-remote-code \
   --gpu-memory-utilization 0.92 \
   --max-model-len '${MAX_MODEL_LEN}'
+
+umask 077
+cat >/etc/hackathon/vlm-gate.env <<'VLM_ENV_EOF'
+VLM_GATE_TOKEN=${HACKATHON_LLM_API_KEY}
+HACKATHON_LLM_API_KEY=${HACKATHON_LLM_API_KEY}
+VLM_ENV_EOF
+chown '${ADMIN_USER}:${ADMIN_USER}' /etc/hackathon/vlm-gate.env
+chmod 600 /etc/hackathon/vlm-gate.env
+
+cat >/etc/systemd/system/hackathon-vlm-gate.service <<'UNIT_GATE_EOF'
+[Unit]
+Description=Hackathon VLM Priority Gate (scripts/vlm_gate.py)
+After=network-online.target docker.service
+
+[Service]
+User=${ADMIN_USER}
+EnvironmentFile=/etc/hackathon/vlm-gate.env
+ExecStart=/usr/bin/python3 -I /srv/hackathon/scripts/vlm_gate.py --listen-host 0.0.0.0 --listen-port ${VLM_RAW_GATE_PORT} --llama-upstream-host 127.0.0.1 --llama-upstream-port 8000 --rung-timeout 90
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+UNIT_GATE_EOF
+
+cat >/etc/systemd/system/hackathon-vlm-bridge.service <<'UNIT_BRIDGE_EOF'
+[Unit]
+Description=Hackathon VLM Gate Telemetry & OpenAI /api/vlm/* Bridge
+After=hackathon-vlm-gate.service
+
+[Service]
+User=${ADMIN_USER}
+WorkingDirectory=/srv/hackathon
+EnvironmentFile=/etc/hackathon/vlm-gate.env
+ExecStart=/home/${ADMIN_USER}/.local/bin/uv run python -m hackathon.server.vlm_gate node-bridge --host 0.0.0.0 --port ${VLM_GATE_PORT} --gate-url http://127.0.0.1:${VLM_RAW_GATE_PORT} --upstream-url http://127.0.0.1:8000 --node-name ${vm_label} --gpu-label H100-80GB --model ${MODEL_ID}
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+UNIT_BRIDGE_EOF
+
+sed -i "s|\${ADMIN_USER}|${ADMIN_USER}|g; s|\${VLM_RAW_GATE_PORT}|${VLM_RAW_GATE_PORT}|g; s|\${VLM_GATE_PORT}|${VLM_GATE_PORT}|g; s|\${vm_label}|${vm_label}|g; s|\${MODEL_ID}|${MODEL_ID}|g" \
+  /etc/systemd/system/hackathon-vlm-gate.service /etc/systemd/system/hackathon-vlm-bridge.service
+systemctl daemon-reload
+systemctl enable --now hackathon-vlm-gate.service hackathon-vlm-bridge.service
 EOF
 }
 
 render_workspace_cloud_init() {
   local out_file="$1"
-  shift
+  local ws_idx="$2"
+  local ws1_priv_ip="$3"
+  local enable_agent_service="$4"
+  shift 4
   local h100_ips=("$@")
+
+  local gate_api_url="http://127.0.0.1:${VLM_GATE_PORT}/api/vlm/v1"
+  if [ "$ws_idx" != "1" ] && [ -n "$ws1_priv_ip" ]; then
+    gate_api_url="http://${ws1_priv_ip}:${VLM_GATE_PORT}/api/vlm/v1"
+  fi
   local nginx_conf hermes_cfg
   nginx_conf="$(render_nginx_upstream ${h100_ips[@]+"${h100_ips[@]}"})"
-  hermes_cfg="$(render_hermes_config "http://127.0.0.1:8000/v1" "$MODEL_ID" "HACKATHON_LLM_API_KEY")"
+  hermes_cfg="$(render_hermes_config "$gate_api_url" "$MODEL_ID" "HACKATHON_LLM_API_KEY")"
 
   cat >"$out_file" <<EOF
 #!/usr/bin/env bash
@@ -355,14 +457,19 @@ set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 
 apt-get update -qq
-apt-get install -y -qq git curl jq ca-certificates nginx tmux python3 python3-venv
+apt-get install -y -qq git curl jq ca-certificates tmux python3 python3-venv
+EOF
 
-# Install Azure CLI so scripts/operator.sh can manage H100 & Web VMs directly from Workspace VM
+  if [ "$ws_idx" = "1" ]; then
+    cat >>"$out_file" <<EOF
+apt-get install -y -qq nginx
+
+# Install Azure CLI on primary Workspace-1 VM so scripts/operator.sh manages the fleet
 if ! command -v az >/dev/null 2>&1; then
   curl -sL https://aka.ms/InstallAzureCLIDeb | bash
 fi
 
-# Configure nginx round-robin proxy to Azure H100 private VNet pool
+# Configure nginx VLM Gate load-balancing proxy across VLM GPU nodes on private VNet
 rm -f /etc/nginx/sites-enabled/default
 cat >/etc/nginx/conf.d/hackathon-vllm.conf <<'NGINX_EOF'
 ${nginx_conf}
@@ -377,7 +484,6 @@ nginx -t
 systemctl enable --now nginx
 systemctl reload nginx
 
-# Optional HTTPS gateway for direct Windows laptop connections without SSH tunnel
 if [ -n '${MODEL_DOMAIN}' ]; then
   apt-get install -y -qq debian-keyring debian-archive-keyring apt-transport-https
   curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
@@ -385,7 +491,7 @@ if [ -n '${MODEL_DOMAIN}' ]; then
   apt-get update -qq && apt-get install -y -qq caddy
   cat >/etc/caddy/Caddyfile <<CADDY_EOF
 ${MODEL_DOMAIN} {
-    reverse_proxy 127.0.0.1:8000 {
+    reverse_proxy 127.0.0.1:${VLM_GATE_PORT} {
         flush_interval -1
     }
 }
@@ -393,9 +499,13 @@ CADDY_EOF
   systemctl enable --now caddy
   systemctl reload caddy
 fi
+EOF
+  fi
 
-# Provision central workspace repo
-mkdir -p /srv/hackathon
+  cat >>"$out_file" <<EOF
+
+# Provision GitHub repository + Hermes CLI wired to VLM Gate on every Workspace VM
+mkdir -p /srv/hackathon /etc/hackathon
 chown -R '${ADMIN_USER}:${ADMIN_USER}' /srv/hackathon
 su - '${ADMIN_USER}' -c '
   set -euo pipefail
@@ -408,7 +518,6 @@ su - '${ADMIN_USER}' -c '
   uv tool install --python 3.12 hermes-agent
 '
 
-# Pre-configure Hermes CLI for the central workspace user
 install -d -m 700 -o '${ADMIN_USER}' -g '${ADMIN_USER}' "/home/${ADMIN_USER}/.hermes"
 cat >"/home/${ADMIN_USER}/.hermes/config.yaml" <<'HERMES_EOF'
 ${hermes_cfg}
@@ -419,11 +528,55 @@ ENV_EOF
 chown '${ADMIN_USER}:${ADMIN_USER}' "/home/${ADMIN_USER}/.hermes/config.yaml" "/home/${ADMIN_USER}/.hermes/.env"
 chmod 600 "/home/${ADMIN_USER}/.hermes/config.yaml" "/home/${ADMIN_USER}/.hermes/.env"
 EOF
+
+  if [ "$enable_agent_service" = "true" ]; then
+    cat >>"$out_file" <<EOF
+
+# Dedicated 3rd Workspace Machine: run authenticated Hermes Workspace Agent service for Demo VMs
+umask 077
+cat >/etc/hackathon/workspace-agent.env <<'WSA_ENV_EOF'
+WORKSPACE_AGENT_TOKEN=${WORKSPACE_AGENT_TOKEN}
+HACKATHON_LLM_API_KEY=${HACKATHON_LLM_API_KEY}
+VLM_API_BASE=${gate_api_url}
+HERMES_HOME=/home/${ADMIN_USER}/.hermes
+WSA_ENV_EOF
+chown '${ADMIN_USER}:${ADMIN_USER}' /etc/hackathon/workspace-agent.env
+chmod 600 /etc/hackathon/workspace-agent.env
+
+cat >/etc/systemd/system/hackathon-workspace-agent.service <<UNIT_WSA_EOF
+[Unit]
+Description=Hackathon Hermes Workspace Agent Service (Workspace ${ws_idx})
+After=network-online.target
+
+[Service]
+User=${ADMIN_USER}
+WorkingDirectory=/srv/hackathon
+EnvironmentFile=/etc/hackathon/workspace-agent.env
+Environment=PATH=/home/${ADMIN_USER}/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/home/${ADMIN_USER}/.local/bin/uv run python -m hackathon.server.vlm_gate workspace-agent --workspace /srv/hackathon --host 0.0.0.0 --port ${WORKSPACE_AGENT_PORT} --provider vlm-gate --model ${MODEL_ID}
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+UNIT_WSA_EOF
+systemctl daemon-reload
+systemctl enable --now hackathon-workspace-agent.service
+EOF
+  fi
 }
 
-render_web_cloud_init() {
+render_demo_cloud_init() {
   local out_file="$1"
-  local site_addr="${WEB_DOMAIN:-:80}"
+  local domain="$2"
+  local ws1_priv_ip="${3:-}"
+  local ws3_priv_ip="${4:-}"
+  local site_addr="${domain:-:80}"
+  local vlm_upstream=""
+  local wsa_upstream=""
+  [ -n "$ws1_priv_ip" ] && vlm_upstream="http://${ws1_priv_ip}:${VLM_GATE_PORT}"
+  [ -n "$ws3_priv_ip" ] && wsa_upstream="http://${ws3_priv_ip}:${WORKSPACE_AGENT_PORT}"
+
   cat >"$out_file" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
@@ -455,10 +608,15 @@ FLOWABLE_PASSWORD=\$(python3 -c 'import secrets; print(secrets.token_hex(24))')
 INGEST_TOKEN=\$(python3 -c 'import secrets; print(secrets.token_hex(24))')
 INTERNAL_BPMN_TOKEN=\$(python3 -c 'import secrets; print(secrets.token_hex(24))')
 ADMIN_TOKEN=\$(python3 -c 'import secrets; print(secrets.token_hex(24))')
+INSPECTOR_DEV_PASSWORD=\$(python3 -c 'import secrets; print(secrets.token_hex(16))')
 DEMO_GENERATOR_ENABLED=true
 WEB_SITE_ADDRESS=${site_addr}
+VLM_UPSTREAM_URL=${vlm_upstream}
+VLM_API_KEY=${HACKATHON_LLM_API_KEY}
+WORKSPACE_AGENT_URL=${wsa_upstream}
+WORKSPACE_AGENT_TOKEN=${WORKSPACE_AGENT_TOKEN:-}
 ENV_EOF
-  chown "${ADMIN_USER}:${ADMIN_USER}" /etc/hackathon/demo.env
+  chown '${ADMIN_USER}:${ADMIN_USER}' /etc/hackathon/demo.env
   chmod 600 /etc/hackathon/demo.env
 fi
 
@@ -485,7 +643,7 @@ EOF
 
 ensure_network() {
   local cidr="$1"
-  log "Ensuring VNet ($VNET_NAME) and tight NSGs (SSH allowed from $cidr; vLLM :8000 VNet-only)..."
+  log "Ensuring VNet ($VNET_NAME) and tight NSGs (SSH allowed from $cidr; VLM gate & workspace agent VNet-only)..."
   az_cmd network vnet create \
     --resource-group "$AZURE_RESOURCE_GROUP" \
     --name "$VNET_NAME" \
@@ -509,6 +667,12 @@ ensure_network() {
       --name allow-https-gateway --priority 110 --direction Inbound --access Allow --protocol Tcp \
       --source-address-prefixes Internet --destination-port-ranges 80 443 --output none
   fi
+  az_cmd network nsg rule create --resource-group "$AZURE_RESOURCE_GROUP" --nsg-name nsg-workspace \
+    --name allow-vlm-agent-vnet --priority 120 --direction Inbound --access Allow --protocol Tcp \
+    --source-address-prefixes VirtualNetwork --destination-port-ranges "$VLM_GATE_PORT" "$WORKSPACE_AGENT_PORT" --output none
+  az_cmd network nsg rule create --resource-group "$AZURE_RESOURCE_GROUP" --nsg-name nsg-workspace \
+    --name deny-vlm-agent-internet --priority 200 --direction Inbound --access Deny --protocol Tcp \
+    --source-address-prefixes Internet --destination-port-ranges "$VLM_GATE_PORT" "$WORKSPACE_AGENT_PORT" --output none
 
   az_cmd network nsg create --resource-group "$AZURE_RESOURCE_GROUP" --name nsg-h100 --location "$AZURE_LOCATION" --output none
   az_cmd network nsg rule create --resource-group "$AZURE_RESOURCE_GROUP" --nsg-name nsg-h100 \
@@ -520,11 +684,11 @@ ensure_network() {
       --source-address-prefixes "$cidr" --destination-port-ranges 22 --output none
   fi
   az_cmd network nsg rule create --resource-group "$AZURE_RESOURCE_GROUP" --nsg-name nsg-h100 \
-    --name allow-vllm-vnet --priority 110 --direction Inbound --access Allow --protocol Tcp \
-    --source-address-prefixes VirtualNetwork --destination-port-ranges 8000 --output none
+    --name allow-vlm-vnet --priority 110 --direction Inbound --access Allow --protocol Tcp \
+    --source-address-prefixes VirtualNetwork --destination-port-ranges "$VLM_GATE_PORT" "$VLM_RAW_GATE_PORT" --output none
   az_cmd network nsg rule create --resource-group "$AZURE_RESOURCE_GROUP" --nsg-name nsg-h100 \
     --name deny-vllm-internet --priority 200 --direction Inbound --access Deny --protocol Tcp \
-    --source-address-prefixes Internet --destination-port-ranges 8000 --output none
+    --source-address-prefixes Internet --destination-port-ranges 8000 "$VLM_GATE_PORT" "$VLM_RAW_GATE_PORT" --output none
 }
 
 ensure_web_nsg() {
@@ -548,7 +712,7 @@ create_h100_vm() {
   local vm_name="vm-hackathon-h100-${idx}"
   local ci_file
   ci_file="$(make_tmp_file)"
-  render_h100_cloud_init "$ci_file"
+  render_h100_cloud_init "$ci_file" "$vm_name"
 
   local vm_img="$VM_IMAGE"
   local extra_args=()
@@ -562,7 +726,7 @@ create_h100_vm() {
     fi
   fi
 
-  log "Creating H100 GPU VM $vm_name ($H100_SKU, image=$vm_img, model=$MODEL_ID, spot=$H100_SPOT)..."
+  log "Creating VLM GPU VM $vm_name ($H100_SKU, image=$vm_img, model=$MODEL_ID, vlm-gate=:${VLM_GATE_PORT}, spot=$H100_SPOT)..."
   az_cmd vm create \
     --resource-group "$AZURE_RESOURCE_GROUP" \
     --name "$vm_name" \
@@ -593,16 +757,25 @@ create_h100_vm() {
   printf '%s' "$ip"
 }
 
-create_workspace_vm() {
+create_workspace_vm_indexed() {
+  # Prints "<public_ip>\t<private_ip>"
+  local idx="$1"
+  local ws1_priv_ip="$2"
+  local enable_agent="$3"
+  shift 3
   local h100_ips=("$@")
+  local vm_name="vm-hackathon-workspace-${idx}"
+  local role_tag="workspace"
+  [ "$enable_agent" = "true" ] && role_tag="workspace-agent"
+
   local ci_file
   ci_file="$(make_tmp_file)"
-  render_workspace_cloud_init "$ci_file" ${h100_ips[@]+"${h100_ips[@]}"}
+  render_workspace_cloud_init "$ci_file" "$idx" "$ws1_priv_ip" "$enable_agent" ${h100_ips[@]+"${h100_ips[@]}"}
 
-  log "Creating Central Workspace VM vm-hackathon-workspace ($WORKSPACE_SKU)..."
+  log "Creating Workspace VM $vm_name ($WORKSPACE_SKU, role=$role_tag)..."
   az_cmd vm create \
     --resource-group "$AZURE_RESOURCE_GROUP" \
-    --name vm-hackathon-workspace \
+    --name "$vm_name" \
     --location "$AZURE_LOCATION" \
     --size "$WORKSPACE_SKU" \
     --image "$VM_IMAGE" \
@@ -614,34 +787,77 @@ create_workspace_vm() {
     --public-ip-sku Standard \
     --os-disk-size-gb 128 \
     --custom-data "${ci_file}" \
-    --tags role=workspace project=hackathon \
+    --tags "role=${role_tag}" "workspace_index=${idx}" project=hackathon \
     --output none
 
   if [ "$DRY_RUN" = "true" ]; then
-    printf '20.0.0.10'
+    printf '20.0.0.%d\t10.42.1.%d' "$((9 + idx))" "$((20 + idx))"
     return
   fi
-  local az ip
+  local az pub priv
   az="$(resolve_az)"
-  ip="$("$az" vm list-ip-addresses --resource-group "$AZURE_RESOURCE_GROUP" --name vm-hackathon-workspace \
+  pub="$("$az" vm list-ip-addresses --resource-group "$AZURE_RESOURCE_GROUP" --name "$vm_name" \
     --query '[0].virtualMachine.network.publicIpAddresses[0].ipAddress' -o tsv)"
-  [ -n "$ip" ] || die "Failed to read public IP of vm-hackathon-workspace"
-  printf '%s' "$ip"
+  priv="$("$az" vm list-ip-addresses --resource-group "$AZURE_RESOURCE_GROUP" --name "$vm_name" \
+    --query '[0].virtualMachine.network.privateIpAddresses[0]' -o tsv)"
+  [ -n "$pub" ] && [ -n "$priv" ] || die "Failed to read IPs of $vm_name"
+  printf '%s\t%s' "$pub" "$priv"
 }
 
-create_web_vm() {
-  local cidr="$1"
-  ensure_web_nsg "$cidr"
+create_workspace_fleet() {
+  # Creates WORKSPACE_COUNT workspace VMs (1..N). #1 is primary operator + VLM gate pool; #3 (or last if >=3) is Hermes agent workspace.
+  # Populates globals CREATED_WS_LINES ("name\trole\tpub\tpriv"), CREATED_WS1_PUB, CREATED_WS1_PRIV, CREATED_WS3_PRIV.
+  local h100_ips=("$@")
+  CREATED_WS_LINES=()
+  CREATED_WS1_PUB=""
+  CREATED_WS1_PRIV=""
+  CREATED_WS3_PRIV=""
+
+  local i is_agent out pub priv role
+  for ((i = 1; i <= WORKSPACE_COUNT; i++)); do
+    is_agent="false"
+    if [ "$i" -eq 3 ] || { [ "$WORKSPACE_COUNT" -lt 3 ] && [ "$i" -eq "$WORKSPACE_COUNT" ] && [ "$WORKSPACE_COUNT" -ge 2 ]; }; then
+      is_agent="true"
+    fi
+    out="$(create_workspace_vm_indexed "$i" "$CREATED_WS1_PRIV" "$is_agent" ${h100_ips[@]+"${h100_ips[@]}"})"
+    pub="${out%%$'\t'*}"
+    priv="${out#*$'\t'}"
+    role="workspace"
+    [ "$is_agent" = "true" ] && role="workspace-agent"
+    if [ "$i" -eq 1 ]; then
+      CREATED_WS1_PUB="$pub"
+      CREATED_WS1_PRIV="$priv"
+    fi
+    if [ "$is_agent" = "true" ]; then
+      CREATED_WS3_PRIV="$priv"
+    fi
+    CREATED_WS_LINES+=("vm-hackathon-workspace-${i}"$'\t'"${role}"$'\t'"${pub}"$'\t'"${priv}")
+  done
+  if [ -z "$CREATED_WS3_PRIV" ]; then
+    CREATED_WS3_PRIV="$CREATED_WS1_PRIV"
+  fi
+}
+
+create_demo_vm_indexed() {
+  # Prints "<public_ip>\t<private_ip>\t<url>"
+  local idx="$1"
+  local cidr="$2"
+  local ws1_priv="${3:-}"
+  local ws3_priv="${4:-}"
+  local vm_name="vm-hackathon-demo-${idx}"
+  local dom
+  dom="$(demo_domain_for_index "$idx")"
+
   local ci_file
   ci_file="$(make_tmp_file)"
-  render_web_cloud_init "$ci_file"
+  render_demo_cloud_init "$ci_file" "$dom" "$ws1_priv" "$ws3_priv"
 
-  log "Creating Page-Serving Web VM vm-hackathon-web ($WEB_SKU, domain=${WEB_DOMAIN:-<ip-http>})..."
+  log "Creating Page-Serving Demo VM $vm_name ($DEMO_SKU, domain=${dom:-<ip-http>})..."
   az_cmd vm create \
     --resource-group "$AZURE_RESOURCE_GROUP" \
-    --name vm-hackathon-web \
+    --name "$vm_name" \
     --location "$AZURE_LOCATION" \
-    --size "$WEB_SKU" \
+    --size "$DEMO_SKU" \
     --image "$VM_IMAGE" \
     --admin-username "$ADMIN_USER" \
     --ssh-key-values "${SSH_KEY_PATH}.pub" \
@@ -651,24 +867,48 @@ create_web_vm() {
     --public-ip-sku Standard \
     --os-disk-size-gb 64 \
     --custom-data "${ci_file}" \
-    --tags role=web project=hackathon \
+    --tags role=demo "demo_index=${idx}" project=hackathon \
     --output none
 
+  local pub priv url
   if [ "$DRY_RUN" = "true" ]; then
-    printf '20.0.0.20'
-    return
+    pub="20.0.0.$((19 + idx))"
+    priv="10.42.1.$((49 + idx))"
+  else
+    local az
+    az="$(resolve_az)"
+    pub="$("$az" vm list-ip-addresses --resource-group "$AZURE_RESOURCE_GROUP" --name "$vm_name" \
+      --query '[0].virtualMachine.network.publicIpAddresses[0].ipAddress' -o tsv)"
+    priv="$("$az" vm list-ip-addresses --resource-group "$AZURE_RESOURCE_GROUP" --name "$vm_name" \
+      --query '[0].virtualMachine.network.privateIpAddresses[0]' -o tsv)"
+    [ -n "$pub" ] && [ -n "$priv" ] || die "Failed to read IPs of $vm_name"
   fi
-  local az ip
-  az="$(resolve_az)"
-  ip="$("$az" vm list-ip-addresses --resource-group "$AZURE_RESOURCE_GROUP" --name vm-hackathon-web \
-    --query '[0].virtualMachine.network.publicIpAddresses[0].ipAddress' -o tsv)"
-  [ -n "$ip" ] || die "Failed to read public IP of vm-hackathon-web"
-  printf '%s' "$ip"
+  if [ -n "$dom" ]; then
+    url="https://${dom}"
+  else
+    url="http://${pub}"
+  fi
+  printf '%s\t%s\t%s' "$pub" "$priv" "$url"
 }
 
-write_team_handoff() {
-  local workspace_ip="$1"
-  local web_ip="$2"
+create_demo_fleet() {
+  local cidr="$1"
+  local ws1_priv="${2:-}"
+  local ws3_priv="${3:-}"
+  ensure_web_nsg "$cidr"
+  CREATED_DEMO_LINES=()
+  local i out pub priv url
+  for ((i = 1; i <= DEMO_COUNT; i++)); do
+    out="$(create_demo_vm_indexed "$i" "$cidr" "$ws1_priv" "$ws3_priv")"
+    IFS=$'\t' read -r pub priv url <<<"$out"
+    CREATED_DEMO_LINES+=("vm-hackathon-demo-${i}"$'\t'"${pub}"$'\t'"${priv}"$'\t'"${url}")
+  done
+}
+
+write_team_handoff_fleet() {
+  # Args: ws_tsv_multiline demo_tsv_multiline h100_ips...
+  local ws_tsv="$1"
+  local demo_tsv="$2"
   shift 2
   local h100_ips=("$@")
   local handoff_dir="$STATE_DIR/team-handoff"
@@ -680,38 +920,61 @@ write_team_handoff() {
   umask 077
   mkdir -p "$handoff_dir"
   local h100_json
-  h100_json="$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1:]))' "${h100_ips[@]}")"
-  local web_url=""
-  if [ -n "$WEB_DOMAIN" ]; then
-    web_url="https://${WEB_DOMAIN}"
-  elif [ -n "$web_ip" ]; then
-    web_url="http://${web_ip}"
-  fi
+  h100_json="$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1:]))' ${h100_ips[@]+"${h100_ips[@]}"})"
 
-  python3 - "$handoff_dir/endpoints.json" "$AZURE_RESOURCE_GROUP" "$AZURE_LOCATION" \
-    "$workspace_ip" "$web_ip" "$web_url" "$MODEL_ID" "$MODEL_DOMAIN" "$h100_json" <<'PY'
+  local ws1_pub
+  ws1_pub="$(python3 - "$handoff_dir/endpoints.json" "$AZURE_RESOURCE_GROUP" "$AZURE_LOCATION" \
+    "$MODEL_ID" "$MODEL_DOMAIN" "$VLM_GATE_PORT" "$WORKSPACE_AGENT_PORT" "$ws_tsv" "$demo_tsv" "$h100_json" <<'PY'
 import json, sys
-out, rg, loc, ws_ip, web_ip, web_url, model_id, model_domain, h100_raw = sys.argv[1:]
+
+out, rg, loc, model_id, model_domain, gate_port, wsa_port, ws_tsv, demo_tsv, h100_raw = sys.argv[1:]
+ws_vms = []
+for line in ws_tsv.splitlines():
+    if not line.strip():
+        continue
+    name, role, pub, priv = line.split("\t")
+    ws_vms.append({"name": name, "role": role, "public_ip": pub or None, "private_ip": priv or None})
+
+demo_vms = []
+for line in demo_tsv.splitlines():
+    if not line.strip():
+        continue
+    name, pub, priv, url = line.split("\t")
+    demo_vms.append({"name": name, "public_ip": pub or None, "private_ip": priv or None, "url": url or None})
+
+ws1_pub = ws_vms[0]["public_ip"] if ws_vms else ""
+ws1_priv = ws_vms[0]["private_ip"] if ws_vms else ""
+agent_ws = next((w for w in ws_vms if w["role"] == "workspace-agent"), ws_vms[-1] if ws_vms else None)
+demo1 = demo_vms[0] if demo_vms else {}
+
 payload = {
     "resource_group": rg,
     "location": loc,
-    "workspace_public_ip": ws_ip,
+    "workspace_public_ip": ws1_pub or None,
+    "workspace_vms": ws_vms,
+    "agent_workspace_vm": agent_ws,
+    "agent_workspace_url": f"http://{agent_ws['private_ip']}:{wsa_port}" if agent_ws and agent_ws.get("private_ip") else None,
     "h100_private_ips": json.loads(h100_raw),
     "model_id": model_id,
-    "model_gateway_url": f"https://{model_domain}/v1" if model_domain else "http://127.0.0.1:8000/v1 (via SSH tunnel)",
-    "web_public_ip": web_ip or None,
-    "web_url": web_url or None,
+    "vlm_gate_vnet_url": f"http://{ws1_priv}:{gate_port}" if ws1_priv else None,
+    "model_gateway_url": f"https://{model_domain}/api/vlm/v1" if model_domain else f"http://127.0.0.1:{gate_port}/api/vlm/v1 (via SSH tunnel)",
+    "demo_vms": demo_vms,
+    "demo_urls": [d["url"] for d in demo_vms if d.get("url")],
+    "web_public_ip": demo1.get("public_ip"),
+    "web_url": demo1.get("url"),
 }
 with open(out, "w", encoding="utf-8") as fh:
     json.dump(payload, fh, indent=2)
     fh.write("\n")
+print(ws1_pub or "")
 PY
+)"
 
   if [ -n "$MODEL_DOMAIN" ]; then
     cat >"$handoff_dir/connect-windows.ps1" <<EOF
 # Share securely with team members (contains HACKATHON_LLM_API_KEY; DO NOT commit to git).
 & "\$PSScriptRoot\\setup-windows-hermes.ps1" \`
-  -ApiBase "https://${MODEL_DOMAIN}/v1" \`
+  -ApiBase "https://${MODEL_DOMAIN}/api/vlm/v1" \`
   -ModelId "${MODEL_ID}" \`
   -ApiKey "${HACKATHON_LLM_API_KEY}" \`
   -LaunchApp
@@ -720,7 +983,7 @@ EOF
     cat >"$handoff_dir/connect-windows.ps1" <<EOF
 # Share securely with team members along with hackathon_ed25519 (DO NOT commit to git).
 & "\$PSScriptRoot\\setup-windows-hermes.ps1" \`
-  -WorkspaceHost "${workspace_ip}" \`
+  -WorkspaceHost "${ws1_pub}" \`
   -WorkspaceUser "${ADMIN_USER}" \`
   -SshKeyPath "\$env:USERPROFILE\\.ssh\\hackathon_ed25519" \`
   -ModelId "${MODEL_ID}" \`
@@ -763,14 +1026,13 @@ cmd_init_key() {
   log "Creating Resource Group $AZURE_RESOURCE_GROUP in $AZURE_LOCATION..."
   "$az" group create --name "$AZURE_RESOURCE_GROUP" --location "$AZURE_LOCATION" --output none
 
-  # Advisory H100 quota check so admin sees quota gaps before waiting for VM deploy.
   local quota_hint
   quota_hint="$("$az" vm list-usage --location "$AZURE_LOCATION" -o json 2>/dev/null \
     | python3 -c 'import json,sys
 items=json.load(sys.stdin)
-hits=[f"{i[\"name\"][\"value\"]}: {i[\"currentValue\"]}/{i[\"limit\"]}" for i in items if "h100" in i.get("name",{}).get("value","").lower() or "ncads" in i.get("name",{}).get("value","").lower()]
+hits=[f"{i[\"name\"][\"value\"]}: {i[\"currentValue\"]}/{i[\"limit\"]}" for i in items if any(k in i.get("name",{}).get("value","").lower() for k in ("h100","ncads","nccads","dsv6","ddsv6"))]
 print("; ".join(hits) if hits else "none reported")' 2>/dev/null || echo "unavailable")"
-  log "GPU vCPU quota in $AZURE_LOCATION: $quota_hint"
+  log "VM vCPU quota in $AZURE_LOCATION: $quota_hint"
 
   local ssh_key="$STATE_DIR/hackathon_ed25519"
   if [ ! -f "$ssh_key" ]; then
@@ -793,8 +1055,9 @@ print("; ".join(hits) if hits else "none reported")' 2>/dev/null || echo "unavai
   tenant_id="$(python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("tenant") or sys.argv[1])' "$tenant_id" <<<"$sp_json")"
   [ -n "$client_id" ] && [ -n "$client_secret" ] || die "Service Principal creation returned empty credentials."
 
-  local llm_key
+  local llm_key wsa_key
   llm_key="hk-$(rand_hex 24)"
+  wsa_key="wsa-$(rand_hex 24)"
 
   local env_file="$STATE_DIR/azure.env"
   cat >"$env_file" <<EOF
@@ -805,15 +1068,15 @@ AZURE_CLIENT_SECRET=${client_secret}
 AZURE_RESOURCE_GROUP=${AZURE_RESOURCE_GROUP}
 AZURE_LOCATION=${AZURE_LOCATION}
 HACKATHON_LLM_API_KEY=${llm_key}
+WORKSPACE_AGENT_TOKEN=${wsa_key}
 SSH_KEY_PATH=${ssh_key}
 EOF
   chmod 600 "$env_file"
-  log "Saved scoped Azure API credentials + LLM bearer key to $env_file (mode 0600)."
+  log "Saved scoped Azure API credentials + VLM gate & workspace agent keys to $env_file (mode 0600)."
 
-  # Immediately prove the new Service Principal API key authenticates on its own.
   load_env_file
   sp_login
-  log "init-key complete. You can now log out the admin account ('az logout') and run 'provision'."
+  log "init-key complete. You can now log out the admin account ('az logout') and run 'bootstrap-workspace'."
 }
 
 push_operator_creds_to_workspace() {
@@ -831,9 +1094,12 @@ push_operator_creds_to_workspace() {
   local remote_env
   remote_env="$(make_tmp_file)"
   sed "s|^SSH_KEY_PATH=.*|SSH_KEY_PATH=${remote_state}/hackathon_ed25519|" "$STATE_DIR/azure.env" >"$remote_env"
+  if ! grep -q "^WORKSPACE_AGENT_TOKEN=" "$remote_env"; then
+    printf 'WORKSPACE_AGENT_TOKEN=%s\n' "$WORKSPACE_AGENT_TOKEN" >>"$remote_env"
+  fi
   chmod 600 "$remote_env"
 
-  log "Waiting for SSH on vm-hackathon-workspace (${ws_ip}) to copy operator credentials..."
+  log "Waiting for SSH on vm-hackathon-workspace-1 (${ws_ip}) to copy operator credentials..."
   local ready=0 _
   for _ in $(seq 1 30); do
     if "$ssh_bin" "${ssh_opts[@]}" "${ADMIN_USER}@${ws_ip}" "mkdir -p '${remote_state}' && chmod 700 '${remote_state}'" >/dev/null 2>&1; then
@@ -852,7 +1118,7 @@ push_operator_creds_to_workspace() {
     "${ADMIN_USER}@${ws_ip}:${remote_state}/"
   "$ssh_bin" "${ssh_opts[@]}" "${ADMIN_USER}@${ws_ip}" \
     "chmod 600 '${remote_state}/azure.env' '${remote_state}/hackathon_ed25519' && chmod 644 '${remote_state}/hackathon_ed25519.pub'"
-  log "Copied scoped Service Principal credentials + SSH key to Workspace VM (${remote_state}, mode 0600)."
+  log "Copied scoped Service Principal credentials + SSH key to Workspace-1 VM (${remote_state}, mode 0600)."
 }
 
 cmd_bootstrap_workspace() {
@@ -862,6 +1128,7 @@ cmd_bootstrap_workspace() {
     AZURE_CLIENT_ID="${AZURE_CLIENT_ID:-dry-client}"
     AZURE_CLIENT_SECRET="${AZURE_CLIENT_SECRET:-dry-secret}"
     HACKATHON_LLM_API_KEY="${HACKATHON_LLM_API_KEY:-hk-dryrun}"
+    WORKSPACE_AGENT_TOKEN="${WORKSPACE_AGENT_TOKEN:-wsa-dryrun}"
     SSH_KEY_PATH="${SSH_KEY_PATH:-$STATE_DIR/hackathon_ed25519}"
   else
     load_env_file
@@ -873,18 +1140,21 @@ cmd_bootstrap_workspace() {
   ensure_network "$cidr"
   ensure_web_nsg "$cidr"
 
-  local ws_ip
-  ws_ip="$(create_workspace_vm)"
-  push_operator_creds_to_workspace "$ws_ip"
+  create_workspace_fleet
+  push_operator_creds_to_workspace "$CREATED_WS1_PUB"
 
-  log "Workspace VM base ready!"
-  log "  Next step — SSH into Workspace VM and run operator scripts from there:"
-  log "    ssh -i $SSH_KEY_PATH ${ADMIN_USER}@${ws_ip}"
+  log "Workspace fleet (${WORKSPACE_COUNT} VMs) ready!"
+  local row name role pub priv
+  for row in "${CREATED_WS_LINES[@]}"; do
+    IFS=$'\t' read -r name role pub priv <<<"$row"
+    log "  ${name} (${role}): ssh -i $SSH_KEY_PATH ${ADMIN_USER}@${pub} (priv=${priv})"
+  done
+  log "  Next step - SSH into Workspace-1 and run operator scripts:"
+  log "    ssh -i $SSH_KEY_PATH ${ADMIN_USER}@${CREATED_WS1_PUB}"
   log "    cd /srv/hackathon"
   log "    bash scripts/operator.sh status"
   log "    bash scripts/operator.sh h100-up --count 1 --model ${MODEL_ID}"
-  log "    bash scripts/operator.sh web-up --domain <your-domain>"
-  log "    bash scripts/operator.sh team-bundle"
+  log "    bash scripts/operator.sh demo-up --count ${DEMO_COUNT}"
 }
 
 cmd_provision() {
@@ -894,6 +1164,7 @@ cmd_provision() {
     AZURE_CLIENT_ID="${AZURE_CLIENT_ID:-dry-client}"
     AZURE_CLIENT_SECRET="${AZURE_CLIENT_SECRET:-dry-secret}"
     HACKATHON_LLM_API_KEY="${HACKATHON_LLM_API_KEY:-hk-dryrun}"
+    WORKSPACE_AGENT_TOKEN="${WORKSPACE_AGENT_TOKEN:-wsa-dryrun}"
     SSH_KEY_PATH="${SSH_KEY_PATH:-$STATE_DIR/hackathon_ed25519}"
   else
     load_env_file
@@ -910,20 +1181,29 @@ cmd_provision() {
     h100_ips+=("$ip")
   done
 
-  local ws_ip web_ip=""
-  ws_ip="$(create_workspace_vm "${h100_ips[@]}")"
+  create_workspace_fleet "${h100_ips[@]}"
 
-  if [ "$WITH_WEB" = "true" ]; then
-    web_ip="$(create_web_vm "$cidr")"
+  CREATED_DEMO_LINES=()
+  if [ "$WITH_DEMO" = "true" ]; then
+    create_demo_fleet "$cidr" "$CREATED_WS1_PRIV" "$CREATED_WS3_PRIV"
   fi
 
-  write_team_handoff "$ws_ip" "$web_ip" "${h100_ips[@]}"
+  local ws_tsv demo_tsv=""
+  ws_tsv="$(printf '%s\n' "${CREATED_WS_LINES[@]}")"
+  if [ "${#CREATED_DEMO_LINES[@]}" -gt 0 ]; then
+    demo_tsv="$(printf '%s\n' "${CREATED_DEMO_LINES[@]}")"
+  fi
+  write_team_handoff_fleet "$ws_tsv" "$demo_tsv" "${h100_ips[@]}"
 
   log "Provision complete!"
-  log "  Central Workspace VM : ssh -i $SSH_KEY_PATH ${ADMIN_USER}@${ws_ip}"
-  log "  H100 private IP(s)   : ${h100_ips[*]}"
-  if [ -n "$web_ip" ]; then
-    log "  Page-Serving Web VM  : ${WEB_DOMAIN:+https://$WEB_DOMAIN (IP: $web_ip)}${WEB_DOMAIN:-http://$web_ip}"
+  log "  Primary Workspace-1  : ssh -i $SSH_KEY_PATH ${ADMIN_USER}@${CREATED_WS1_PUB}"
+  log "  VLM H100 IP(s)       : ${h100_ips[*]}"
+  if [ "${#CREATED_DEMO_LINES[@]}" -gt 0 ]; then
+    local drow dname dpub dpriv durl
+    for drow in "${CREATED_DEMO_LINES[@]}"; do
+      IFS=$'\t' read -r dname dpub dpriv durl <<<"$drow"
+      log "  Demo VM ${dname} : ${durl} (IP: ${dpub}, priv: ${dpriv})"
+    done
   fi
   log "  Windows team bundle  : $STATE_DIR/team-handoff/connect-windows.ps1"
 }
@@ -943,32 +1223,37 @@ cmd_scale_h100() {
     h100_ips+=("$ip")
   done
 
-  local nginx_conf
+  local nginx_conf b64_conf
   nginx_conf="$(render_nginx_upstream "${h100_ips[@]}")"
-  local b64_conf
   b64_conf="$(printf '%s' "$nginx_conf" | base64 -w0)"
-  log "Refreshing nginx H100 pool on vm-hackathon-workspace (${h100_ips[*]})..."
+  log "Refreshing nginx VLM Gate pool on vm-hackathon-workspace-1 (${h100_ips[*]})..."
   az_cmd vm run-command invoke \
     --resource-group "$AZURE_RESOURCE_GROUP" \
-    --name vm-hackathon-workspace \
+    --name vm-hackathon-workspace-1 \
     --command-id RunShellScript \
     --scripts "printf '%s' '${b64_conf}' | base64 -d >/etc/nginx/conf.d/hackathon-vllm.conf && nginx -t && systemctl reload nginx" \
     --output none
-  log "Scaled H100 pool to ${#h100_ips[@]} node(s): ${h100_ips[*]}"
+  log "Scaled VLM H100 pool to ${#h100_ips[@]} node(s): ${h100_ips[*]}"
 }
 
-cmd_web() {
+cmd_demo() {
   if [ "$DRY_RUN" = "true" ]; then
+    HACKATHON_LLM_API_KEY="${HACKATHON_LLM_API_KEY:-hk-dryrun}"
+    WORKSPACE_AGENT_TOKEN="${WORKSPACE_AGENT_TOKEN:-wsa-dryrun}"
     SSH_KEY_PATH="${SSH_KEY_PATH:-$STATE_DIR/hackathon_ed25519}"
   else
     load_env_file
   fi
   sp_login
-  local cidr web_ip
+  local cidr
   cidr="$(detect_allowed_cidr)"
   ensure_network "$cidr"
-  web_ip="$(create_web_vm "$cidr")"
-  log "Web VM ready: ${WEB_DOMAIN:+https://$WEB_DOMAIN (IP: $web_ip)}${WEB_DOMAIN:-http://$web_ip}"
+  create_demo_fleet "$cidr" "" ""
+  local drow dname dpub dpriv durl
+  for drow in "${CREATED_DEMO_LINES[@]}"; do
+    IFS=$'\t' read -r dname dpub dpriv durl <<<"$drow"
+    log "Demo VM ${dname} ready: ${durl} (IP: ${dpub})"
+  done
 }
 
 cmd_teardown() {
@@ -987,25 +1272,26 @@ cmd_teardown() {
 cmd_verify_local() {
   log "=== Verifying hackathon cloud stack components on repository machine ($(hostname)) ==="
 
-  # 1. Central workspace repo check
   [ -d "$REPO_ROOT/.git" ] || die "Repo root not a git checkout: $REPO_ROOT"
   [ -f "$SCRIPT_DIR/setup-windows-hermes.ps1" ] || die "Missing Windows Hermes script"
+  [ -f "$SCRIPT_DIR/vlm_gate.py" ] || die "Missing vendored scripts/vlm_gate.py"
   [ -f "$REPO_ROOT/docker/docker-compose.standalone.yml" ] || die "Missing standalone Compose overlay"
-  log "[1/5] Central workspace repo OK ($REPO_ROOT)"
+  log "[1/5] Central workspace repo + scripts/vlm_gate.py OK ($REPO_ROOT)"
 
-  # 2. Cloud-init rendering & nginx upstream validation
-  local tmp_ci_h100 tmp_ci_ws tmp_ci_web
+  local tmp_ci_h100 tmp_ci_ws1 tmp_ci_ws3 tmp_ci_demo
   tmp_ci_h100="$(make_tmp_file)"
-  tmp_ci_ws="$(make_tmp_file)"
-  tmp_ci_web="$(make_tmp_file)"
+  tmp_ci_ws1="$(make_tmp_file)"
+  tmp_ci_ws3="$(make_tmp_file)"
+  tmp_ci_demo="$(make_tmp_file)"
   HACKATHON_LLM_API_KEY="hk-verify-local"
-  render_h100_cloud_init "$tmp_ci_h100"
-  render_workspace_cloud_init "$tmp_ci_ws" "10.42.1.10" "10.42.1.11"
-  render_web_cloud_init "$tmp_ci_web"
-  bash -n "$tmp_ci_h100" && bash -n "$tmp_ci_ws" && bash -n "$tmp_ci_web"
-  log "[2/5] Cloud-init scripts (H100 vLLM, Workspace + Hermes + nginx pool, Web VM) pass bash -n"
+  WORKSPACE_AGENT_TOKEN="wsa-verify-local"
+  render_h100_cloud_init "$tmp_ci_h100" "vm-hackathon-h100-1"
+  render_workspace_cloud_init "$tmp_ci_ws1" "1" "10.42.1.21" "false" "10.42.1.10" "10.42.1.11"
+  render_workspace_cloud_init "$tmp_ci_ws3" "3" "10.42.1.21" "true" "10.42.1.10"
+  render_demo_cloud_init "$tmp_ci_demo" "demo1.example.com" "10.42.1.21" "10.42.1.23"
+  bash -n "$tmp_ci_h100" && bash -n "$tmp_ci_ws1" && bash -n "$tmp_ci_ws3" && bash -n "$tmp_ci_demo"
+  log "[2/5] Cloud-init scripts (VLM + vlm-gate, Workspaces 1..3 + Hermes, Demo VMs) pass bash -n"
 
-  # 3. Standalone Docker Compose config validation
   if command -v docker >/dev/null 2>&1; then
     (
       cd "$REPO_ROOT"
@@ -1017,7 +1303,6 @@ cmd_verify_local() {
     warn "[3/5] docker not installed; skipped compose config check"
   fi
 
-  # 4. Live Hermes CLI -> OpenAI-compatible model endpoint proof (isolated HERMES_HOME)
   local hermes_bin=""
   if hermes_bin="$(resolve_hermes)"; then
     local api_key=""
@@ -1047,7 +1332,7 @@ cmd_verify_local() {
       chmod 600 "$tmp_hermes/config.yaml" "$tmp_hermes/.env"
 
       local reply
-      reply="$(HERMES_HOME="$tmp_hermes" "$hermes_bin" chat -Q --provider h100-cluster -m "$chosen_model" \
+      reply="$(HERMES_HOME="$tmp_hermes" "$hermes_bin" chat -Q --provider vlm-gate -m "$chosen_model" \
         -q "Reply with exactly one word: HACKATHON_OK" 2>&1)"
       if [[ "$reply" == *HACKATHON_OK* ]]; then
         log "[4/5] Live Hermes CLI -> ${LOCAL_MODEL_API%/} ($chosen_model) round-trip PASSED (HACKATHON_OK)"
@@ -1061,7 +1346,6 @@ cmd_verify_local() {
     warn "[4/5] hermes CLI not installed on this machine; skipped live Hermes inference probe"
   fi
 
-  # 5. Live page-serving dashboard proof
   local healthz api_health
   healthz="$(curl -fsS --max-time 5 "${LOCAL_WEB_URL%/}/healthz" 2>/dev/null || true)"
   api_health="$(curl -fsS --max-time 5 "${LOCAL_WEB_URL%/}/api/health" 2>/dev/null || true)"
@@ -1082,7 +1366,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
 
   case "$CMD" in
     -h|--help) usage; exit 0 ;;
-    init-key|bootstrap-workspace|provision|all|scale-h100|web|verify-local|teardown) ;;
+    init-key|bootstrap-workspace|provision|all|scale-h100|demo|web|verify-local|teardown) ;;
     *) usage >&2; die "Unknown command: $CMD" ;;
   esac
 
@@ -1096,6 +1380,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
       --repo-url) REPO_URL="$2"; shift 2 ;;
       --repo-branch) REPO_BRANCH="$2"; shift 2 ;;
       --workspace-sku) WORKSPACE_SKU="$2"; shift 2 ;;
+      --workspace-count) WORKSPACE_COUNT="$2"; shift 2 ;;
       --h100-sku) H100_SKU="$2"; shift 2 ;;
       --h100-count) H100_COUNT="$2"; shift 2 ;;
       --spot) H100_SPOT="true"; shift ;;
@@ -1103,9 +1388,10 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
       --vllm-image) VLLM_IMAGE="$2"; shift 2 ;;
       --max-model-len) MAX_MODEL_LEN="$2"; shift 2 ;;
       --hf-token) HF_TOKEN="$2"; shift 2 ;;
-      --with-web) WITH_WEB="true"; shift ;;
-      --web-sku) WEB_SKU="$2"; shift 2 ;;
-      --web-domain) WEB_DOMAIN="$2"; shift 2 ;;
+      --with-demo|--with-web) WITH_DEMO="true"; shift ;;
+      --demo-sku|--web-sku) DEMO_SKU="$2"; shift 2 ;;
+      --demo-count) DEMO_COUNT="$2"; shift 2 ;;
+      --demo-domains|--web-domain) DEMO_DOMAINS="$2"; shift 2 ;;
       --model-domain) MODEL_DOMAIN="$2"; shift 2 ;;
       --allowed-cidr) ALLOWED_CIDR="$2"; shift 2 ;;
       --model-api) LOCAL_MODEL_API="$2"; shift 2 ;;
@@ -1116,6 +1402,8 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     esac
   done
 
+  [[ "$WORKSPACE_COUNT" =~ ^[1-9][0-9]*$ ]] || die "--workspace-count must be a positive integer (got: $WORKSPACE_COUNT)"
+  [[ "$DEMO_COUNT" =~ ^[1-9][0-9]*$ ]] || die "--demo-count must be a positive integer (got: $DEMO_COUNT)"
   [[ "$H100_COUNT" =~ ^[1-9][0-9]*$ ]] || die "--h100-count must be a positive integer (got: $H100_COUNT)"
   [[ "$MAX_MODEL_LEN" =~ ^[1-9][0-9]*$ ]] || die "--max-model-len must be a positive integer (got: $MAX_MODEL_LEN)"
 
@@ -1125,7 +1413,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     provision) cmd_provision ;;
     all) cmd_init_key; cmd_provision ;;
     scale-h100) cmd_scale_h100 ;;
-    web) cmd_web ;;
+    demo|web) cmd_demo ;;
     verify-local) cmd_verify_local ;;
     teardown) cmd_teardown ;;
   esac
