@@ -343,13 +343,28 @@ def test_compose_hardening_isolation_and_zero_secrets() -> None:
     ) in pga_svc
     assert "traefik.http.services.hackathon-pgadmin.loadbalancer.server.port=8080" in pga_svc
     assert "['webserver']" in pga_svc
-    assert "add-external-user" in pga_svc
+    assert "./pgadmin-bootstrap.py:/pgadmin-bootstrap.py:ro" in pga_svc
     assert "/misc/ping" in pga_svc
-    assert "Hackathon PostgreSQL 17" in pga_svc
-    assert '"Group": "Servers"' in pga_svc
-    assert '"Host": "db"' in pga_svc
-    assert '"PassFile": "/.pgpass"' in pga_svc
-    assert "browser_tree_state" in pga_svc
+
+    bootstrap_path = DOCKER_DIR / "pgadmin-bootstrap.py"
+    assert bootstrap_path.is_file(), f"Missing {bootstrap_path}"
+    bootstrap_src = bootstrap_path.read_text(encoding="utf-8")
+    for token in (
+        "add-external-user",
+        "Hackathon PostgreSQL 17",
+        '"Group": "Servers"',
+        '"Host": "db"',
+        '"PassFile": "/.pgpass"',
+        "browser_tree_state",
+        "Browser/Layout",
+        "id-query-tool_",
+        "application_state",
+        "user_macros",
+        "user_preferences",
+        "01_operator_workbench.sql",
+        "02_schema_ddl_templates.sql",
+    ):
+        assert token in bootstrap_src, f"pgadmin-bootstrap.py missing {token!r}"
 
     # Zero hardcoded passwords or tokens in YAML
     secret_env_re = re.compile(
