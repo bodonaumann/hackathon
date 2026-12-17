@@ -219,6 +219,13 @@ def test_nginx_conf_sse_proxy_security_and_header_inheritance() -> None:
     assert "proxy_http_version 1.1;" in api_loc
     assert "proxy_read_timeout 15s;" in api_loc
 
+    # Dedicated ForwardAuth subrequest location (unthrottled by ctrl_per_ip 1r/s)
+    assert "= /api/auth/pgadmin-sso" in locations, "Missing location = /api/auth/pgadmin-sso block"
+    sso_loc = locations["= /api/auth/pgadmin-sso"]
+    assert "limit_except GET HEAD" in sso_loc
+    assert "ctrl_per_ip" not in sso_loc
+    assert "proxy_pass http://api:8000;" in sso_loc
+
 
 def test_compose_hardening_isolation_and_zero_secrets() -> None:
     compose = (DOCKER_DIR / "docker-compose.dashboard.yml").read_text(encoding="utf-8")
@@ -325,7 +332,18 @@ def test_compose_hardening_isolation_and_zero_secrets() -> None:
     assert "hackathon_pgadmin:/var/lib/pgadmin" in pga_svc
     assert set(_extract_service_networks(pga_svc)) == {"docker_discovery", "hackathon_internal"}
     assert "Host(`pgadmin-hackathon.naumann.cloud`)" in pga_svc
+    assert "traefik.http.routers.hackathon-pgadmin.middlewares=hackathon-pgadmin-sso" in pga_svc
+    assert (
+        "traefik.http.middlewares.hackathon-pgadmin-sso.forwardauth.address="
+        "http://hackathon-web-1:8080/api/auth/pgadmin-sso"
+    ) in pga_svc
+    assert (
+        "traefik.http.middlewares.hackathon-pgadmin-sso.forwardauth.authResponseHeaders="
+        "X-Forwarded-User,X-Pgadmin-Webserver-Secret"
+    ) in pga_svc
     assert "traefik.http.services.hackathon-pgadmin.loadbalancer.server.port=8080" in pga_svc
+    assert "['webserver']" in pga_svc
+    assert "add-external-user" in pga_svc
     assert "/misc/ping" in pga_svc
     assert "Hackathon PostgreSQL 17" in pga_svc
 

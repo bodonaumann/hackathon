@@ -2217,6 +2217,165 @@ def test_process_inspector_sso_cookie_forwarding_and_logout() -> None:
     asyncio.run(_run())
 
 
+def test_pgadmin_sso_forwardauth_rbac_cookie_backfill_and_logout() -> None:
+    from http.cookies import SimpleCookie
+
+    from hackathon.server.auth import (
+        PGADMIN_SESSION_COOKIE_NAME,
+        PGADMIN_SSO_COOKIE_NAME,
+        SESSION_COOKIE_NAME,
+        derive_pgadmin_webserver_secret,
+    )
+
+    async def _run() -> None:
+        cfg = ServerConfig(
+            ingest_token="tok-in",
+            admin_token="tok-ad",
+            internal_bpmn_token="tok-bp-sso",
+            inspector_public_url="https://pi-hackathon.naumann.cloud",
+            pgadmin_public_url="https://pgadmin-hackathon.naumann.cloud",
+            dev_users_password="demo-password",
+            session_secret="test-secret-pgadmin-sso",
+        )
+        expected_ws_secret = derive_pgadmin_webserver_secret("tok-bp-sso")
+        assert len(expected_ws_secret) == 64
+
+        async with _running_client(config=cfg) as (client, _rt):
+            # 1. Anonymous browser navigation -> 302 redirect back to dashboard #live
+            anon_html = await client.get(
+                "/api/auth/pgadmin-sso",
+                headers={
+                    "Host": "pgadmin-hackathon.naumann.cloud",
+                    "X-Forwarded-Proto": "https",
+                    "X-Forwarded-Host": "pgadmin-hackathon.naumann.cloud",
+                    "Accept": "text/html,application/xhtml+xml",
+                },
+            )
+            assert anon_html.status_code == 302
+            assert anon_html.headers["location"] == "https://hackathon.naumann.cloud/#live"
+            assert "x-forwarded-user" not in anon_html.headers
+            assert "x-pgadmin-webserver-secret" not in anon_html.headers
+
+            # Anonymous XHR/JSON request -> 401
+            anon_json = await client.get(
+                "/api/auth/pgadmin-sso",
+                headers={
+                    "Host": "pgadmin-hackathon.naumann.cloud",
+                    "Accept": "application/json",
+                },
+            )
+            assert anon_json.status_code == 401
+
+            # 2. Viewer / Responder login -> 403 Forbidden on pgAdmin SSO
+            for low_role_user in ("viewer", "responder"):
+                low_login = await client.post(
+                    "/api/auth/login",
+                    json={"username": low_role_user, "password": "demo-password"},
+                    headers={"Host": "hackathon.naumann.cloud", "X-Forwarded-Proto": "https"},
+                )
+                assert low_login.status_code == 200
+                jar = SimpleCookie()
+                for raw in low_login.headers.get_list("set-cookie"):
+                    jar.load(raw)
+                assert PGADMIN_SSO_COOKIE_NAME in jar
+                low_sso = await client.get(
+                    "/api/auth/pgadmin-sso",
+                    headers={
+                        "Host": "pgadmin-hackathon.naumann.cloud",
+                        "X-Forwarded-Proto": "https",
+                        "Cookie": f"{PGADMIN_SSO_COOKIE_NAME}={jar[PGADMIN_SSO_COOKIE_NAME].value}",
+                    },
+                )
+                assert low_sso.status_code == 403
+                assert "x-forwarded-user" not in low_sso.headers
+                assert "x-pgadmin-webserver-secret" not in low_sso.headers
+
+            # 3. Operator login -> issues hackathon_sso on Domain=naumann.cloud & grants 200 with headers
+            op_login = await client.post(
+                "/api/auth/login",
+                json={"username": "operator", "password": "demo-password"},
+                headers={"Host": "hackathon.naumann.cloud", "X-Forwarded-Proto": "https"},
+            )
+            assert op_login.status_code == 200
+            op_set_cookies = op_login.headers.get_list("set-cookie")
+            sso_headers = [h for h in op_set_cookies if h.startswith(f"{PGADMIN_SSO_COOKIE_NAME}=")]
+            assert len(sso_headers) == 1
+            assert "Domain=naumann.cloud" in sso_headers[0]
+            assert "HttpOnly" in sso_headers[0]
+            assert "Secure" in sso_headers[0]
+
+            op_jar = SimpleCookie()
+            for raw in op_set_cookies:
+                op_jar.load(raw)
+            sso_tok = op_jar[PGADMIN_SSO_COOKIE_NAME].value
+            sess_tok = op_jar[SESSION_COOKIE_NAME].value
+
+            op_sso = await client.get(
+                "/api/auth/pgadmin-sso",
+                headers={
+                    "Host": "pgadmin-hackathon.naumann.cloud",
+                    "X-Forwarded-Proto": "https",
+                    "Cookie": f"{PGADMIN_SSO_COOKIE_NAME}={sso_tok}",
+                },
+            )
+            assert op_sso.status_code == 200
+            assert op_sso.headers["x-forwarded-user"] == "operator@naumann.cloud"
+            assert op_sso.headers["x-pgadmin-webserver-secret"] == expected_ws_secret
+
+            # 4. Existing dashboard session without hackathon_sso gets backfilled on GET /api/auth/me
+            me_res = await client.get(
+                "/api/auth/me",
+                headers={
+                    "Host": "hackathon.naumann.cloud",
+                    "X-Forwarded-Proto": "https",
+                    "Cookie": f"{SESSION_COOKIE_NAME}={sess_tok}",
+                },
+            )
+            assert me_res.status_code == 200
+            me_sso_headers = [
+                h for h in me_res.headers.get_list("set-cookie") if h.startswith(f"{PGADMIN_SSO_COOKIE_NAME}=")
+            ]
+            assert len(me_sso_headers) == 1
+            assert "Domain=naumann.cloud" in me_sso_headers[0]
+
+            # 5. Admin login -> maps to admin@naumann.cloud
+            adm_login = await client.post(
+                "/api/auth/login",
+                json={"username": "admin", "password": "demo-password"},
+                headers={"Host": "hackathon.naumann.cloud", "X-Forwarded-Proto": "https"},
+            )
+            assert adm_login.status_code == 200
+            adm_jar = SimpleCookie()
+            for raw in adm_login.headers.get_list("set-cookie"):
+                adm_jar.load(raw)
+            adm_sso = await client.get(
+                "/api/auth/pgadmin-sso",
+                headers={
+                    "Host": "pgadmin-hackathon.naumann.cloud",
+                    "X-Forwarded-Proto": "https",
+                    "Cookie": f"{PGADMIN_SSO_COOKIE_NAME}={adm_jar[PGADMIN_SSO_COOKIE_NAME].value}",
+                },
+            )
+            assert adm_sso.status_code == 200
+            assert adm_sso.headers["x-forwarded-user"] == "admin@naumann.cloud"
+            assert adm_sso.headers["x-pgadmin-webserver-secret"] == expected_ws_secret
+
+            # 6. Dashboard logout clears both hackathon_sso and pga4_session on Domain=naumann.cloud
+            out = await client.post(
+                "/api/auth/logout",
+                headers={"Host": "hackathon.naumann.cloud", "X-Forwarded-Proto": "https"},
+            )
+            assert out.status_code == 200
+            out_cookies = out.headers.get_list("set-cookie")
+            for cname in (PGADMIN_SSO_COOKIE_NAME, PGADMIN_SESSION_COOKIE_NAME):
+                matched = [h for h in out_cookies if h.startswith(f"{cname}=")]
+                assert any("Domain=naumann.cloud" in h and "Max-Age=0" in h for h in matched), (
+                    f"Expected {cname} deletion on Domain=naumann.cloud, got {out_cookies}"
+                )
+
+    asyncio.run(_run())
+
+
 
 
 

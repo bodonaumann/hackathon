@@ -220,44 +220,61 @@ services:
     tmpfs:
       - /tmp:size=32m,mode=1777
     environment:
-      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_DEFAULT_EMAIL:-operator@naumann.cloud}
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_DEFAULT_EMAIL:-pgadmin-internal@naumann.cloud}
       PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_DEFAULT_PASSWORD:-}
       INSPECTOR_DEV_PASSWORD: ${INSPECTOR_DEV_PASSWORD:-}
+      INTERNAL_BPMN_TOKEN: ${INTERNAL_BPMN_TOKEN:?INTERNAL_BPMN_TOKEN must be set}
+      PGADMIN_SESSION_COOKIE_DOMAIN: ${INSPECTOR_SESSION_COOKIE_DOMAIN:-naumann.cloud}
       POSTGRES_DB: ${POSTGRES_DB:-hackathon}
       POSTGRES_USER: ${POSTGRES_USER:-hackathon}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
+      PGADMIN_LISTEN_ADDRESS: "0.0.0.0"
       PGADMIN_LISTEN_PORT: "8080"
       PGADMIN_DISABLE_POSTFIX: "true"
-      PGADMIN_REPLACE_SERVERS_ON_STARTUP: "True"
-      PGADMIN_SERVER_JSON_FILE: /tmp/servers.json
-      PGPASS_FILE: /tmp/pgpass
+      PGADMIN_REPLACE_SERVERS_ON_STARTUP: "False"
       PGADMIN_CONFIG_SERVER_MODE: "True"
+      PGADMIN_CONFIG_AUTHENTICATION_SOURCES: "['webserver']"
+      PGADMIN_CONFIG_WEBSERVER_AUTO_CREATE_USER: "True"
+      PGADMIN_CONFIG_WEBSERVER_REMOTE_USER: "'X-Forwarded-User'"
+      PGADMIN_CONFIG_WEBSERVER_REMOTE_USER_FROM_HEADER: "True"
+      PGADMIN_CONFIG_WEBSERVER_TRUSTED_PROXIES: "['172.16.0.0/12', '10.0.0.0/8', '192.168.0.0/16', '::ffff:172.16.0.0/108', '::ffff:10.0.0.0/104', '::ffff:192.168.0.0/112']"
       PGADMIN_CONFIG_ENHANCED_COOKIE_PROTECTION: "False"
       PGADMIN_CONFIG_CHECK_EMAIL_DELIVERABILITY: "False"
     entrypoint:
       - /venv/bin/python3
       - -c
       - |
-        import json, os, pathlib
-        os.environ["PGADMIN_DEFAULT_PASSWORD"] = (
+        import hashlib, hmac, json, os, pathlib, subprocess
+        pw = (
             os.environ.get("PGADMIN_DEFAULT_PASSWORD")
             or os.environ.get("INSPECTOR_DEV_PASSWORD")
             or os.environ["POSTGRES_PASSWORD"]
         )
+        os.environ["PGADMIN_DEFAULT_PASSWORD"] = pw
         os.environ["PGADMIN_CONFIG_MASTER_PASSWORD_REQUIRED"] = "False"
-        email = os.environ["PGADMIN_DEFAULT_EMAIL"]
+        ws_sec = hmac.new(
+            os.environ["INTERNAL_BPMN_TOKEN"].encode("utf-8"),
+            b"hackathon-pgadmin-webserver-v1",
+            hashlib.sha256,
+        ).hexdigest()
+        os.environ["PGADMIN_CONFIG_WEBSERVER_SHARED_SECRET"] = repr(ws_sec)
+        dom = os.environ.get("PGADMIN_SESSION_COOKIE_DOMAIN", "").strip() or "naumann.cloud"
+        os.environ["PGADMIN_CONFIG_SESSION_COOKIE_DOMAIN"] = repr(dom)
+        sso_users = (f"operator@{dom}", f"admin@{dom}")
         db = os.environ.get("POSTGRES_DB", "hackathon")
         user = os.environ.get("POSTGRES_USER", "hackathon")
         esc_pw = os.environ["POSTGRES_PASSWORD"].replace("\\", "\\\\").replace(":", "\\:")
         pgpass = f"db:5432:*:{user}:{esc_pw}\n"
-        for p in (
-            pathlib.Path("/tmp/pgpass"),
-            pathlib.Path("/var/lib/pgadmin/storage") / email.replace("@", "_") / ".pgpass",
-        ):
+        targets = [pathlib.Path("/tmp/pgpass")] + [
+            pathlib.Path("/var/lib/pgadmin/storage") / u.replace("@", "_") / ".pgpass"
+            for u in sso_users
+        ]
+        for p in targets:
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(pgpass, encoding="utf-8")
             p.chmod(0o600)
-        pathlib.Path("/tmp/servers.json").write_text(
+        srv_file = pathlib.Path("/tmp/servers.json")
+        srv_file.write_text(
             json.dumps({
                 "Servers": {
                     "1": {
@@ -274,6 +291,51 @@ services:
             }),
             encoding="utf-8",
         )
+        db_file = pathlib.Path("/var/lib/pgadmin/pgadmin4.db")
+        sentinel = pathlib.Path("/var/lib/pgadmin/.sso_provisioned_v1")
+        if not db_file.exists():
+            init_env = dict(os.environ)
+            init_env["PGADMIN_SETUP_EMAIL"] = os.environ["PGADMIN_DEFAULT_EMAIL"]
+            init_env["PGADMIN_SETUP_PASSWORD"] = pw
+            subprocess.run(
+                ["/venv/bin/python3", "/pgadmin4/run_pgadmin.py"],
+                cwd="/pgadmin4",
+                env=init_env,
+                check=True,
+            )
+        if not sentinel.exists():
+            for u in sso_users:
+                subprocess.run(
+                    [
+                        "/venv/bin/python3",
+                        "/pgadmin4/setup.py",
+                        "add-external-user",
+                        u,
+                        "--auth-source",
+                        "webserver",
+                        "--email",
+                        u,
+                        "--admin",
+                    ],
+                    cwd="/pgadmin4",
+                    check=False,
+                )
+                subprocess.run(
+                    [
+                        "/venv/bin/python3",
+                        "/pgadmin4/setup.py",
+                        "load-servers",
+                        str(srv_file),
+                        "--user",
+                        u,
+                        "--auth-source",
+                        "webserver",
+                        "--replace",
+                    ],
+                    cwd="/pgadmin4",
+                    check=True,
+                )
+            sentinel.write_text("ok\n", encoding="utf-8")
         os.execv("/entrypoint.sh", ["/entrypoint.sh"])
     volumes:
       - hackathon_pgadmin:/var/lib/pgadmin
@@ -297,6 +359,10 @@ services:
       - "traefik.http.routers.hackathon-pgadmin.entrypoints=websecure"
       - "traefik.http.routers.hackathon-pgadmin.rule=Host(`pgadmin-hackathon.naumann.cloud`)"
       - "traefik.http.routers.hackathon-pgadmin.tls.certresolver=mytlschallenge"
+      - "traefik.http.routers.hackathon-pgadmin.middlewares=hackathon-pgadmin-sso"
+      - "traefik.http.middlewares.hackathon-pgadmin-sso.forwardauth.address=http://hackathon-web-1:8080/api/auth/pgadmin-sso"
+      - "traefik.http.middlewares.hackathon-pgadmin-sso.forwardauth.trustForwardHeader=true"
+      - "traefik.http.middlewares.hackathon-pgadmin-sso.forwardauth.authResponseHeaders=X-Forwarded-User,X-Pgadmin-Webserver-Secret"
       - "traefik.http.services.hackathon-pgadmin.loadbalancer.server.port=8080"
 
   web:

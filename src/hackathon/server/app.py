@@ -28,9 +28,12 @@ from hackathon.live_contracts import (
 )
 from hackathon.server.auth import (
     INSPECTOR_SESSION_COOKIE_NAME,
+    PGADMIN_SESSION_COOKIE_NAME,
+    PGADMIN_SSO_COOKIE_NAME,
     ROLE_GROUPS,
     SESSION_COOKIE_NAME,
     AuthUser,
+    derive_pgadmin_webserver_secret,
     role_at_least,
     shared_cookie_domain,
 )
@@ -585,12 +588,26 @@ def create_app(
     # Auth (Process Inspector backed), User Profiles, Clearing, Speedup, Tasks, Inspector
     # -----------------------------------------------------------------------
 
-    def _inspector_cookie_domain(request: Request) -> str | None:
-        if not rt.config.inspector_public_url:
-            return None
-        insp_host = urlparse(rt.config.inspector_public_url).hostname or ""
-        req_host = request.headers.get("host") or request.url.hostname or ""
-        return shared_cookie_domain(req_host, insp_host)
+    def _sso_cookie_domain(request: Request) -> str | None:
+        req_host = (
+            request.headers.get("x-forwarded-host")
+            or request.headers.get("host")
+            or request.url.hostname
+            or ""
+        )
+        for pub_url in (rt.config.inspector_public_url, rt.config.pgadmin_public_url):
+            if pub_url:
+                target_host = urlparse(pub_url).hostname or ""
+                dom = shared_cookie_domain(req_host, target_host)
+                if dom:
+                    return dom
+        return None
+
+    def _is_https_request(request: Request) -> bool:
+        return (
+            request.headers.get("x-forwarded-proto", "").lower() == "https"
+            or request.url.scheme == "https"
+        )
 
     async def auth_login_endpoint(request: Request) -> JSONResponse:
         body = await _read_bounded_body(request, MAX_CONTROL_BODY_BYTES)
@@ -628,10 +645,7 @@ def create_app(
 
         cookie_val = rt.auth.issue_session_cookie(user)
         resp = JSONResponse({"status": "ok", "user": user.to_dict(), "profile": profile})
-        is_https = (
-            request.headers.get("x-forwarded-proto", "").lower() == "https"
-            or request.url.scheme == "https"
-        )
+        is_https = _is_https_request(request)
         resp.set_cookie(
             SESSION_COOKIE_NAME,
             cookie_val,
@@ -641,7 +655,18 @@ def create_app(
             path="/",
             max_age=12 * 3600,
         )
-        cookie_domain = _inspector_cookie_domain(request)
+        cookie_domain = _sso_cookie_domain(request)
+        if cookie_domain:
+            resp.set_cookie(
+                PGADMIN_SSO_COOKIE_NAME,
+                cookie_val,
+                domain=cookie_domain,
+                httponly=True,
+                samesite="lax",
+                secure=is_https,
+                path="/",
+                max_age=12 * 3600,
+            )
         if inspector_jsid and cookie_domain:
             resp.set_cookie(
                 INSPECTOR_SESSION_COOKIE_NAME,
@@ -660,9 +685,11 @@ def create_app(
             await rt.auth.logout_inspector_session(jsid)
         resp = JSONResponse({"status": "ok"})
         resp.delete_cookie(SESSION_COOKIE_NAME, path="/")
-        cookie_domain = _inspector_cookie_domain(request)
+        cookie_domain = _sso_cookie_domain(request)
         if cookie_domain:
             resp.delete_cookie(INSPECTOR_SESSION_COOKIE_NAME, path="/", domain=cookie_domain)
+            resp.delete_cookie(PGADMIN_SSO_COOKIE_NAME, path="/", domain=cookie_domain)
+            resp.delete_cookie(PGADMIN_SESSION_COOKIE_NAME, path="/", domain=cookie_domain)
         return resp
 
     async def auth_me_endpoint(request: Request) -> JSONResponse:
@@ -680,7 +707,74 @@ def create_app(
                 "default_speedup": 1,
                 "notes": "",
             }
-        return JSONResponse({"authenticated": True, "user": user.to_dict(), "profile": profile})
+        resp = JSONResponse({"authenticated": True, "user": user.to_dict(), "profile": profile})
+        cookie_domain = _sso_cookie_domain(request)
+        raw_sess = request.cookies.get(SESSION_COOKIE_NAME)
+        if cookie_domain and raw_sess and PGADMIN_SSO_COOKIE_NAME not in request.cookies:
+            resp.set_cookie(
+                PGADMIN_SSO_COOKIE_NAME,
+                raw_sess,
+                domain=cookie_domain,
+                httponly=True,
+                samesite="lax",
+                secure=_is_https_request(request),
+                path="/",
+                max_age=12 * 3600,
+            )
+        return resp
+
+    async def pgadmin_sso_endpoint(request: Request) -> Response:
+        sso_tok = (
+            request.cookies.get(PGADMIN_SSO_COOKIE_NAME)
+            or request.cookies.get(SESSION_COOKIE_NAME)
+        )
+        user = rt.auth.verify_session_cookie(sso_tok)
+        cookie_domain = _sso_cookie_domain(request)
+        if user is None:
+            accept = request.headers.get("accept", "").lower()
+            if "text/html" in accept:
+                proto = "https" if _is_https_request(request) else "http"
+                fwd_host = (
+                    request.headers.get("x-forwarded-host")
+                    or request.headers.get("host")
+                    or ""
+                ).split(":", 1)[0].strip().lower()
+                if fwd_host.startswith("pgadmin-"):
+                    dash_host = fwd_host[len("pgadmin-") :]
+                elif cookie_domain:
+                    dash_host = f"hackathon.{cookie_domain}"
+                else:
+                    dash_host = fwd_host
+                loc = f"{proto}://{dash_host}/#live" if dash_host else "/#live"
+                return Response(
+                    status_code=302,
+                    headers={"Location": loc, "Cache-Control": "no-store"},
+                )
+            return JSONResponse(
+                {"error": "authentication required"},
+                status_code=401,
+                headers={"Cache-Control": "no-store"},
+            )
+        if not role_at_least(user.role, "OPERATOR"):
+            return JSONResponse(
+                {"error": f"requires role OPERATOR or higher (current: {user.role})"},
+                status_code=403,
+                headers={"Cache-Control": "no-store"},
+            )
+        email_domain = cookie_domain or "naumann.cloud"
+        pgadmin_user = (
+            f"admin@{email_domain}" if user.role.upper() == "ADMIN" else f"operator@{email_domain}"
+        )
+        secret_seed = rt.config.internal_bpmn_token or rt.config.session_secret
+        ws_secret = derive_pgadmin_webserver_secret(secret_seed) if secret_seed else ""
+        return JSONResponse(
+            {"status": "ok", "pgadmin_user": pgadmin_user, "role": user.role},
+            headers={
+                "X-Forwarded-User": pgadmin_user,
+                "X-Pgadmin-Webserver-Secret": ws_secret,
+                "Cache-Control": "no-store",
+            },
+        )
 
     async def profile_endpoint(request: Request) -> JSONResponse:
         user = _resolve_user(request)
@@ -896,6 +990,7 @@ def create_app(
         Route("/api/auth/login", auth_login_endpoint, methods=["POST"]),
         Route("/api/auth/logout", auth_logout_endpoint, methods=["POST"]),
         Route("/api/auth/me", auth_me_endpoint, methods=["GET"]),
+        Route("/api/auth/pgadmin-sso", pgadmin_sso_endpoint, methods=["GET"]),
         Route("/api/profile", profile_endpoint, methods=["GET", "PUT"]),
         Route("/api/clearing/status", clearing_status_endpoint, methods=["GET"]),
         Route("/api/clearing/run", clearing_run_endpoint, methods=["POST"]),

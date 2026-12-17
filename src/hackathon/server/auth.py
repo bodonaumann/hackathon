@@ -21,8 +21,19 @@ from typing import Any
 import httpx
 
 SESSION_COOKIE_NAME = "hackathon_session"
+PGADMIN_SSO_COOKIE_NAME = "hackathon_sso"
+PGADMIN_SESSION_COOKIE_NAME = "pga4_session"
 INSPECTOR_SESSION_COOKIE_NAME = "JSESSIONID"
 DEFAULT_SESSION_TTL_S = 12 * 3600
+
+
+def derive_pgadmin_webserver_secret(secret_seed: str) -> str:
+    """Derive deterministic 64-hex-char shared secret for pgAdmin WEBSERVER_SHARED_SECRET."""
+    return hmac.new(
+        secret_seed.encode("utf-8"),
+        b"hackathon-pgadmin-webserver-v1",
+        hashlib.sha256,
+    ).hexdigest()
 
 
 def _extract_set_cookie_value(headers: httpx.Headers, cookie_name: str) -> str:
