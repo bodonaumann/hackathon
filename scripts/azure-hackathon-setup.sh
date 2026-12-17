@@ -17,17 +17,17 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 # Defaults (override via CLI flags or environment variables)
 STATE_DIR="${HACKATHON_AZURE_STATE_DIR:-$HOME/.config/hackathon/azure-cloud}"
 AZURE_RESOURCE_GROUP="${AZURE_RESOURCE_GROUP:-rg-hackathon}"
-AZURE_LOCATION="${AZURE_LOCATION:-westeurope}"
+AZURE_LOCATION="${AZURE_LOCATION:-eastus2}"
 SP_NAME="${SP_NAME:-sp-hackathon-ops}"
 ADMIN_USER="${ADMIN_USER:-hackathon}"
 REPO_URL="${REPO_URL:-https://github.com/bodonaumann/hackathon.git}"
 REPO_BRANCH="${REPO_BRANCH:-main}"
 
-WORKSPACE_SKU="${WORKSPACE_SKU:-Standard_D4s_v5}"
-H100_SKU="${H100_SKU:-Standard_NC40ads_H100_v5}"
+WORKSPACE_SKU="${WORKSPACE_SKU:-Standard_D4s_v6}"
+H100_SKU="${H100_SKU:-Standard_NCC40ads_H100_v5}"
 H100_COUNT="${H100_COUNT:-1}"
 H100_SPOT="${H100_SPOT:-false}"
-WEB_SKU="${WEB_SKU:-Standard_D2s_v5}"
+WEB_SKU="${WEB_SKU:-Standard_D2s_v6}"
 WITH_WEB="${WITH_WEB:-false}"
 WEB_DOMAIN="${WEB_DOMAIN:-}"
 MODEL_DOMAIN="${MODEL_DOMAIN:-}"
@@ -48,16 +48,11 @@ LOCAL_MODEL_ID="${LOCAL_MODEL_ID:-}"
 LOCAL_MODEL_KEY_FILE="${LOCAL_MODEL_KEY_FILE:-$HOME/.config/vlm-cli-poc.env}"
 LOCAL_WEB_URL="${LOCAL_WEB_URL:-https://hackathon.naumann.cloud}"
 
-TMP_FILES=()
-TMP_DIRS=()
+SESSION_TMP_ROOT="${HACKATHON_TMP_ROOT:-$HOME/.cache/hackathon-azure-tmp}/run-$$"
 cleanup() {
-  local f d
-  for f in "${TMP_FILES[@]:-}"; do
-    [ -n "$f" ] && rm -f "$f" 2>/dev/null || true
-  done
-  for d in "${TMP_DIRS[@]:-}"; do
-    [ -n "$d" ] && rm -rf "$d" 2>/dev/null || true
-  done
+  if [ "${BASHPID:-$$}" = "$$" ] && [ -n "${SESSION_TMP_ROOT:-}" ]; then
+    rm -rf "$SESSION_TMP_ROOT" 2>/dev/null || true
+  fi
 }
 trap cleanup EXIT INT TERM
 
@@ -83,13 +78,13 @@ Commands:
 Options:
   --state-dir PATH       Local secret/state dir outside git (default: ~/.config/hackathon/azure-cloud)
   --rg NAME              Azure Resource Group (default: rg-hackathon)
-  --location REGION      Azure region (default: westeurope; also check swedencentral, eastus2 for H100 quota)
+  --location REGION      Azure region (default: eastus2; also check centralus, swedencentral, westeurope for quota)
   --sp-name NAME         Service Principal display name (default: sp-hackathon-ops)
   --admin-user USER      Linux VM admin username (default: hackathon)
   --repo-url URL         Central git repo URL (default: https://github.com/bodonaumann/hackathon.git)
   --repo-branch BRANCH   Git branch to check out on VMs (default: main)
-  --workspace-sku SKU    Workspace VM SKU (default: Standard_D4s_v5)
-  --h100-sku SKU         H100 VM SKU (default: Standard_NC40ads_H100_v5; Confidential: Standard_NCC40ads_H100_v5)
+  --workspace-sku SKU    Workspace VM SKU (default: Standard_D4s_v6)
+  --h100-sku SKU         H100 VM SKU (default: Standard_NCC40ads_H100_v5; non-confidential: Standard_NC40ads_H100_v5)
   --h100-count N         Number of H100 VMs to spin up (default: 1)
   --spot                 Use Azure Spot priority for H100 VMs (cheaper, preemptible)
   --model ID             HuggingFace model ID for vLLM (default: Qwen/Qwen3-32B-FP8)
@@ -97,7 +92,7 @@ Options:
   --max-model-len N      vLLM --max-model-len (default: 32768)
   --hf-token TOKEN       Optional HuggingFace token for gated models
   --with-web             Also provision the dedicated page-serving Web VM
-  --web-sku SKU          Web VM SKU (default: Standard_D2s_v5)
+  --web-sku SKU          Web VM SKU (default: Standard_D2s_v6)
   --web-domain HOST      Public DNS domain for automatic Caddy HTTPS on Web VM (optional)
   --model-domain HOST    Optional DNS domain for direct HTTPS model gateway on Workspace VM
   --allowed-cidr CIDR    CIDR allowed for SSH (default: auto-detect caller public IP /32)
@@ -139,18 +134,20 @@ resolve_hermes() {
 }
 
 make_tmp_file() {
+  mkdir -p "$SESSION_TMP_ROOT"
+  chmod 700 "$(dirname "$SESSION_TMP_ROOT")" "$SESSION_TMP_ROOT"
   local f
-  f="$(mktemp)"
+  f="$(mktemp "$SESSION_TMP_ROOT/tmp.XXXXXXXXXX")"
   chmod 600 "$f"
-  TMP_FILES+=("$f")
   printf '%s' "$f"
 }
 
 make_tmp_dir() {
+  mkdir -p "$SESSION_TMP_ROOT"
+  chmod 700 "$(dirname "$SESSION_TMP_ROOT")" "$SESSION_TMP_ROOT"
   local d
-  d="$(mktemp -d)"
+  d="$(mktemp -d "$SESSION_TMP_ROOT/dir.XXXXXXXXXX")"
   chmod 700 "$d"
-  TMP_DIRS+=("$d")
   printf '%s' "$d"
 }
 
@@ -267,7 +264,7 @@ server {
 
     location / {
         default_type application/json;
-        return 503 '{"error":"no H100 VMs provisioned yet — run scripts/operator.sh h100-up"}\n';
+        return 503 '{"error":"no H100 VMs provisioned yet - run scripts/operator.sh h100-up"}\n';
     }
 }
 EOF
@@ -461,6 +458,7 @@ ADMIN_TOKEN=\$(python3 -c 'import secrets; print(secrets.token_hex(24))')
 DEMO_GENERATOR_ENABLED=true
 WEB_SITE_ADDRESS=${site_addr}
 ENV_EOF
+  chown "${ADMIN_USER}:${ADMIN_USER}" /etc/hackathon/demo.env
   chmod 600 /etc/hackathon/demo.env
 fi
 
@@ -499,8 +497,13 @@ ensure_network() {
 
   az_cmd network nsg create --resource-group "$AZURE_RESOURCE_GROUP" --name nsg-workspace --location "$AZURE_LOCATION" --output none
   az_cmd network nsg rule create --resource-group "$AZURE_RESOURCE_GROUP" --nsg-name nsg-workspace \
-    --name allow-ssh --priority 100 --direction Inbound --access Allow --protocol Tcp \
-    --source-address-prefixes "$cidr" --destination-port-ranges 22 --output none
+    --name allow-ssh-vnet --priority 100 --direction Inbound --access Allow --protocol Tcp \
+    --source-address-prefixes VirtualNetwork --destination-port-ranges 22 --output none
+  if [ -n "$cidr" ] && [ "$cidr" != "VirtualNetwork" ]; then
+    az_cmd network nsg rule create --resource-group "$AZURE_RESOURCE_GROUP" --nsg-name nsg-workspace \
+      --name allow-ssh --priority 105 --direction Inbound --access Allow --protocol Tcp \
+      --source-address-prefixes "$cidr" --destination-port-ranges 22 --output none
+  fi
   if [ -n "$MODEL_DOMAIN" ]; then
     az_cmd network nsg rule create --resource-group "$AZURE_RESOURCE_GROUP" --nsg-name nsg-workspace \
       --name allow-https-gateway --priority 110 --direction Inbound --access Allow --protocol Tcp \
@@ -509,8 +512,13 @@ ensure_network() {
 
   az_cmd network nsg create --resource-group "$AZURE_RESOURCE_GROUP" --name nsg-h100 --location "$AZURE_LOCATION" --output none
   az_cmd network nsg rule create --resource-group "$AZURE_RESOURCE_GROUP" --nsg-name nsg-h100 \
-    --name allow-ssh --priority 100 --direction Inbound --access Allow --protocol Tcp \
-    --source-address-prefixes "$cidr" --destination-port-ranges 22 --output none
+    --name allow-ssh-vnet --priority 100 --direction Inbound --access Allow --protocol Tcp \
+    --source-address-prefixes VirtualNetwork --destination-port-ranges 22 --output none
+  if [ -n "$cidr" ] && [ "$cidr" != "VirtualNetwork" ]; then
+    az_cmd network nsg rule create --resource-group "$AZURE_RESOURCE_GROUP" --nsg-name nsg-h100 \
+      --name allow-ssh --priority 105 --direction Inbound --access Allow --protocol Tcp \
+      --source-address-prefixes "$cidr" --destination-port-ranges 22 --output none
+  fi
   az_cmd network nsg rule create --resource-group "$AZURE_RESOURCE_GROUP" --nsg-name nsg-h100 \
     --name allow-vllm-vnet --priority 110 --direction Inbound --access Allow --protocol Tcp \
     --source-address-prefixes VirtualNetwork --destination-port-ranges 8000 --output none
@@ -523,11 +531,13 @@ ensure_web_nsg() {
   local cidr="$1"
   az_cmd network nsg create --resource-group "$AZURE_RESOURCE_GROUP" --name nsg-web --location "$AZURE_LOCATION" --output none
   az_cmd network nsg rule create --resource-group "$AZURE_RESOURCE_GROUP" --nsg-name nsg-web \
-    --name allow-ssh-vnet --priority 95 --direction Inbound --access Allow --protocol Tcp \
+    --name allow-ssh-vnet --priority 100 --direction Inbound --access Allow --protocol Tcp \
     --source-address-prefixes VirtualNetwork --destination-port-ranges 22 --output none
-  az_cmd network nsg rule create --resource-group "$AZURE_RESOURCE_GROUP" --nsg-name nsg-web \
-    --name allow-ssh --priority 100 --direction Inbound --access Allow --protocol Tcp \
-    --source-address-prefixes "$cidr" --destination-port-ranges 22 --output none
+  if [ -n "$cidr" ] && [ "$cidr" != "VirtualNetwork" ]; then
+    az_cmd network nsg rule create --resource-group "$AZURE_RESOURCE_GROUP" --nsg-name nsg-web \
+      --name allow-ssh --priority 105 --direction Inbound --access Allow --protocol Tcp \
+      --source-address-prefixes "$cidr" --destination-port-ranges 22 --output none
+  fi
   az_cmd network nsg rule create --resource-group "$AZURE_RESOURCE_GROUP" --nsg-name nsg-web \
     --name allow-http-https --priority 110 --direction Inbound --access Allow --protocol Tcp \
     --source-address-prefixes Internet --destination-port-ranges 80 443 --output none
@@ -540,21 +550,25 @@ create_h100_vm() {
   ci_file="$(make_tmp_file)"
   render_h100_cloud_init "$ci_file"
 
+  local vm_img="$VM_IMAGE"
   local extra_args=()
   if [ "$H100_SPOT" = "true" ]; then
     extra_args+=(--priority Spot --eviction-policy Deallocate --max-price -1)
   fi
   if [[ "$H100_SKU" == *NCC* ]]; then
     extra_args+=(--security-type ConfidentialVM --os-disk-security-encryption-type VMGuestStateOnly --enable-vtpm true --enable-secure-boot true)
+    if [ "$vm_img" = "Canonical:ubuntu-24_04-lts:server:latest" ]; then
+      vm_img="Canonical:ubuntu-24_04-lts:cvm:latest"
+    fi
   fi
 
-  log "Creating H100 GPU VM $vm_name ($H100_SKU, model=$MODEL_ID, spot=$H100_SPOT)..."
+  log "Creating H100 GPU VM $vm_name ($H100_SKU, image=$vm_img, model=$MODEL_ID, spot=$H100_SPOT)..."
   az_cmd vm create \
     --resource-group "$AZURE_RESOURCE_GROUP" \
     --name "$vm_name" \
     --location "$AZURE_LOCATION" \
     --size "$H100_SKU" \
-    --image "$VM_IMAGE" \
+    --image "$vm_img" \
     --admin-username "$ADMIN_USER" \
     --ssh-key-values "${SSH_KEY_PATH}.pub" \
     --vnet-name "$VNET_NAME" \
@@ -562,7 +576,7 @@ create_h100_vm() {
     --nsg nsg-h100 \
     --public-ip-address "" \
     --os-disk-size-gb 256 \
-    --custom-data "@${ci_file}" \
+    --custom-data "${ci_file}" \
     --tags role=h100 project=hackathon \
     "${extra_args[@]}" \
     --output none
@@ -599,7 +613,7 @@ create_workspace_vm() {
     --nsg nsg-workspace \
     --public-ip-sku Standard \
     --os-disk-size-gb 128 \
-    --custom-data "@${ci_file}" \
+    --custom-data "${ci_file}" \
     --tags role=workspace project=hackathon \
     --output none
 
@@ -636,7 +650,7 @@ create_web_vm() {
     --nsg nsg-web \
     --public-ip-sku Standard \
     --os-disk-size-gb 64 \
-    --custom-data "@${ci_file}" \
+    --custom-data "${ci_file}" \
     --tags role=web project=hackathon \
     --output none
 
@@ -1109,7 +1123,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     init-key) cmd_init_key ;;
     bootstrap-workspace) cmd_bootstrap_workspace ;;
     provision) cmd_provision ;;
-    all) cmd_init_key && cmd_provision ;;
+    all) cmd_init_key; cmd_provision ;;
     scale-h100) cmd_scale_h100 ;;
     web) cmd_web ;;
     verify-local) cmd_verify_local ;;

@@ -43,17 +43,24 @@ def load_vms():
 def save_vms(vms):
     vms_state_path.write_text(json.dumps(vms), encoding="utf-8")
 
-# Capture --custom-data @<file> before the temp file is cleaned up
+# Capture --custom-data <file> before the temp file is cleaned up.
+# NOTE: `az vm create --custom-data` takes a bare file path (NOT `@file`), and on hosts
+# using a containerized `az` wrapper (mounting `$HOME` and `$PWD`, not `/tmp`), the temp
+# file must live under `$HOME` (or `HACKATHON_TMP_ROOT`) and exist with 0600 permissions.
+custom_data_modes = {{}}
 for i, tok in enumerate(args):
-    if tok == "--custom-data" and i + 1 < len(args) and args[i + 1].startswith("@"):
-        src = Path(args[i + 1][1:])
+    if tok == "--custom-data" and i + 1 < len(args) and not args[i + 1].startswith("@"):
+        src = Path(args[i + 1])
         vm_name = "unknown"
         if "--name" in args:
             vm_name = args[args.index("--name") + 1]
         if src.is_file():
+            # Real Azure CLI encodes custom_data with latin-1 before base64-encoding.
+            src.read_text(encoding="utf-8").encode("latin-1")
+            custom_data_modes[vm_name] = oct(src.stat().st_mode & 0o777)
             shutil.copyfile(src, ci_dir / f"{{vm_name}}.sh")
 
-rec = {{"args": args, "azure_config_dir": os.environ.get("AZURE_CONFIG_DIR", "")}}
+rec = {{"args": args, "azure_config_dir": os.environ.get("AZURE_CONFIG_DIR", ""), "custom_data_modes": custom_data_modes}}
 with log_path.open("a", encoding="utf-8") as fh:
     fh.write(json.dumps(rec) + "\\n")
 
@@ -241,6 +248,14 @@ def test_full_lifecycle_init_key_provision_scale_teardown(tmp_path: Path) -> Non
     assert len(vm_creates) == 4  # 2 H100 + 1 workspace + 1 web
     for c in vm_creates:
         assert c["azure_config_dir"], "VM create must run inside isolated SP AZURE_CONFIG_DIR"
+        cd_val = c["args"][c["args"].index("--custom-data") + 1]
+        assert not cd_val.startswith("@"), f"--custom-data must not use @ prefix: {cd_val}"
+        assert not cd_val.startswith("/tmp/"), (
+            f"--custom-data must live under $HOME (not /tmp) so containerized az wrappers see it: {cd_val}"
+        )
+        vm_n = c["args"][c["args"].index("--name") + 1]
+        assert c["custom_data_modes"].get(vm_n) == "0o600"
+        assert not Path(cd_val).exists(), f"temp custom-data file leaked after exit: {cd_val}"
 
     # Verify H100 VMs have NO public IP and Confidential + Spot flags applied
     h100_creates = [
@@ -252,11 +267,15 @@ def test_full_lifecycle_init_key_provision_scale_teardown(tmp_path: Path) -> Non
         assert c["args"][c["args"].index("--public-ip-address") + 1] == ""
         assert "--security-type" in c["args"]
         assert "ConfidentialVM" in c["args"]
+        assert c["args"][c["args"].index("--image") + 1] == "Canonical:ubuntu-24_04-lts:cvm:latest"
         assert "--priority" in c["args"]
         assert "Spot" in c["args"]
 
-    # Verify NSG blocks Internet -> port 8000 on nsg-h100
+    # Verify NSG rules all obey Azure's [100, 4096] priority range and block Internet -> port 8000 on nsg-h100
     nsg_rules = [c["args"] for c in calls if c["args"][:4] == ["network", "nsg", "rule", "create"]]
+    for r in nsg_rules:
+        prio = int(r[r.index("--priority") + 1])
+        assert 100 <= prio <= 4096, f"Azure NSG priority out of [100, 4096]: {prio} in {r}"
     assert any(
         "nsg-h100" in r and "deny-vllm-internet" in r and "Deny" in r and "8000" in r
         for r in nsg_rules
@@ -617,3 +636,15 @@ for a in args:
     assert r_all.returncode == 0, r_all.stdout + r_all.stderr
     calls_final = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines()]
     assert any(c["args"][:2] == ["group", "delete"] and "rg-op-test" in c["args"] for c in calls_final)
+
+    # Every NSG rule priority must stay within Azure ARM's [100, 4096] range, and operator.sh
+    # commands (h100-up / web-up) must never clobber allow-ssh's caller CIDR with VirtualNetwork.
+    op_nsg_rules = [
+        c["args"] for c in calls_final if c["args"][:4] == ["network", "nsg", "rule", "create"]
+    ]
+    for r in op_nsg_rules:
+        prio = int(r[r.index("--priority") + 1])
+        assert 100 <= prio <= 4096, f"Azure NSG priority out of [100, 4096]: {prio} in {r}"
+        if r[r.index("--name") + 1] == "allow-ssh":
+            src_prefix = r[r.index("--source-address-prefixes") + 1]
+            assert src_prefix == "203.0.113.5/32", f"allow-ssh clobbered with {src_prefix}"

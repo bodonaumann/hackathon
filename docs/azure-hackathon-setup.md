@@ -53,11 +53,11 @@ On your laptop (Linux, macOS, or Windows WSL):
 
 ### Check H100 GPU Quota Early
 
-New Azure subscriptions sometimes start with `0` H100 quota in certain regions. Check which region already has H100 capacity (commonly `westeurope`, `swedencentral`, or `eastus2`):
+New Azure subscriptions sometimes start with `0` H100 quota (or `locationineligible` restrictions) in certain regions. Check which region already has H100 capacity (commonly `eastus2`, `centralus`, `swedencentral`, or `westeurope`):
 
 ```bash
 az login --use-device-code
-az vm list-usage --location westeurope -o table | grep -iE 'ncads|h100|ncc'
+az vm list-usage --location eastus2 -o table | grep -iE 'ncads|h100|ncc|dsv6'
 ```
 
 Each single-H100 VM needs `40` vCPUs. Pick a region with a non-zero `Limit` for `--location` below.
@@ -75,7 +75,7 @@ From the root of this repository on your laptop:
 ```bash
 bash scripts/azure-hackathon-setup.sh init-key \
   --rg rg-hackathon \
-  --location westeurope
+  --location eastus2
 ```
 
 This creates Resource Group `rg-hackathon`, creates the RG-scoped Service Principal (`sp-hackathon-ops`), generates a dedicated SSH key (`hackathon_ed25519`) and random model key (`HACKATHON_LLM_API_KEY`), writes `~/.config/hackathon/azure-cloud/azure.env` (`chmod 600`), and verifies the key works.
@@ -134,7 +134,7 @@ If you prefer using your browser (or have MFA/browser-only admin access), follow
    AZURE_CLIENT_ID=<Application-client-ID>
    AZURE_CLIENT_SECRET=<Client-secret-Value>
    AZURE_RESOURCE_GROUP=rg-hackathon
-   AZURE_LOCATION=westeurope
+   AZURE_LOCATION=eastus2
    HACKATHON_LLM_API_KEY=hk-$(python3 -c 'import secrets; print(secrets.token_hex(24))')
    SSH_KEY_PATH=$HOME/.config/hackathon/azure-cloud/hackathon_ed25519
    EOF
@@ -158,7 +158,7 @@ bash scripts/azure-hackathon-setup.sh bootstrap-workspace
 
 **What this does:**
 1. Creates the private Azure VNet (`10.42.0.0/16`) and tight firewall rules (NSGs).
-2. Creates `vm-hackathon-workspace` (`Standard_D4s_v5`) with Azure CLI (`az`), `uv`, Python 3.12, `git`, `nginx`, `tmux`, `/srv/hackathon`, and `hermes` CLI pre-installed.
+2. Creates `vm-hackathon-workspace` (`Standard_D4s_v6`) with Azure CLI (`az`), `uv`, Python 3.12, `git`, `nginx`, `tmux`, `/srv/hackathon`, and `hermes` CLI pre-installed.
 3. Waits for SSH and copies your scoped `azure.env` + SSH keypair (`chmod 600`) securely onto the Workspace VM via `scp` (never through cloud-init metadata).
 
 Now SSH into the Workspace VM—**this is your operator control center for the rest of the hackathon:**
@@ -189,12 +189,12 @@ Shows every Azure VM, power state, direct private-VNet H100 `/v1/models` health,
 ```bash
 bash scripts/operator.sh h100-up \
   --count 1 \
-  --sku Standard_NC40ads_H100_v5 \
+  --sku Standard_NCC40ads_H100_v5 \
   --model Qwen/Qwen3-32B-FP8
 ```
 
 - **Need more GPUs later?** Re-run with `--count 2` or `--count 3`—it adds the extra H100s and hot-reloads local `nginx` automatically (zero laptop changes needed).
-- **Confidential H100:** `--sku Standard_NCC40ads_H100_v5`.
+- **Non-confidential H100 (where `NCads` quota exists):** `--sku Standard_NC40ads_H100_v5`.
 - **Cheaper Spot GPUs:** add `--spot`.
 - **What `h100-up` does automatically:** creates private-only H100 VM(s) (no public IP, port `8000` blocked from internet), updates `/etc/nginx/conf.d/hackathon-vllm.conf` + reloads `nginx`, updates `~/.hermes/config.yaml`, waits until vLLM `/v1/models` answers `200 OK` over the private VNet, runs a `hermes chat -Q` smoke check, and refreshes the Windows team bundle!
 
@@ -269,7 +269,7 @@ This installs `uv` + `hermes-agent`, writes `%USERPROFILE%\.hermes\config.yaml` 
 
 If you ever want to set up the dashboard web server by hand on any clean Ubuntu 24.04 VM:
 
-1. Create a small VM (e.g. `Standard_D2s_v5`, 2 vCPU / 8 GB RAM / 64 GB disk) with ports **80** and **443** open to the internet and **22** restricted to your IP/VNet.
+1. Create a small VM (e.g. `Standard_D2s_v6`, 2 vCPU / 8 GB RAM / 64 GB disk) with ports **80** and **443** open to the internet and **22** restricted to your IP/VNet.
 2. Install Docker + Compose plugin + `uv`:
    ```bash
    curl -fsSL https://get.docker.com | sudo sh
