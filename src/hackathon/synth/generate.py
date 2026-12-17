@@ -801,7 +801,11 @@ def generate_dataset(
         else:
             segment_code = "PRIVATE" if rng.random() < 0.94 else "COMMERCIAL"
 
-        acct_type_code = "0003" if segment_code == "COMMERCIAL" or rng.random() < 0.28 else "0001"
+        if segment_code == "COMMERCIAL":
+            acct_type_code = "0001"
+        else:
+            acct_type_roll = rng.random()
+            acct_type_code = "0003" if acct_type_roll < 0.18 else ("0002" if acct_type_roll < 0.28 else "0001")
         pref_cycle_day = rng.randint(8, 18)
         open_years_ago = rng.randint(2, 22)
         open_date = dt.date(

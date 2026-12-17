@@ -413,7 +413,11 @@ def map_ibm_credit_card(
             # High-income users with multiple structures have their Credit account as COMMERCIAL
             is_com = income >= 100_000 and len(by_type) >= 2 and bucket == "CREDIT"
             seg_code = "COMMERCIAL" if is_com else "PRIVATE"
-            acct_type = "0003" if bucket == "CREDIT" else "0001"
+            acct_type = (
+                "0001"
+                if is_com
+                else ("0001" if slot_i == 1 else ("0002" if slot_i == 2 else "0003"))
+            )
             tla_id = f"IBMCC_TLA_{u_idx:04d}" if is_com else aid
 
             raw_limits = [max(500.0, _parse_money(c.get("Credit Limit", "5000")) * USD_TO_CHF) for c in grp_cards]
@@ -907,8 +911,13 @@ def map_ibm_aml(
             stmt_rows.extend(s_rows)
             txn_rows.extend(p_txns)
 
+            acct_type = (
+                "0001"
+                if is_com
+                else ("0001" if a_pos == 1 else ("0002" if a_pos == 2 else "0003"))
+            )
             acct_rows.append([
-                "AML1", "0003" if is_com else "0001", aid, cid,
+                "AML1", acct_type, aid, cid,
                 _fmt_chf(acct_limit_chf), _fmt_chf(cash_limit_chf),
                 str(months), "28", str(len(acct_card_rows)),
                 str(final_bal_r), auto_st, "", "1" if fp_code == "FULL" else "0",

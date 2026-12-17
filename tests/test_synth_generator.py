@@ -96,6 +96,16 @@ def test_baseline_schema_determinism_sample_and_contract_roundtrip(tmp_path: Pat
     assert set(gt.columns) >= {"account_id", "payment_class", "spend_persona", "trajectory_class"}
     assert set(gt["account_id"]) == set(bundle.accounts["account_id"])
 
+    # account_type_code semantics: COMMERCIAL emits 0001 (HAKA only); PRIVATE emits 0001/0002/0003 (HAKA/2.KA/ZUKA)
+    com_atcs = set(
+        bundle.accounts.loc[bundle.accounts["segment_code"] == "COMMERCIAL", "account_type_code"]
+    )
+    priv_atcs = set(
+        bundle.accounts.loc[bundle.accounts["segment_code"] == "PRIVATE", "account_type_code"]
+    )
+    assert com_atcs <= {"0001"}
+    assert priv_atcs == {"0001", "0002", "0003"}
+
 
 def test_five_variation_cluster_scenarios_shift_as_specified(tmp_path: Path) -> None:
     scenarios = [

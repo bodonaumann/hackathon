@@ -603,6 +603,33 @@ def _fmt_dt(dt_val: Any, raw_val: Any) -> str:
 
 _CARD_STATUS_RANK: dict[str, int] = {"READY": 0, "CLOSED": 1, "BLOCKED": 2}
 _VALID_CARD_TYPES: frozenset[str] = frozenset({"HAKA", "2.KA", "ZUKA"})
+_ACCOUNT_TYPE_TO_CARD_TYPE: dict[str, str] = {
+    "0001": "HAKA",
+    "1": "HAKA",
+    "HAKA": "HAKA",
+    "0002": "2.KA",
+    "2": "2.KA",
+    "2.KA": "2.KA",
+    "2KA": "2.KA",
+    "0003": "ZUKA",
+    "3": "ZUKA",
+    "ZUKA": "ZUKA",
+}
+
+
+def resolve_account_type_card_role(account_type_code: str, struct_type: str = "PRIVATE") -> str:
+    """Resolve accounts.account_type_code to Swiss card role (HAKA, 2.KA, ZUKA).
+
+    Commercial accounts only have HAKA cards (nested under KOST), never 2.KA or ZUKA.
+    Private accounts map 0001/HAKA -> HAKA, 0002/2.KA -> 2.KA, 0003/ZUKA -> ZUKA
+    (returning '' when account_type_code is blank or unmapped).
+    """
+    if str(struct_type or "").strip().upper() == "COMMERCIAL":
+        return "HAKA"
+    raw = str(account_type_code or "").strip().upper()
+    if not raw:
+        return ""
+    return _ACCOUNT_TYPE_TO_CARD_TYPE.get(raw) or _ACCOUNT_TYPE_TO_CARD_TYPE.get(raw.lstrip("0"), "")
 
 
 def _extract_kost_levels(row: Any, fallback_row: Any | None = None) -> list[str]:
@@ -951,8 +978,8 @@ def _build_customer_structures(
                         cohold_accts_by_cust.setdefault(cid, []).append(aid)
 
     # 4b. Derive Swiss hierarchy per account:
-    #     PRIVATE:    TLA -> HAKA (main owner card), 2.KA (secondary owner cards), ZUKA (partner cards)
-    #     COMMERCIAL: TLA -> KOST (up to 4 levels; explicit KOST cols or branch_code proxy) -> HAKA (all cards)
+    #     PRIVATE:    TLA -> Account (account_type_code: 0001=HAKA, 0002=2.KA, 0003=ZUKA; no KOST) -> Plastic
+    #     COMMERCIAL: TLA -> KOST (up to 4 levels; explicit KOST cols or branch_code proxy) -> HAKA only (no 2.KA/ZUKA)
     acct_hier: dict[str, dict[str, Any]] = {}
     tot_haka = 0
     tot_2ka = 0
@@ -964,6 +991,7 @@ def _build_customer_structures(
 
     for aid, m in acct_meta.items():
         stype = m["struct_type"]
+        acct_role = resolve_account_type_card_role(m["atype"], stype)
         acards = cards_by_acct.get(aid, [])
         if stype == "COMMERCIAL":
             com_tla_cnt += 1
@@ -982,8 +1010,7 @@ def _build_customer_structures(
                 next((c["branch"] for c in acards if c.get("branch")), "MAIN"),
             )
             for card in acards:
-                if card["card_type"] not in _VALID_CARD_TYPES:
-                    card["card_type"] = "HAKA"
+                card["card_type"] = "HAKA"
                 if has_explicit_kost:
                     kid = card.get("_kost_id", "")
                     lvls = (
@@ -1013,7 +1040,7 @@ def _build_customer_structures(
             h_depth = 2 if acards else 1
             max_levels = 2
             owner_cards = [c for c in acards if c["role"] == "OWNER"]
-            # Pick deterministic main card (HAKA): physical > virtual, READY > CLOSED > BLOCKED, earliest issue
+            # Fallback main card (HAKA) only when account_type_code is blank/unmapped
             owner_sorted = sorted(
                 owner_cards,
                 key=lambda c: (
@@ -1028,7 +1055,9 @@ def _build_customer_structures(
                 card["kost_path"] = ""
                 if card["card_type"] in _VALID_CARD_TYPES:
                     continue
-                if card["role"] != "OWNER":
+                if acct_role in _VALID_CARD_TYPES:
+                    card["card_type"] = acct_role
+                elif card["role"] != "OWNER":
                     card["card_type"] = "ZUKA"
                 elif card["id"] == haka_id:
                     card["card_type"] = "HAKA"
@@ -1045,6 +1074,7 @@ def _build_customer_structures(
         tot_zuka += c_counts["ZUKA"]
         acct_hier[aid] = {
             "struct_type": stype,
+            "atype_role": acct_role,
             "tla_id": m["tla_id"],
             "hierarchy_depth": h_depth,
             "max_levels": max_levels,
@@ -1163,6 +1193,7 @@ def _build_customer_structures(
             "cid": cid,
             "cname": cust_info.get(cid, {}).get("name", cid),
             "atype": m["atype"],
+            "atype_role": ah["atype_role"],
             "bal": m["bal"],
             "is_closed": m.get("man_st", "").upper() == "CLOS",
             "cards_n": c_cards,
@@ -1287,6 +1318,7 @@ def _build_customer_structures(
                 "owner_cid": owner_cid,
                 "owner_name": cust_info.get(owner_cid, {}).get("name", owner_cid),
                 "atype": m.get("atype", ""),
+                "atype_role": ah.get("atype_role", ""),
                 "seg": m.get("seg", ""),
                 "fp": fp_v,
                 "inst": m.get("inst", ""),
@@ -2335,6 +2367,7 @@ def _serialize_dataset(
             "cid": lm.get("cid", ""),
             "cname": lm.get("cname", ""),
             "atype": lm.get("atype", ""),
+            "atype_role": lm.get("atype_role", ""),
             "bal": lm.get("bal", 0.0),
             "is_closed": lm.get("is_closed", False),
             "cards_n": lm.get("cards_n", 0),
@@ -5099,11 +5132,12 @@ function renderHierarchySvg(s, cardById) {
   };
 
   const acctStatusLbl = s.is_closed ? "CLOSED (CLOS)" : "OPEN";
+  const privRoleLbl = !isCom && s.atype_role ? ` · ${s.atype_role}` : "";
   const privAcctNode = {
     kind: "ACCOUNT",
-    badge: `ACCOUNT · ${acctStatusLbl}`,
+    badge: `ACCOUNT${privRoleLbl} · ${acctStatusLbl}`,
     title: trim(s.aid, 18),
-    sub: trim(`${s.fp === "MINP" ? "Min-Pay" : "Full-Pay"} · ${fmtChf(s.limit)} · ${s.plastic_txns || 0} txns`, 26),
+    sub: trim(`${s.atype ? `Type ${s.atype} · ` : ""}${s.fp === "MINP" ? "Min-Pay" : "Full-Pay"} · ${fmtChf(s.limit)}`, 26),
     children: (s.cards || []).map(makeCardNode),
   };
 
@@ -5370,7 +5404,7 @@ function renderCustomerDetail() {
                 ${depthTag}
                 ${relTag}
                 ${s.fp ? `<span class="struct-tag">${s.fp === "FULL" ? "Full-Pay" : "Min-Pay"}</span>` : ""}
-                ${s.atype ? `<span class="struct-tag">Type ${esc(s.atype)}</span>` : ""}
+                ${s.atype ? `<span class="struct-tag">Type ${esc(s.atype)}${s.atype_role ? " · " + esc(s.atype_role) : ""}</span>` : ""}
               </div>
               <div style="display:flex;flex-wrap:wrap;gap:4px">${badge(s.seg6, s.seg6_c)} ${badge(s.pay, s.pay_c)} ${badge(s.tr, s.tr_c)}</div>
             </div>
@@ -5390,7 +5424,7 @@ function renderCustomerDetail() {
     const flags = [];
     flags.push(renderHierarchyPills(s.struct_type, s.card_counts, s.kost_n, s.hierarchy_depth));
     if (s.fp) flags.push(`<span class="struct-tag">${s.fp === "FULL" ? "Full-Pay Contract" : "Min-Pay Contract"}</span>`);
-    if (s.atype) flags.push(`<span class="struct-tag">Account Type ${esc(s.atype)}</span>`);
+    if (s.atype) flags.push(`<span class="struct-tag">Account Type ${esc(s.atype)}${s.atype_role ? " (" + esc(s.atype_role) + ")" : ""}</span>`);
     if (s.inst) flags.push(`<span class="struct-tag">Inst ${esc(s.inst)}</span>`);
     if (s.dd) flags.push(`<span class="struct-tag owner">Direct Debit</span>`);
     if (s.ti) flags.push(`<span class="struct-tag multi">Travel Insurance</span>`);
@@ -5608,6 +5642,8 @@ function renderExplorer() {
         (c.struct_tags || []).some(t => t.toLowerCase().includes(q)) ||
         structs.some(s =>
           s.aid.toLowerCase().includes(q) ||
+          (s.atype || "").toLowerCase().includes(q) ||
+          (s.atype_role || "").toLowerCase().includes(q) ||
           (s.ph || "").toLowerCase().includes(q) ||
           (s.tla_id || "").toLowerCase().includes(q) ||
           (s.struct_type || "").toLowerCase().includes(q) ||
@@ -5636,7 +5672,7 @@ function renderExplorer() {
       (!fw || isWatch(a)) &&
       (!fh || isHiddenRisk(a)) &&
       (!fm || a.multi_struct) &&
-      (!q || a.id.toLowerCase().includes(q) || (a.ph || "").toLowerCase().includes(q) || (a.tla_id || "").toLowerCase().includes(q) || (a.struct_type || "").toLowerCase().includes(q) || (a.cid || "").toLowerCase().includes(q) || (a.cname || "").toLowerCase().includes(q) || lbl(a.seg6).toLowerCase().includes(q) || (a.why || "").toLowerCase().includes(q) || a.drv.toLowerCase().includes(q))
+      (!q || a.id.toLowerCase().includes(q) || (a.atype || "").toLowerCase().includes(q) || (a.atype_role || "").toLowerCase().includes(q) || (a.ph || "").toLowerCase().includes(q) || (a.tla_id || "").toLowerCase().includes(q) || (a.struct_type || "").toLowerCase().includes(q) || (a.cid || "").toLowerCase().includes(q) || (a.cname || "").toLowerCase().includes(q) || lbl(a.seg6).toLowerCase().includes(q) || (a.why || "").toLowerCase().includes(q) || a.drv.toLowerCase().includes(q))
     );
   }
   lastFiltered = filtered;

@@ -402,11 +402,12 @@ def test_swiss_hierarchy_private_haka_2ka_zuka_and_commercial_tla_kost(tmp_path:
     accts_df = pd.read_csv(accts_p, dtype=str, keep_default_na=False)
     cards_df = pd.read_csv(cards_p, dtype=str, keep_default_na=False)
 
-    # Account 0: PRIVATE with 1 HAKA (primary physical), 1 2.KA (virtual secondary), 1 ZUKA (partner)
+    # Account 0: PRIVATE fallback when account_type_code is unmapped/blank -> 1 HAKA, 1 2.KA, 1 ZUKA
     priv_aid = accts_df.loc[0, "account_id"]
     priv_cid = accts_df.loc[0, "customer_id"]
     partner_cid = accts_df.loc[3, "customer_id"]
     accts_df.loc[0, "segment_code"] = "PRIVATE"
+    accts_df.loc[0, "account_type_code"] = ""
 
     # Account 1: COMMERCIAL with 3 cards across 2 branches (branch_proxy KOST) — ALL must be HAKA
     com_aid = accts_df.loc[1, "account_id"]
@@ -618,6 +619,155 @@ def test_swiss_hierarchy_private_haka_2ka_zuka_and_commercial_tla_kost(tmp_path:
     assert "HAKA" in html
     assert "2.KA" in html
     assert "ZUKA" in html
+
+
+def test_account_type_code_identifies_private_haka_2ka_zuka_and_commercial_haka_only(
+    tmp_path: Path,
+) -> None:
+    """Pin accounts.account_type_code -> HAKA (0001), 2.KA (0002), ZUKA (0003) on PRIVATE; COMMERCIAL is HAKA-only with KOST."""
+    ds_dir = tmp_path / "atc_hier_ds"
+    generate_dataset(customers_n=12, months=12, end_ym="2026-11", seed=53, out_dir=ds_dir)
+
+    accts_p = ds_dir / "accounts.csv"
+    cards_p = ds_dir / "cards.csv"
+    accts_df = pd.read_csv(accts_p, dtype=str, keep_default_na=False)
+    cards_df = pd.read_csv(cards_p, dtype=str, keep_default_na=False)
+    cards_df["kost_path"] = ""
+
+    # Account 0: PRIVATE 0001 -> HAKA (even if an extra co-holder plastic is attached to the HAKA account)
+    aid_haka = accts_df.loc[0, "account_id"]
+    cid_owner = accts_df.loc[0, "customer_id"]
+    cid_other = accts_df.loc[4, "customer_id"]
+    accts_df.loc[0, "segment_code"] = "PRIVATE"
+    accts_df.loc[0, "account_type_code"] = "0001"
+    # Even if kost_path is present on a PRIVATE card row, PRIVATE never builds KOST
+    cards_df.loc[cards_df["account_id"] == aid_haka, "kost_path"] = "SHOULD_IGNORE/ON_PRIVATE"
+    c0_extra = cards_df[cards_df["account_id"] == aid_haka].iloc[0].copy()
+    c0_extra["card_id"] = "0CHAKAEXTRA00001"
+    c0_extra["card_number_hash"] = "HASH_HAKA_EXTRA_1"
+    c0_extra["pan"] = "4000000099990001"
+    c0_extra["customer_id"] = cid_other
+
+    # Account 1: PRIVATE 0002 -> 2.KA (single primary physical owner card MUST be 2.KA, NOT HAKA)
+    aid_2ka = accts_df.loc[1, "account_id"]
+    accts_df.loc[1, "customer_id"] = cid_owner
+    accts_df.loc[1, "segment_code"] = "PRIVATE"
+    accts_df.loc[1, "account_type_code"] = "0002"
+    cards_df = cards_df[cards_df["account_id"] != aid_2ka].copy()
+    c_2ka = c0_extra.copy()
+    c_2ka["card_id"] = "0CATC2KA00000002"
+    c_2ka["account_id"] = aid_2ka
+    c_2ka["customer_id"] = cid_owner
+    c_2ka["card_number_hash"] = "HASH_ATC_2KA_002"
+    c_2ka["pan"] = "4000000099990002"
+    c_2ka["is_virtual"] = "0"
+    c_2ka["card_status"] = "READY"
+    c_2ka["kost_path"] = ""
+
+    # Account 2: PRIVATE 0003 -> ZUKA partner card (single primary physical owner-matched card MUST be ZUKA, NOT HAKA)
+    aid_zuka = accts_df.loc[2, "account_id"]
+    cid_zuka = accts_df.loc[2, "customer_id"]
+    accts_df.loc[2, "segment_code"] = "PRIVATE"
+    accts_df.loc[2, "account_type_code"] = "0003"
+    cards_df = cards_df[cards_df["account_id"] != aid_zuka].copy()
+    c_zuka = c_2ka.copy()
+    c_zuka["card_id"] = "0CATCZUKA0000003"
+    c_zuka["account_id"] = aid_zuka
+    c_zuka["customer_id"] = cid_zuka
+    c_zuka["card_number_hash"] = "HASH_ATC_ZUKA_03"
+    c_zuka["pan"] = "4000000099990003"
+
+    # Account 3: COMMERCIAL with account_type_code="0003" and partner customer_id -> MUST still be 100% HAKA with KOST (never 2.KA/ZUKA)
+    aid_com = accts_df.loc[3, "account_id"]
+    cid_com = accts_df.loc[3, "customer_id"]
+    accts_df.loc[3, "segment_code"] = "COMMERCIAL"
+    accts_df.loc[3, "account_type_code"] = "0003"
+    cards_df = cards_df[cards_df["account_id"] != aid_com].copy()
+    c_com1 = c_2ka.copy()
+    c_com1["card_id"] = "0CATCCOM00000004"
+    c_com1["account_id"] = aid_com
+    c_com1["customer_id"] = cid_com
+    c_com1["card_number_hash"] = "HASH_ATC_COM_004"
+    c_com1["pan"] = "4000000099990004"
+    c_com1["kost_path"] = "CH/HQ"
+    c_com2 = c_com1.copy()
+    c_com2["card_id"] = "0CATCCOM00000005"
+    c_com2["customer_id"] = cid_other
+    c_com2["card_number_hash"] = "HASH_ATC_COM_005"
+    c_com2["pan"] = "4000000099990005"
+    c_com2["kost_path"] = "CH/HQ/SALES"
+
+    # Account 5: PRIVATE literal "ZUKA" account_type_code -> ZUKA
+    aid_lit = accts_df.loc[5, "account_id"]
+    accts_df.loc[5, "segment_code"] = "PRIVATE"
+    accts_df.loc[5, "account_type_code"] = "ZUKA"
+
+    cards_df = pd.concat(
+        [cards_df, pd.DataFrame([c0_extra, c_2ka, c_zuka, c_com1, c_com2])],
+        ignore_index=True,
+    )
+    accts_df.to_csv(accts_p, index=False)
+    cards_df.to_csv(cards_p, index=False)
+
+    bundle = load_dataset(ds_dir)
+    result = CustomerClassifier(seed=53).fit_predict(bundle)
+    html = render_dashboard_html(datasets={"atc": (bundle, result)})
+    ds = _extract_embedded_data(html)["datasets"]["atc"]
+
+    acct_by_id = {a["id"]: a for a in ds["accounts"]}
+    cust_by_id = {c["cid"]: c for c in ds["customers"]}
+
+    # PRIVATE 0001 -> all cards on account are HAKA, zero KOST
+    s_haka = next(s for s in cust_by_id[cid_owner]["structures"] if s["aid"] == aid_haka)
+    assert s_haka["struct_type"] == "PRIVATE"
+    assert s_haka["atype"] == "0001"
+    assert s_haka["atype_role"] == "HAKA"
+    assert s_haka["kost_n"] == 0 and s_haka["kost_tree"] == []
+    assert all(c["card_type"] == "HAKA" for c in s_haka["cards"])
+    assert s_haka["card_counts"]["2.KA"] == 0 and s_haka["card_counts"]["ZUKA"] == 0
+
+    # PRIVATE 0002 -> 2.KA (even for single physical READY owner card)
+    s_2ka = next(s for s in cust_by_id[cid_owner]["structures"] if s["aid"] == aid_2ka)
+    assert s_2ka["atype"] == "0002"
+    assert s_2ka["atype_role"] == "2.KA"
+    assert s_2ka["card_counts"] == {"HAKA": 0, "2.KA": 1, "ZUKA": 0}
+    assert [c["card_type"] for c in s_2ka["cards"]] == ["2.KA"]
+    assert acct_by_id[aid_2ka]["card_counts"] == {"HAKA": 0, "2.KA": 1, "ZUKA": 0}
+    assert acct_by_id[aid_2ka]["atype_role"] == "2.KA"
+
+    # PRIVATE 0003 -> ZUKA partner card (even when card customer_id == account customer_id)
+    s_zuka = next(s for s in cust_by_id[cid_zuka]["structures"] if s["aid"] == aid_zuka)
+    assert s_zuka["atype"] == "0003"
+    assert s_zuka["atype_role"] == "ZUKA"
+    assert s_zuka["card_counts"] == {"HAKA": 0, "2.KA": 0, "ZUKA": 1}
+    assert [c["card_type"] for c in s_zuka["cards"]] == ["ZUKA"]
+    assert acct_by_id[aid_zuka]["card_counts"] == {"HAKA": 0, "2.KA": 0, "ZUKA": 1}
+    assert acct_by_id[aid_zuka]["atype_role"] == "ZUKA"
+
+    # PRIVATE literal "ZUKA" -> ZUKA
+    assert acct_by_id[aid_lit]["atype_role"] == "ZUKA"
+    assert acct_by_id[aid_lit]["card_counts"]["HAKA"] == 0
+    assert acct_by_id[aid_lit]["card_counts"]["ZUKA"] >= 1
+
+    # COMMERCIAL with account_type_code="0003" -> still 100% HAKA under KOST (never 2.KA or ZUKA)
+    s_com = next(s for s in cust_by_id[cid_com]["structures"] if s["aid"] == aid_com)
+    assert s_com["struct_type"] == "COMMERCIAL"
+    assert s_com["atype_role"] == "HAKA"
+    assert s_com["kost_n"] == 3
+    assert s_com["card_counts"] == {"HAKA": 2, "2.KA": 0, "ZUKA": 0}
+    assert all(c["card_type"] == "HAKA" for c in s_com["cards"])
+
+    # Static contract invariance: changing account_type_code MUST NOT alter behavioral classifications
+    accts_df["account_type_code"] = "0003"
+    accts_df.to_csv(accts_p, index=False)
+    bundle_shifted = load_dataset(ds_dir)
+    result_shifted = CustomerClassifier(seed=53).fit_predict(bundle_shifted)
+    pd.testing.assert_series_equal(
+        result.predictions["customer_segment"], result_shifted.predictions["customer_segment"]
+    )
+    pd.testing.assert_series_equal(
+        result.predictions["payment_class"], result_shifted.predictions["payment_class"]
+    )
     assert "KOST" in html
     assert "TLA" in html
 
