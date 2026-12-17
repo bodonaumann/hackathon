@@ -1,0 +1,41 @@
+# Local Workspace #3 Hermes Agent overlay (mirrors vm-hackathon-workspace-3 on Azure).
+# Usage:
+#   docker compose \
+#     -f docker/docker-compose.dashboard.yml \
+#     -f docker/docker-compose.local-ws3.yml \
+#     --env-file ~/.config/hackathon/demo.env up -d --build
+
+services:
+  workspace-agent:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.ws3
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 512m
+    cpus: "1.0"
+    pids_limit: 128
+    environment:
+      WORKSPACE_AGENT_TOKEN: ${WORKSPACE_AGENT_TOKEN:-}
+      HACKATHON_LLM_API_KEY: ${VLM_API_KEY:-}
+      VLM_API_BASE: ${VLM_UPSTREAM_URL:-http://172.16.62.253:8787}/api/vlm/v1
+      VLM_DEFAULT_MODEL: ${VLM_DEFAULT_MODEL:-Qwen4-35B-A3B-UD-IQ4_XS}
+      HERMES_HOME: /home/agent/.hermes
+    volumes:
+      - ${WORKSPACE3_HOST_DIR:-/home/flapci/.local/share/hackathon/workspace-3}:/workspace
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8790/healthz', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - vlm_egress

@@ -1,0 +1,34 @@
+# Hardened Workspace #3 Hermes Agent container for local VLM Gate deployments.
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PATH="/home/agent/.local/bin:/app/.venv/bin:${PATH}" \
+    PYTHONPATH="/app/src"
+
+ARG AGENT_UID=1006
+ARG AGENT_GID=1006
+
+RUN apt-get update -qq \
+    && apt-get install -y --no-install-recommends git ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid "${AGENT_GID}" agent \
+    && useradd --uid "${AGENT_UID}" --gid "${AGENT_GID}" --create-home --shell /bin/bash agent
+
+RUN pip install --no-cache-dir uv
+
+WORKDIR /app
+COPY pyproject.toml uv.lock README.md ./
+RUN uv sync --frozen --no-dev --no-install-project
+COPY src/hackathon /app/src/hackathon
+
+USER agent
+RUN uv tool install --python 3.12 hermes-agent \
+    && git config --global user.name "Hermes Workspace Agent" \
+    && git config --global user.email "hermes@hackathon.local" \
+    && git config --global --add safe.directory /workspace
+
+WORKDIR /workspace
+EXPOSE 8790
+
+CMD ["python", "-m", "hackathon.server.vlm_gate", "workspace-agent", "--workspace", "/workspace", "--host", "0.0.0.0", "--port", "8790", "--provider", "vlm-gate"]
