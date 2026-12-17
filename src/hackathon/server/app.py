@@ -224,6 +224,7 @@ def create_app(
                 "speedup": sim["speedup"],
                 "sim_date": sim["sim_date"],
                 "inspector_public_url": rt.config.inspector_public_url,
+                "pgadmin_public_url": rt.config.pgadmin_public_url,
             },
             status_code=status_code,
         )

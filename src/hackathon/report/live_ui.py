@@ -416,7 +416,7 @@ a.tab-btn[hidden] { display: none !important; }
 
 
 def render_live_tab_button() -> str:
-    """Return feature-gated live tabs (Live Monitor, Tasks, Process Inspector — hidden offline)."""
+    """Return feature-gated live tabs (Live Monitor, Tasks, Process Inspector, pgAdmin — hidden offline)."""
     return (
         '<button class="tab-btn" id="tab-live" data-tab="live" hidden>'
         'Live Monitor <span class="live-dot offline" id="liveTabDot" aria-hidden="true"></span>'
@@ -427,6 +427,9 @@ def render_live_tab_button() -> str:
         "</button>"
         '<a class="tab-btn" id="tab-inspector" href="#" target="_blank" rel="noopener noreferrer" hidden>'
         "Process Inspector &#8599;"
+        "</a>"
+        '<a class="tab-btn" id="tab-pgadmin" href="#" target="_blank" rel="noopener noreferrer" hidden>'
+        "pgAdmin &#8599;"
         "</a>"
     )
 
@@ -879,6 +882,7 @@ def render_live_js() -> str:
   let liveTabActive = false;
   let liveBootstrapped = false;
   let inspectorPublicUrl = "";
+  let pgadminPublicUrl = "";
   let liveState = "OFFLINE";
   let clockOffset = 0;
   let watermarkSeqId = 0;
@@ -2669,13 +2673,18 @@ def render_live_js() -> str:
         // Hide legacy token clutter once signed in via session cookie
         legacyWrap.hidden = signedIn;
       }
-      // Tasks tab, Full Process Inspector link, and all operator findings remain hidden until signed in
+      // Tasks tab, Full Process Inspector link, operator pgAdmin link, and all operator findings remain hidden until signed in
       const tasksTab = $("tab-tasks");
       const inspTab = $("tab-inspector");
+      const pgadminTab = $("tab-pgadmin");
       if (tasksTab) tasksTab.hidden = !signedIn;
       if (inspTab) {
         if (inspectorPublicUrl) inspTab.href = inspectorPublicUrl;
         inspTab.hidden = !(signedIn && inspectorPublicUrl);
+      }
+      if (pgadminTab) {
+        if (pgadminPublicUrl) pgadminTab.href = pgadminPublicUrl;
+        pgadminTab.hidden = !(canPresent && pgadminPublicUrl);
       }
       document.querySelectorAll("[data-auth-required='1']").forEach(el => {
         el.hidden = !signedIn;
@@ -3588,6 +3597,9 @@ def render_live_js() -> str:
           if (!health) return;
           if (health.inspector_public_url) {
             inspectorPublicUrl = String(health.inspector_public_url).replace(/\/+$/, "");
+          }
+          if (health.pgadmin_public_url) {
+            pgadminPublicUrl = String(health.pgadmin_public_url).replace(/\/+$/, "");
           }
           enableLiveTab();
         })

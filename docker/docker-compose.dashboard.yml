@@ -108,7 +108,8 @@ services:
       INTERNAL_BPMN_TOKEN: ${INTERNAL_BPMN_TOKEN:?INTERNAL_BPMN_TOKEN must be set}
       ADMIN_TOKEN: ${ADMIN_TOKEN:-}
       INSPECTOR_URL: http://backend:8080
-      INSPECTOR_PUBLIC_URL: https://pi-hackathon.naumann.cloud
+      INSPECTOR_PUBLIC_URL: ${INSPECTOR_PUBLIC_URL:-https://pi-hackathon.naumann.cloud}
+      PGADMIN_PUBLIC_URL: ${PGADMIN_PUBLIC_URL:-https://pgadmin-hackathon.naumann.cloud}
       INSPECTOR_API_USER: ${INSPECTOR_API_USER:-operator}
       INSPECTOR_API_PASSWORD: ${INSPECTOR_DEV_PASSWORD:-}
       SESSION_SECRET: ${INTERNAL_BPMN_TOKEN:?INTERNAL_BPMN_TOKEN must be set}
@@ -203,6 +204,101 @@ services:
       - "traefik.http.routers.hackathon-inspector.tls.certresolver=mytlschallenge"
       - "traefik.http.services.hackathon-inspector.loadbalancer.server.port=80"
 
+  pgadmin:
+    image: dpage/pgadmin4:9.20.0
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    cpus: "1.0"
+    pids_limit: 128
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    environment:
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_DEFAULT_EMAIL:-operator@naumann.cloud}
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_DEFAULT_PASSWORD:-}
+      INSPECTOR_DEV_PASSWORD: ${INSPECTOR_DEV_PASSWORD:-}
+      POSTGRES_DB: ${POSTGRES_DB:-hackathon}
+      POSTGRES_USER: ${POSTGRES_USER:-hackathon}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
+      PGADMIN_LISTEN_PORT: "8080"
+      PGADMIN_DISABLE_POSTFIX: "true"
+      PGADMIN_REPLACE_SERVERS_ON_STARTUP: "True"
+      PGADMIN_SERVER_JSON_FILE: /tmp/servers.json
+      PGPASS_FILE: /tmp/pgpass
+      PGADMIN_CONFIG_SERVER_MODE: "True"
+      PGADMIN_CONFIG_ENHANCED_COOKIE_PROTECTION: "False"
+      PGADMIN_CONFIG_CHECK_EMAIL_DELIVERABILITY: "False"
+    entrypoint:
+      - /venv/bin/python3
+      - -c
+      - |
+        import json, os, pathlib
+        os.environ["PGADMIN_DEFAULT_PASSWORD"] = (
+            os.environ.get("PGADMIN_DEFAULT_PASSWORD")
+            or os.environ.get("INSPECTOR_DEV_PASSWORD")
+            or os.environ["POSTGRES_PASSWORD"]
+        )
+        os.environ["PGADMIN_CONFIG_MASTER_PASSWORD_REQUIRED"] = "False"
+        email = os.environ["PGADMIN_DEFAULT_EMAIL"]
+        db = os.environ.get("POSTGRES_DB", "hackathon")
+        user = os.environ.get("POSTGRES_USER", "hackathon")
+        esc_pw = os.environ["POSTGRES_PASSWORD"].replace("\\", "\\\\").replace(":", "\\:")
+        pgpass = f"db:5432:*:{user}:{esc_pw}\n"
+        for p in (
+            pathlib.Path("/tmp/pgpass"),
+            pathlib.Path("/var/lib/pgadmin/storage") / email.replace("@", "_") / ".pgpass",
+        ):
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(pgpass, encoding="utf-8")
+            p.chmod(0o600)
+        pathlib.Path("/tmp/servers.json").write_text(
+            json.dumps({
+                "Servers": {
+                    "1": {
+                        "Name": "Hackathon PostgreSQL 17",
+                        "Group": "Hackathon",
+                        "Host": "db",
+                        "Port": 5432,
+                        "MaintenanceDB": db,
+                        "Username": user,
+                        "SSLMode": "prefer",
+                        "PassFile": "/.pgpass",
+                    }
+                }
+            }),
+            encoding="utf-8",
+        )
+        os.execv("/entrypoint.sh", ["/entrypoint.sh"])
+    volumes:
+      - hackathon_pgadmin:/var/lib/pgadmin
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/misc/ping"]
+      interval: 15s
+      timeout: 5s
+      start_period: 90s
+      retries: 5
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - docker_discovery
+      - hackathon_internal
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=docker_discovery"
+      - "traefik.http.routers.hackathon-pgadmin.entrypoints=websecure"
+      - "traefik.http.routers.hackathon-pgadmin.rule=Host(`pgadmin-hackathon.naumann.cloud`)"
+      - "traefik.http.routers.hackathon-pgadmin.tls.certresolver=mytlschallenge"
+      - "traefik.http.services.hackathon-pgadmin.loadbalancer.server.port=8080"
+
   web:
     image: nginxinc/nginx-unprivileged:1.27-alpine
     restart: unless-stopped
@@ -250,6 +346,7 @@ services:
 
 volumes:
   hackathon_pgdata:
+  hackathon_pgadmin:
 
 networks:
   docker_discovery:

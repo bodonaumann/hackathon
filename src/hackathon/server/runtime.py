@@ -130,6 +130,7 @@ class ServerConfig:
     seed: int = 2026
     inspector_url: str = ""
     inspector_public_url: str = ""
+    pgadmin_public_url: str = ""
     inspector_api_user: str = "operator"
     inspector_api_password: str = field(default="", repr=False)
     session_secret: str = field(default="", repr=False)
@@ -177,6 +178,7 @@ class ServerConfig:
             seed=_env_int(env, "DEMO_SEED", 2026, min_val=0),
             inspector_url=_env_str(env, "INSPECTOR_URL"),
             inspector_public_url=_env_str(env, "INSPECTOR_PUBLIC_URL"),
+            pgadmin_public_url=_env_str(env, "PGADMIN_PUBLIC_URL"),
             inspector_api_user=_env_str(env, "INSPECTOR_API_USER", "operator"),
             inspector_api_password=_env_str(env, "INSPECTOR_API_PASSWORD")
             or _env_str(env, "INSPECTOR_DEV_PASSWORD"),

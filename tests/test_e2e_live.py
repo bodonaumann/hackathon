@@ -223,8 +223,8 @@ def test_nginx_conf_sse_proxy_security_and_header_inheritance() -> None:
 def test_compose_hardening_isolation_and_zero_secrets() -> None:
     compose = (DOCKER_DIR / "docker-compose.dashboard.yml").read_text(encoding="utf-8")
     services = _extract_compose_services(compose)
-    assert {"db", "flowable", "api", "web"}.issubset(services.keys()), (
-        f"Expected db, flowable, api, web services; got {sorted(services.keys())}"
+    assert {"db", "flowable", "api", "web", "pgadmin"}.issubset(services.keys()), (
+        f"Expected db, flowable, api, web, pgadmin services; got {sorted(services.keys())}"
     )
 
     # Networks: docker_discovery (external) + hackathon_internal (internal: true)
@@ -234,9 +234,10 @@ def test_compose_hardening_isolation_and_zero_secrets() -> None:
     assert "hackathon_internal:" in networks_block
     assert "internal: true" in networks_block
 
-    # Volumes: hackathon_pgdata named volume
+    # Volumes: hackathon_pgdata + hackathon_pgadmin named volumes
     volumes_block = _extract_yaml_top_section(compose, "volumes")
     assert "hackathon_pgdata:" in volumes_block
+    assert "hackathon_pgadmin:" in volumes_block
 
     # Internal-only services: zero published ports, zero Traefik labels, hackathon_internal ONLY
     for svc_name in ("db", "flowable", "api"):
@@ -311,6 +312,22 @@ def test_compose_hardening_isolation_and_zero_secrets() -> None:
     assert "no-new-privileges:true" in web_svc
     assert set(_extract_service_networks(web_svc)) == {"docker_discovery", "hackathon_internal"}
     assert "traefik.http.services.hackathon.loadbalancer.responseforwarding.flushinterval=100ms" in web_svc
+
+    # pgadmin service specifics (Traefik TLS edge + internal DB access, preloaded server + pgpass, hardened)
+    pga_svc = services["pgadmin"]
+    assert "dpage/pgadmin4:9.20.0" in pga_svc
+    assert "ports:" not in pga_svc, "pgadmin must not publish host ports"
+    assert "no-new-privileges:true" in pga_svc
+    assert "cap_drop:" in pga_svc
+    assert "cap_add" not in pga_svc
+    assert "mem_limit:" in pga_svc
+    assert "pids_limit:" in pga_svc
+    assert "hackathon_pgadmin:/var/lib/pgadmin" in pga_svc
+    assert set(_extract_service_networks(pga_svc)) == {"docker_discovery", "hackathon_internal"}
+    assert "Host(`pgadmin-hackathon.naumann.cloud`)" in pga_svc
+    assert "traefik.http.services.hackathon-pgadmin.loadbalancer.server.port=8080" in pga_svc
+    assert "/misc/ping" in pga_svc
+    assert "Hackathon PostgreSQL 17" in pga_svc
 
     # Zero hardcoded passwords or tokens in YAML
     secret_env_re = re.compile(

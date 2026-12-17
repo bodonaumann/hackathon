@@ -83,10 +83,11 @@ def test_live_tab_hidden_by_default_and_tabs_1_to_3_intact(rendered_html: str) -
     assert "mccDisplayLabel(" in rendered_html
     assert "`MCC ${rawMcc}`" not in rendered_html
 
-    # Tasks, Process Inspector, Presenter button, and operator findings MUST stay hidden until signed in
+    # Tasks, Process Inspector, pgAdmin, Presenter button, and operator findings MUST stay hidden until signed in
     for gated_id in (
         "tab-tasks",
         "tab-inspector",
+        "tab-pgadmin",
         "liveLockBtn",
         "liveKpiFraud",
         "liveKpiHiddenCard",
@@ -101,10 +102,15 @@ def test_live_tab_hidden_by_default_and_tabs_1_to_3_intact(rendered_html: str) -
             f"#{gated_id} must be hidden by default until signed in"
         )
 
-    # Process Inspector nav item links directly to full external Process Inspector (no local panel)
+    # Process Inspector & pgAdmin nav items link directly to external tools (no local panel)
     assert '<a class="tab-btn" id="tab-inspector"' in rendered_html
+    assert '<a class="tab-btn" id="tab-pgadmin"' in rendered_html
+    assert "pgAdmin &#8599;" in rendered_html
+    assert "pgadmin_public_url" in rendered_html
+    assert "!(canPresent && pgadminPublicUrl)" in rendered_html
     assert 'target="_blank"' in rendered_html
     assert 'id="panel-inspector"' not in rendered_html
+    assert 'id="panel-pgadmin"' not in rendered_html
 
     # Task list separates compact inbox (#tasksListView) from dedicated task completion front end (#taskDetailView)
     assert 'id="tasksListView"' in rendered_html

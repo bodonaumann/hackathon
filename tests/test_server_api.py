@@ -912,6 +912,8 @@ def test_server_config_from_env() -> None:
             "DEMO_BACKFILL_ACCOUNTS": "50",
             "MONITOR_INTERVAL_S": "45",
             "RETENTION_INTERVAL_S": "1800",
+            "INSPECTOR_PUBLIC_URL": "https://pi-hackathon.naumann.cloud",
+            "PGADMIN_PUBLIC_URL": "https://pgadmin-hackathon.naumann.cloud",
         }
     )
     assert cfg.database_url == "postgresql://u:p@localhost:5432/db"
@@ -929,6 +931,8 @@ def test_server_config_from_env() -> None:
     assert cfg.demo_backfill_accounts == 50
     assert cfg.monitor_interval_s == 45.0
     assert cfg.retention_interval_s == 1800.0
+    assert cfg.inspector_public_url == "https://pi-hackathon.naumann.cloud"
+    assert cfg.pgadmin_public_url == "https://pgadmin-hackathon.naumann.cloud"
 
 
 # ---------------------------------------------------------------------------
@@ -2156,10 +2160,16 @@ def test_process_inspector_sso_cookie_forwarding_and_logout() -> None:
             admin_token="tok-ad",
             internal_bpmn_token="tok-bp",
             inspector_public_url="https://pi-hackathon.naumann.cloud",
+            pgadmin_public_url="https://pgadmin-hackathon.naumann.cloud",
             dev_users_password="demo-password",
             session_secret="test-secret-sso",
         )
         async with _running_client(config=cfg) as (client, rt):
+            health_res = await client.get("/api/health")
+            assert health_res.status_code == 200
+            health_json = health_res.json()
+            assert health_json["inspector_public_url"] == "https://pi-hackathon.naumann.cloud"
+            assert health_json["pgadmin_public_url"] == "https://pgadmin-hackathon.naumann.cloud"
             async def _fake_auth(username: str, password: str) -> tuple[AuthUser | None, str]:
                 if username in {"operator", "presenter"} and password == "demo-password":
                     return (
