@@ -701,4 +701,137 @@ def test_dashboard_plastics_transactions_cardless_tla_and_closed_status(tmp_path
     assert "Plastic ID" in html
 
 
+def _count_sentences(text: str) -> int:
+    parts = [s.strip() for s in re.split(r"[.!?]+(?:\s+|$)", text.strip()) if s.strip()]
+    return len(parts)
+
+
+def test_issue20_segment_profiles_charts_ai_insights_and_6m_synth(tmp_path: Path) -> None:
+    """Pin Issue #20 acceptance criteria on 6-month synthetic data (+ empty-segment resilience)."""
+    import shutil
+    import subprocess
+
+    ds_dir = tmp_path / "synth_6m"
+    generate_dataset(customers_n=80, months=6, end_ym="2026-11", seed=2026, out_dir=ds_dir)
+    bundle = load_dataset(ds_dir)
+    result = CustomerClassifier(seed=2026).fit_predict(bundle)
+
+    html = render_dashboard_html(datasets={"Synth · Last 6 Months": (bundle, result)})
+    payload = _extract_embedded_data(html)
+    ds = payload["datasets"]["Synth · Last 6 Months"]
+
+    # AC 1: >= 4 required focus segments classified; every customer belongs to 1 primary segment
+    focus_required = {
+        "HIGH_VALUE_HIGH_ENGAGEMENT",
+        "FREQUENT_SHOPPERS",
+        "TRAVEL_ORIENTED",
+        "DECLINING_ACTIVITY",
+    }
+    assert focus_required.issubset(set(payload["focusSegments"]))
+    assert "segment_details" in ds
+    seg_details = ds["segment_details"]
+    assert focus_required.issubset(set(seg_details.keys()))
+
+    total_seg_customers = sum(int(d["customer_count"]) for d in seg_details.values())
+    assert total_seg_customers == ds["portfolio"]["segmented_customers"] == len(bundle.customers)
+    assert len(bundle.customers) >= 80
+    assert sum(int(d["account_count"]) for d in seg_details.values()) == len(bundle.accounts) == 80
+
+    # Sampling cap MUST NOT distort full-dataset primary customer segment counts
+    html_sampled = render_dashboard_html(
+        datasets={"Synth · Last 6 Months": (bundle, result)}, max_accounts=20
+    )
+    ds_sampled = _extract_embedded_data(html_sampled)["datasets"]["Synth · Last 6 Months"]
+    assert (
+        sum(int(d["customer_count"]) for d in ds_sampled["segment_details"].values())
+        == len(bundle.customers)
+    )
+
+    # AC 2 & AC 3: 6-month trend horizon + per-segment spend, frequency, recency, channels, categories
+    trend_months = ds["segment_trend_months"]
+    assert len(trend_months) == 6
+    assert trend_months[0] == "2026-06"
+    assert trend_months[-1] == "2026-11"
+
+    non_empty_segs = 0
+    for seg_key, d in seg_details.items():
+        assert d["segment"] == seg_key
+        assert d["label"] == payload["labels"][seg_key]
+        assert d["definition"] == payload["descriptions"][seg_key]
+        assert isinstance(d["is_focus"], bool)
+        assert len(d["monthly_trend"]) == 6
+
+        # Narrative summary: strictly 2..4 sentences (and naive dot split also 2..4)
+        narrative = str(d["narrative_summary"]).strip()
+        assert 2 <= _count_sentences(narrative) <= 4, f"Bad sentence count for {seg_key}: {narrative}"
+        naive_dots = [s.strip() for s in narrative.split(".") if s.strip()]
+        assert 2 <= len(naive_dots) <= 4, f"Decimals/abbrevs leaked into narrative: {narrative}"
+
+        # AC 4: AI recommendations (campaign/offer, retention/upsell strategy, risk/opportunity)
+        ins = d["ai_insights"]
+        assert str(ins["campaign_offer"]).strip()
+        assert str(ins["retention_upsell_strategy"]).strip()
+        assert str(ins["risk_or_opportunity"]).strip()
+        assert ins["risk_level"] in {"opportunity", "watch", "high_risk"}
+
+        if d["account_count"] > 0:
+            non_empty_segs += 1
+            assert d["total_spend_chf"] > 0
+            assert d["avg_monthly_spend_chf"] > 0
+            assert d["avg_monthly_txns"] > 0
+            assert d["median_recency_days"] >= 0
+            assert 0.0 <= d["active_cycle_pct"] <= 100.0
+            ch_sum = sum(float(ch["share_pct"]) for ch in d["channels"])
+            assert ch_sum == pytest.approx(100.0, abs=0.5)
+            assert d["preferred_channel"] in {ch["channel"] for ch in d["channels"]}
+            assert len(d["categories"]) >= 1
+            assert d["top_category"] == d["categories"][0]["category"]
+            assert len(d["card_products"]) >= 1
+
+    assert non_empty_segs >= 4
+
+    # Empty-segment & zero-reversal resilience (0% FX / 0% travel / 0 spend reversals)
+    txns_p = ds_dir / "cleared_transactions.csv"
+    txns_df = pd.read_csv(txns_p, dtype=str, keep_default_na=False)
+    txns_df = txns_df[txns_df["debit_credit_code"] != "CRED"].copy()
+    txns_df["txn_currency"] = "CHF"
+    txns_df["posting_currency"] = "CHF"
+    txns_df["merchant_country"] = "CHE"
+    txns_df.loc[txns_df["mcc"].isin(["4511", "7011", "7512", "4722"]), "mcc"] = "5411"
+    txns_df.to_csv(txns_p, index=False)
+    no_fx_bundle = load_dataset(ds_dir)
+    no_fx_res = CustomerClassifier(seed=2026).fit_predict(no_fx_bundle)
+    no_fx_ds = _extract_embedded_data(
+        render_dashboard_html(datasets={"no_fx": (no_fx_bundle, no_fx_res)})
+    )["datasets"]["no_fx"]
+    trav_d = no_fx_ds["segment_details"]["TRAVEL_ORIENTED"]
+    assert trav_d["customer_count"] == 0
+    assert trav_d["total_spend_chf"] == 0.0
+    assert 2 <= _count_sentences(trav_d["narrative_summary"]) <= 4
+
+    # AC 2, AC 3, AC 5: UI tabs, click-to-profile, side-by-side comparison, bar/pie/line charts, glossary
+    assert 'id="tab-segments"' in html
+    assert 'id="panel-segments"' in html
+    assert 'id="segmentProfileDetail"' in html
+    assert 'id="segCategoryBarChart"' in html
+    assert 'id="segChannelPieChart"' in html
+    assert 'id="segTrendLineChart"' in html
+    assert 'id="segmentCompareTable"' in html
+    assert 'id="segmentDefinitionsPanel"' in html
+    assert "window.openSegmentProfile" in html
+
+    # Verify emitted JS parses cleanly in Node
+    node_bin = shutil.which("node")
+    if node_bin is not None:
+        m = re.search(r"<script>(.*)</script>", html, flags=re.DOTALL)
+        assert m is not None
+        js_file = tmp_path / "issue20_check.js"
+        js_file.write_text(m.group(1), encoding="utf-8")
+        proc = subprocess.run(
+            [node_bin, "--check", str(js_file)], capture_output=True, text=True, check=False
+        )
+        assert proc.returncode == 0, f"JS syntax error:\n{proc.stderr}"
+
+
+
 

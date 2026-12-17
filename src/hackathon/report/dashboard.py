@@ -97,8 +97,25 @@ HUMAN_LABELS: dict[str, str] = {
     "EMERGING_STRESS": "Early Stress Warning",
 }
 
+FOCUS_SEGMENTS: tuple[str, ...] = (
+    "HIGH_VALUE_HIGH_ENGAGEMENT",
+    "FREQUENT_SHOPPERS",
+    "TRAVEL_ORIENTED",
+    "DECLINING_ACTIVITY",
+)
+
+SEGMENT_SIGNAL_SUMMARY: dict[str, str] = {
+    "HIGH_VALUE_HIGH_ENGAGEMENT": "Top-tier monthly spend, steady purchase frequency, and broad merchant category variety.",
+    "FREQUENT_SHOPPERS": "High monthly transaction count concentrated in retail stores and online e-commerce.",
+    "TRAVEL_ORIENTED": "Elevated airline, hotel, and cross-border foreign-currency card activity.",
+    "DINING_EVERYDAY": "Consistent domestic supermarket, restaurant, transport, and mobile wallet purchases.",
+    "DECLINING_ACTIVITY": "Noticeable drop in recent monthly spend or purchase frequency compared to earlier months.",
+    "REVOLVER": "Carries unpaid statement balances across billing cycles or incurs interest and late fees.",
+}
+
 DATASET_DESCRIPTIONS: dict[str, str] = {
     "Seed Swiss (500)": "Provided Swiss card issuer test dataset (500 accounts, 12 billing cycles).",
+    "Synth · Last 6 Months": "Synthetic Swiss card portfolio over the last 6 months (250 customers, 6 billing cycles).",
     "IBM Credit Card": "IBM Synthetic Credit Card Transactions — real multi-card users (Credit/Debit/Prepaid), ISO MCCs, card plastics & commercial/private hierarchies.",
     "IBM AML Banking": "IBM Anti-Money Laundering Banking (HI-Small) — multi-account corporations & individuals across international banks with 4-level KOST hierarchies & multi-currency FX.",
     "Real UCI + Sparkov (500)": "500 real human credit-card payment histories paired with realistic Sparkov merchant swipes (0% FX).",
@@ -418,8 +435,8 @@ def _build_customer_structures(
     ctx: pd.DataFrame,
     feat: pd.DataFrame,
     sample_idx: pd.Index,
-) -> tuple[dict[str, int], dict[str, dict[str, Any]], list[dict[str, Any]]]:
-    """Build full-dataset customer/structure KPIs, per-account link metadata, and customer drill-down graph."""
+) -> tuple[dict[str, int], dict[str, dict[str, Any]], list[dict[str, Any]], dict[str, str]]:
+    """Build full-dataset customer/structure KPIs, per-account link metadata, customer graph, and primary segment map."""
     # 1. Customer lookup table
     cust_info: dict[str, dict[str, str]] = {}
     if not bundle.customers.empty:
@@ -777,6 +794,32 @@ def _build_customer_structures(
         if acct_n > 1 or struct_cards_n > 1 or own_cards_n > 1 or len(other_holders) > 0 or len(c_aids) > 0:
             multi_struct_cids.add(cid)
 
+    # Full-dataset 1:1 primary customer -> primary segment mapping (never distorted by sampling)
+    primary_seg_by_cid: dict[str, str] = {}
+    for cid in sorted(all_cids):
+        o_aids = owned_by_cust.get(cid, [])
+        c_aids = cohold_accts_by_cust.get(cid, [])
+        pool_aids = o_aids if o_aids else c_aids
+        if not pool_aids:
+            continue
+
+        def _aid_rank(aid_key: str) -> tuple[int, float]:
+            if aid_key not in preds.index:
+                return (0, 0.0)
+            p_r = preds.loc[aid_key]
+            sev = _PAY_SEVERITY.get(str(p_r["payment_class"]), 0) * 10 + _TRAJ_SEVERITY.get(
+                str(p_r["trajectory_class"]), 0
+            )
+            sp_v = float(ctx.loc[aid_key, "mean_cycle_spend_chf"]) if aid_key in ctx.index else 0.0
+            return (sev, sp_v)
+
+        lead_aid = max(pool_aids, key=_aid_rank)
+        primary_seg_by_cid[cid] = (
+            str(preds.loc[lead_aid, "customer_segment"])
+            if lead_aid in preds.index
+            else "DINING_EVERYDAY"
+        )
+
     closed_accts_cnt = sum(1 for m in acct_meta.values() if m.get("man_st", "").upper() == "CLOS")
     active_accts_cnt = len(acct_meta) - closed_accts_cnt
     all_card_recs = [c for lst in cards_by_acct.values() for c in lst]
@@ -788,6 +831,7 @@ def _build_customer_structures(
 
     portfolio_struct_kpis = {
         "total_customers": len(all_cids),
+        "segmented_customers": len(primary_seg_by_cid),
         "owner_customers": len(owner_cids),
         "coholder_only_customers": len(coholder_only_cids),
         "multi_account_customers": len(multi_acct_cids),
@@ -1125,7 +1169,659 @@ def _build_customer_structures(
             "structures": structures,
         })
 
-    return portfolio_struct_kpis, acct_link_meta, customers_list
+    return portfolio_struct_kpis, acct_link_meta, customers_list, primary_seg_by_cid
+
+
+_CHANNEL_ORDER: tuple[str, ...] = (
+    "In-Store POS",
+    "Online & E-Commerce",
+    "TWINT & Mobile",
+    "Cross-Border & FX",
+)
+
+
+def _clean_sentence_token(val: str) -> str:
+    """Strip internal periods so sentence counting stays unambiguous."""
+    return str(val or "").replace(".", "").strip()
+
+
+def _compose_segment_narrative_and_insights(
+    *,
+    seg: str,
+    cust_count: int,
+    cust_share_pct: float,
+    acct_count: int,
+    total_spend_chf: float,
+    portfolio_total_spend_chf: float,
+    avg_monthly_spend_chf: float,
+    portfolio_avg_monthly_spend_chf: float,
+    avg_monthly_txns: float,
+    total_txns: int,
+    active_cycle_pct: float,
+    median_recency_days: float,
+    preferred_channel: str,
+    preferred_channel_pct: float,
+    fx_channel_pct: float,
+    digital_engagement_pct: float,
+    top_category: str,
+    top_card_product: str,
+    full_pay_pct: float,
+    avg_utilization_pct: float,
+    declining_pct: float,
+    stress_pct: float,
+) -> tuple[str, dict[str, str]]:
+    """Build a 3-sentence plain-English AI narrative summary and structured AI recommendations."""
+    seg_lbl = _clean_sentence_token(HUMAN_LABELS.get(seg, seg))
+    seg_def_clean = _clean_sentence_token(SEGMENT_DESCRIPTIONS.get(seg, "")).lower()
+    cat_lbl = _clean_sentence_token(top_category if top_category != "None" else "everyday merchants")
+    chan_lbl = _clean_sentence_token(
+        preferred_channel if preferred_channel != "No Card Activity" else "card channels"
+    )
+    prod_lbl = _clean_sentence_token(top_card_product or "standard card")
+
+    if acct_count <= 0:
+        narrative = (
+            f"{seg_lbl} currently contains 0 customers in this dataset because no accounts matched its behavioral criteria. "
+            f"When present, this segment captures customers with {seg_def_clean or 'distinct transaction behavior'}. "
+            f"Keep automated monthly scoring active so incoming cardholders matching this profile are surfaced immediately."
+        )
+    else:
+        rel_pct = round(
+            ((avg_monthly_spend_chf - portfolio_avg_monthly_spend_chf) / max(1.0, portfolio_avg_monthly_spend_chf))
+            * 100.0
+        )
+        if rel_pct >= 8:
+            cmp_txt = f"{rel_pct}% above the portfolio average"
+        elif rel_pct <= -8:
+            cmp_txt = f"{abs(rel_pct)}% below the portfolio average"
+        else:
+            cmp_txt = "in line with the portfolio average"
+
+        s1 = (
+            f"{seg_lbl} includes {cust_count:,} customers ({round(cust_share_pct)}% of the portfolio) "
+            f"generating CHF {round(total_spend_chf):,} in total spend at CHF {round(avg_monthly_spend_chf):,} "
+            f"per customer each month, {cmp_txt}."
+        )
+        if total_txns > 0:
+            s2 = (
+                f"Members average {max(1, round(avg_monthly_txns))} card purchases per month across "
+                f"{round(active_cycle_pct)}% of billing cycles with a median recency of "
+                f"{round(median_recency_days)} days, led by {cat_lbl} via {chan_lbl} "
+                f"({round(preferred_channel_pct)}% of purchases)."
+            )
+        else:
+            s2 = (
+                f"Members recorded minimal purchase activity across {round(active_cycle_pct)}% of billing cycles "
+                f"with a median recency of {round(median_recency_days)} days."
+            )
+
+        if seg == "HIGH_VALUE_HIGH_ENGAGEMENT":
+            s3 = (
+                f"Strong repayment discipline ({round(full_pay_pct)}% full-balance payment) and broad category usage "
+                f"make this cohort a cornerstone revenue driver suited for VIP loyalty perks and tier upgrades."
+            )
+        elif seg == "FREQUENT_SHOPPERS":
+            s3 = (
+                f"High repeat shopping cadence ({round(digital_engagement_pct)}% online or mobile engagement and "
+                f"{round(full_pay_pct)}% full-balance payment) creates strong cross-sell potential for retail rewards."
+            )
+        elif seg == "TRAVEL_ORIENTED":
+            s3 = (
+                f"Sustained travel and cross-border demand paired with {round(full_pay_pct)}% full-balance payment "
+                f"signals clear demand for zero-FX perks, lounge access, and travel insurance bundles."
+            )
+        elif seg == "DINING_EVERYDAY":
+            s3 = (
+                f"Consistent everyday habit share ({round(full_pay_pct)}% full-balance payment and "
+                f"{round(avg_utilization_pct)}% limit usage) positions these customers well for dining and mobile wallet rewards."
+            )
+        elif seg == "DECLINING_ACTIVITY":
+            s3 = (
+                f"Recent card velocity has dropped across this group ({round(declining_pct)}% showing sustained spend decay), "
+                f"indicating elevated churn risk that calls for proactive win-back outreach."
+            )
+        else:
+            s3 = (
+                f"Cardholders carry revolving balances ({round(avg_utilization_pct)}% typical limit usage and "
+                f"{round(full_pay_pct)}% full-pay cycles), warranting structured repayment options and risk monitoring."
+            )
+        narrative = f"{s1} {s2} {s3}"
+
+    spend_share_pct = round(100.0 * total_spend_chf / max(1.0, portfolio_total_spend_chf))
+    if seg == "HIGH_VALUE_HIGH_ENGAGEMENT":
+        insights = {
+            "campaign_offer": f"VIP Concierge & Rewards Multiplier — 2x bonus points on {cat_lbl} plus priority partner perks",
+            "retention_upsell_strategy": (
+                f"Upsell eligible {prod_lbl} holders to flagship Platinum tier and bundle multi-product loyalty benefits "
+                f"({round(full_pay_pct)}% full-pay discipline)"
+            ),
+            "risk_or_opportunity": (
+                f"High Cross-Sell & Premium Upsell Potential — contributes {spend_share_pct}% of portfolio spend "
+                f"from {round(cust_share_pct)}% of customers"
+            ),
+            "risk_level": "opportunity",
+        }
+    elif seg == "FREQUENT_SHOPPERS":
+        insights = {
+            "campaign_offer": (
+                f"Retail & E-Commerce Cashback Booster — 3% cashback boost on {cat_lbl} via {chan_lbl} "
+                f"with extended purchase protection"
+            ),
+            "retention_upsell_strategy": (
+                f"Grow basket size with monthly spend milestones and virtual-card shopping perks "
+                f"({round(digital_engagement_pct)}% digital & mobile share)"
+            ),
+            "risk_or_opportunity": (
+                f"High Cross-Sell & Basket-Expansion Potential — frequent habit ({avg_monthly_txns:.1f} txns/mo) "
+                f"primed for partner co-marketing"
+            ),
+            "risk_level": "opportunity",
+        }
+    elif seg == "TRAVEL_ORIENTED":
+        insights = {
+            "campaign_offer": (
+                "Zero-FX Travel Pass & Lounge Offer — 0% foreign-currency markup, airport lounge passes, "
+                "and airline/hotel bonus miles"
+            ),
+            "retention_upsell_strategy": (
+                f"Upsell annual travel insurance and multi-currency card tier ahead of peak travel periods "
+                f"({round(fx_channel_pct)}% cross-border activity)"
+            ),
+            "risk_or_opportunity": (
+                "High Travel & FX Upsell Potential — capture international wallet share while protecting against competitor travel cards"
+            ),
+            "risk_level": "opportunity",
+        }
+    elif seg == "DINING_EVERYDAY":
+        insights = {
+            "campaign_offer": (
+                "Everyday Dining & Grocery Rewards — double loyalty points at restaurants, supermarkets, and TWINT mobile checkouts"
+            ),
+            "retention_upsell_strategy": (
+                f"Lock in top-of-wallet status via mobile-wallet default setup and recurring bill bonuses "
+                f"({round(active_cycle_pct)}% active billing months)"
+            ),
+            "risk_or_opportunity": (
+                "High Everyday Loyalty & Cross-Sell Potential — expand steady daily cardholders into retail and seasonal travel spend"
+            ),
+            "risk_level": "opportunity",
+        }
+    elif seg == "DECLINING_ACTIVITY":
+        insights = {
+            "campaign_offer": (
+                f"60-Day Win-Back Reactivation Campaign — CHF 25 statement credit after 5 purchases in {cat_lbl} or everyday stores"
+            ),
+            "retention_upsell_strategy": (
+                f"Trigger proactive retention outreach and annual-fee value check before full dormancy "
+                f"(median recency {round(median_recency_days)} days)"
+            ),
+            "risk_or_opportunity": (
+                f"High Churn Risk — {round(declining_pct)}% of accounts exhibit sustained spend or frequency drop versus baseline"
+            ),
+            "risk_level": "watch",
+        }
+    else:
+        insights = {
+            "campaign_offer": (
+                "Flexible Fixed-Installment Plan — convert carried balance into predictable lower-rate monthly installments"
+            ),
+            "retention_upsell_strategy": (
+                f"Support repayment health via direct-debit auto-minimum setup and proactive credit-limit review "
+                f"({round(avg_utilization_pct)}% typical limit used)"
+            ),
+            "risk_or_opportunity": (
+                f"Elevated Credit & Repayment Risk — {round(stress_pct)}% show chronic revolving or delinquency stress needing early action"
+            ),
+            "risk_level": "high_risk",
+        }
+    return narrative, insights
+
+
+def _build_segment_analytics(
+    bundle: DatasetBundle,
+    preds: pd.DataFrame,
+    ctx: pd.DataFrame,
+    feat: pd.DataFrame,
+    primary_seg_by_cid: dict[str, str],
+) -> tuple[list[str], dict[str, dict[str, Any]]]:
+    """Aggregate per-segment customer size, value, engagement, recency, channels, categories, trends, and AI insights."""
+    acct_seg = preds["customer_segment"].astype(str)
+    cust_counts: dict[str, int] = {seg: 0 for seg in CUSTOMER_SEGMENTS}
+    for seg_val in primary_seg_by_cid.values():
+        if seg_val in cust_counts:
+            cust_counts[seg_val] += 1
+    total_seg_custs = max(1, sum(cust_counts.values()))
+    total_accts = max(1, len(preds))
+
+    txns = bundle.transactions
+    stmts = bundle.statements
+    cards = bundle.cards
+    amt_col = "posting_amount_clean" if "posting_amount_clean" in txns.columns else "posting_amount"
+
+    # Map MCC -> plain-English category group name from merchant_categories.csv
+    mcc_to_cat: dict[str, str] = {}
+    mcc_to_grp: dict[str, str] = {}
+    if not bundle.merchant_categories.empty:
+        for row in bundle.merchant_categories.itertuples(index=False):
+            m_code = str(getattr(row, "mcc", "") or "").strip()
+            g_code = str(getattr(row, "mcc_group", "") or "").strip()
+            g_name = str(getattr(row, "group_name", "") or "").strip()
+            c_name = str(getattr(row, "category_name", "") or "").strip()
+            if m_code:
+                mcc_to_grp[m_code] = g_code
+                mcc_to_cat[m_code] = g_name or c_name or "Other & Services"
+
+    virt_hashes: set[str] = set()
+    if not cards.empty and "card_number_hash" in cards.columns and "is_virtual" in cards.columns:
+        v_mask = cards["is_virtual"].astype(str).str.strip().str.lower().isin({"1", "true", "yes", "t"})
+        virt_hashes = set(cards.loc[v_mask, "card_number_hash"].astype(str).str.strip()) - {""}
+
+    role_s = txns["txn_role"].astype(str) if not txns.empty and "txn_role" in txns.columns else pd.Series(dtype=str)
+    org = txns[role_s == "organic_spend"].copy() if not txns.empty else pd.DataFrame()
+    srev = txns[role_s == "spend_reversal"].copy() if not txns.empty else pd.DataFrame()
+
+    # Reference date for recency (latest date in dataset transactions or statements)
+    candidate_max_dts: list[pd.Timestamp] = []
+    candidate_min_dts: list[pd.Timestamp] = []
+    if not txns.empty and "txn_date_dt" in txns.columns and txns["txn_date_dt"].notna().any():
+        candidate_max_dts.append(pd.Timestamp(txns["txn_date_dt"].max()))
+        candidate_min_dts.append(pd.Timestamp(txns["txn_date_dt"].min()))
+    if not stmts.empty and "period_end_date_dt" in stmts.columns and stmts["period_end_date_dt"].notna().any():
+        candidate_max_dts.append(pd.Timestamp(stmts["period_end_date_dt"].max()))
+        candidate_min_dts.append(pd.Timestamp(stmts["period_end_date_dt"].min()))
+    ref_dt = max(candidate_max_dts) if candidate_max_dts else pd.Timestamp("2026-11-30")
+    min_dt = min(candidate_min_dts) if candidate_min_dts else (ref_dt - pd.Timedelta(days=180))
+    fallback_recency_days = float(max(30, int((ref_dt - min_dt).days)))
+
+    # Per-account net total organic spend, organic txn count, and recency days
+    if not org.empty:
+        mcc_col = "mcc_clean" if "mcc_clean" in org.columns else "mcc"
+        org["_seg"] = org["account_id"].map(acct_seg)
+        org = org[org["_seg"].notna()].copy()
+        org["_amt"] = org[amt_col].astype(float)
+        org["_cat"] = org[mcc_col].astype(str).map(mcc_to_cat).fillna("Other & Services")
+        org["_grp"] = org[mcc_col].astype(str).map(mcc_to_grp).fillna("")
+
+        sem_o = org["txn_semantic"].astype(str) if "txn_semantic" in org.columns else pd.Series("", index=org.index)
+        is_twint = sem_o == "twint"
+        term_o = org["terminal_id"].astype(str).str.strip() if "terminal_id" in org.columns else pd.Series("POS", index=org.index)
+        chash_o = org["card_number_hash"].astype(str).str.strip() if "card_number_hash" in org.columns else pd.Series("", index=org.index)
+        is_online = (~is_twint) & (org["_grp"].isin({"40", "80"}) | (term_o == "") | chash_o.isin(virt_hashes))
+        tc_o = org["txn_currency"].astype(str).str.strip().str.upper() if "txn_currency" in org.columns else pd.Series("CHF", index=org.index)
+        pc_o = org["posting_currency"].astype(str).str.strip().str.upper() if "posting_currency" in org.columns else pd.Series("CHF", index=org.index)
+        ctry_o = org["merchant_country"].astype(str).str.strip().str.upper() if "merchant_country" in org.columns else pd.Series("CHE", index=org.index)
+        is_fx = (~is_twint) & (~is_online) & (((tc_o != "") & (pc_o != "") & (tc_o != pc_o)) | (~ctry_o.isin({"CHE", ""})))
+
+        org["_chan"] = np.select(
+            [is_twint, is_online, is_fx],
+            ["TWINT & Mobile", "Online & E-Commerce", "Cross-Border & FX"],
+            default="In-Store POS",
+        )
+        gross_by_acct = org.groupby("account_id")["_amt"].sum()
+        cnt_by_acct = org.groupby("account_id")["_amt"].count()
+        if "txn_date_dt" in org.columns and org["txn_date_dt"].notna().any():
+            last_dt_by_acct = org.dropna(subset=["txn_date_dt"]).groupby("account_id")["txn_date_dt"].max()
+            rec_s = ((ref_dt - last_dt_by_acct).dt.total_seconds() / 86400.0).clip(lower=0.0)
+            acct_recency = rec_s.reindex(preds.index, fill_value=fallback_recency_days)
+        else:
+            acct_recency = pd.Series(fallback_recency_days, index=preds.index, dtype=float)
+    else:
+        gross_by_acct = pd.Series(0.0, index=preds.index, dtype=float)
+        cnt_by_acct = pd.Series(0, index=preds.index, dtype=int)
+        acct_recency = pd.Series(fallback_recency_days, index=preds.index, dtype=float)
+
+    if not srev.empty:
+        mcc_col_r = "mcc_clean" if "mcc_clean" in srev.columns else "mcc"
+        srev["_seg"] = srev["account_id"].map(acct_seg)
+        srev = srev[srev["_seg"].notna()].copy()
+        srev["_amt"] = srev[amt_col].astype(float)
+        srev["_cat"] = srev[mcc_col_r].astype(str).map(mcc_to_cat).fillna("Other & Services")
+        rev_by_acct = srev.groupby("account_id")["_amt"].sum()
+    else:
+        rev_by_acct = pd.Series(0.0, index=preds.index, dtype=float)
+
+    acct_net_spend = (
+        gross_by_acct.reindex(preds.index, fill_value=0.0)
+        - rev_by_acct.reindex(preds.index, fill_value=0.0)
+    ).clip(lower=0.0)
+    acct_org_cnt = cnt_by_acct.reindex(preds.index, fill_value=0).astype(int)
+
+    # Monthly trend across billing statement cycles (fallback to txn month when statements absent)
+    trend_months: list[str] = []
+    stmt_seg_month_spend: dict[tuple[str, str], float] = {}
+    stmt_seg_month_txns: dict[tuple[str, str], float] = {}
+    stmt_seg_month_accts: dict[tuple[str, str], int] = {}
+    port_month_avg_spend: dict[str, float] = {}
+
+    if not stmts.empty and "period_end_date_dt" in stmts.columns and stmts["period_end_date_dt"].notna().any():
+        st_valid = stmts.dropna(subset=["period_end_date_dt"]).copy()
+        st_valid["_ym"] = st_valid["period_end_date_dt"].dt.strftime("%Y-%m")
+        st_valid["_seg"] = st_valid["account_id"].map(acct_seg)
+        st_valid = st_valid[st_valid["_seg"].notna()].copy()
+
+        if not org.empty and "statement_id" in org.columns:
+            o_st_sum = org.dropna(subset=["statement_id"]).groupby("statement_id")["_amt"].sum()
+            o_st_cnt = org.dropna(subset=["statement_id"]).groupby("statement_id")["_amt"].count()
+        else:
+            o_st_sum = pd.Series(dtype=float)
+            o_st_cnt = pd.Series(dtype=float)
+        if not srev.empty and "statement_id" in srev.columns:
+            r_st_sum = srev.dropna(subset=["statement_id"]).groupby("statement_id")["_amt"].sum()
+        else:
+            r_st_sum = pd.Series(dtype=float)
+
+        if not o_st_sum.empty:
+            st_valid["_net_sp"] = (
+                st_valid["statement_id"].map(o_st_sum).fillna(0.0)
+                - st_valid["statement_id"].map(r_st_sum).fillna(0.0)
+            ).clip(lower=0.0)
+            st_valid["_tx_cnt"] = st_valid["statement_id"].map(o_st_cnt).fillna(0.0)
+        else:
+            deb_col = "total_debits_chf" if "total_debits_chf" in st_valid.columns else "total_debits_amt"
+            st_valid["_net_sp"] = st_valid[deb_col].astype(float).clip(lower=0.0)
+            st_valid["_tx_cnt"] = 0.0
+
+        trend_months = sorted(st_valid["_ym"].unique().tolist())[-12:]
+        st_valid = st_valid[st_valid["_ym"].isin(trend_months)]
+        port_grp = st_valid.groupby("_ym").agg(sp=("_net_sp", "sum"), n=("account_id", "nunique"))
+        for ym, r in port_grp.iterrows():
+            port_month_avg_spend[str(ym)] = round(float(r["sp"]) / max(1, int(r["n"])), 1)
+
+        seg_m_grp = st_valid.groupby(["_seg", "_ym"]).agg(
+            sp=("_net_sp", "sum"),
+            tx=("_tx_cnt", "sum"),
+            n=("account_id", "nunique"),
+        )
+        for (sg, ym), r in seg_m_grp.iterrows():
+            key = (str(sg), str(ym))
+            stmt_seg_month_spend[key] = float(r["sp"])
+            stmt_seg_month_txns[key] = float(r["tx"])
+            stmt_seg_month_accts[key] = int(r["n"])
+    elif not org.empty and "txn_date_dt" in org.columns and org["txn_date_dt"].notna().any():
+        org_dt = org.dropna(subset=["txn_date_dt"]).copy()
+        org_dt["_ym"] = org_dt["txn_date_dt"].dt.strftime("%Y-%m")
+        trend_months = sorted(org_dt["_ym"].unique().tolist())[-12:]
+        org_dt = org_dt[org_dt["_ym"].isin(trend_months)]
+        for ym, grp in org_dt.groupby("_ym"):
+            port_month_avg_spend[str(ym)] = round(float(grp["_amt"].sum()) / total_accts, 1)
+        for (sg, ym), grp in org_dt.groupby(["_seg", "_ym"]):
+            key = (str(sg), str(ym))
+            stmt_seg_month_spend[key] = float(grp["_amt"].sum())
+            stmt_seg_month_txns[key] = float(len(grp))
+            stmt_seg_month_accts[key] = max(1, int((acct_seg == sg).sum()))
+
+    # Portfolio category shares for bar-chart benchmark comparison
+    if not org.empty:
+        gross_cat_port = org.groupby("_cat")["_amt"].sum()
+        net_cat_port = (
+            gross_cat_port.sub(srev.groupby("_cat")["_amt"].sum(), fill_value=0.0).clip(lower=0.0)
+            if not srev.empty
+            else gross_cat_port.clip(lower=0.0)
+        )
+        tot_cat_port = max(1e-6, float(net_cat_port.sum()))
+        port_cat_share = {str(k): round(100.0 * float(v) / tot_cat_port, 1) for k, v in net_cat_port.items()}
+
+        gross_seg_cat = org.groupby(["_seg", "_cat"])["_amt"].sum()
+        cnt_seg_cat = org.groupby(["_seg", "_cat"])["_amt"].count()
+        net_seg_cat = (
+            gross_seg_cat.sub(srev.groupby(["_seg", "_cat"])["_amt"].sum(), fill_value=0.0).clip(
+                lower=0.0
+            )
+            if not srev.empty
+            else gross_seg_cat.clip(lower=0.0)
+        )
+
+        chan_seg_grp = org.groupby(["_seg", "_chan"])["_amt"].agg(["count", "sum"])
+    else:
+        port_cat_share = {}
+        net_seg_cat = pd.Series(dtype=float)
+        cnt_seg_cat = pd.Series(dtype=int)
+        chan_seg_grp = pd.DataFrame()
+
+    # Card products per segment (prefer cards.csv product, fallback to profile_context.product)
+    cards_with_seg = pd.DataFrame()
+    if not cards.empty and "account_id" in cards.columns and "product" in cards.columns:
+        cards_with_seg = cards[["account_id", "product"]].copy()
+        cards_with_seg["_seg"] = cards_with_seg["account_id"].map(acct_seg)
+        cards_with_seg["product"] = cards_with_seg["product"].astype(str).str.strip().replace("", "Standard")
+        cards_with_seg = cards_with_seg[cards_with_seg["_seg"].notna()]
+
+    portfolio_total_spend = float(acct_net_spend.sum())
+    portfolio_avg_monthly_spend = float(ctx["mean_cycle_spend_chf"].astype(float).mean()) if len(ctx) > 0 else 0.0
+    mean_txns_col = (
+        ctx["mean_cycle_txns"].astype(float)
+        if "mean_cycle_txns" in ctx.columns
+        else pd.Series(0.0, index=preds.index, dtype=float)
+    )
+    stress_pay_set = {"CHRONIC_REVOLVER", "CASH_GAMBLING_STRESS", "DELINQUENT_DISTRESSED"}
+
+    segment_details: dict[str, dict[str, Any]] = {}
+    for seg in CUSTOMER_SEGMENTS:
+        seg_mask = acct_seg == seg
+        seg_aids = preds.index[seg_mask]
+        acct_cnt = int(seg_mask.sum())
+        cust_cnt = int(cust_counts.get(seg, 0))
+        cust_share = round(100.0 * cust_cnt / total_seg_custs, 1)
+        acct_share = round(100.0 * acct_cnt / total_accts, 1)
+
+        if acct_cnt > 0:
+            seg_tot_spend = round(float(acct_net_spend.loc[seg_aids].sum()), 1)
+            seg_m_spends = ctx.loc[seg_aids, "mean_cycle_spend_chf"].astype(float)
+            tot_m_spend = round(float(seg_m_spends.sum()), 1)
+            avg_m_spend = round(float(seg_m_spends.mean()), 1)
+            med_m_spend = round(float(seg_m_spends.median()), 1)
+            avg_tot_spend = round(seg_tot_spend / max(1, cust_cnt if cust_cnt > 0 else acct_cnt), 1)
+            tot_txns = int(acct_org_cnt.loc[seg_aids].sum())
+            avg_m_txns = round(float(mean_txns_col.loc[seg_aids].mean()), 1)
+            if avg_m_txns <= 0.0 and tot_txns > 0:
+                avg_m_txns = round(tot_txns / max(1, acct_cnt * max(1, len(trend_months))), 1)
+            avg_ticket = round(seg_tot_spend / max(1, tot_txns), 1) if tot_txns > 0 else 0.0
+            act_pct = round(float(feat.loc[seg_aids, "active_cycle_rate"].mean()) * 100.0, 1)
+            rec_vals = acct_recency.loc[seg_aids]
+            avg_rec = round(float(rec_vals.mean()), 1)
+            med_rec = round(float(rec_vals.median()), 1)
+            fp_pct = round(float(feat.loc[seg_aids, "full_pay_rate"].mean()) * 100.0, 1)
+            util_pct = round(float(feat.loc[seg_aids, "median_utilization"].mean()) * 100.0, 1)
+            dec_pct = round(
+                100.0
+                * float(
+                    (
+                        (preds.loc[seg_aids, "trajectory_class"] == "SILENT_ATTRITION")
+                        | (feat.loc[seg_aids, "spend_velocity_ratio"] < -0.15)
+                    ).mean()
+                ),
+                1,
+            )
+            str_pct = round(
+                100.0
+                * float(
+                    (
+                        preds.loc[seg_aids, "payment_class"].isin(stress_pay_set)
+                        | (preds.loc[seg_aids, "trajectory_class"] == "EMERGING_STRESS")
+                    ).mean()
+                ),
+                1,
+            )
+        else:
+            seg_tot_spend = 0.0
+            tot_m_spend = 0.0
+            avg_m_spend = 0.0
+            med_m_spend = 0.0
+            avg_tot_spend = 0.0
+            tot_txns = 0
+            avg_m_txns = 0.0
+            avg_ticket = 0.0
+            act_pct = 0.0
+            avg_rec = 0.0
+            med_rec = 0.0
+            fp_pct = 0.0
+            util_pct = 0.0
+            dec_pct = 0.0
+            str_pct = 0.0
+
+        # Channels (4 mutually exclusive channels summing to 100.0% when tot_txns > 0)
+        channels_out: list[dict[str, Any]] = []
+        raw_ch_cnts: dict[str, int] = {}
+        raw_ch_spends: dict[str, float] = {}
+        for ch_name in _CHANNEL_ORDER:
+            if not chan_seg_grp.empty and (seg, ch_name) in chan_seg_grp.index:
+                r_ch = chan_seg_grp.loc[(seg, ch_name)]
+                raw_ch_cnts[ch_name] = int(r_ch["count"])
+                raw_ch_spends[ch_name] = round(float(r_ch["sum"]), 1)
+            else:
+                raw_ch_cnts[ch_name] = 0
+                raw_ch_spends[ch_name] = 0.0
+
+        ch_tot_cnt = sum(raw_ch_cnts.values())
+        ch_shares: dict[str, float] = {
+            ch_name: (round(100.0 * raw_ch_cnts[ch_name] / ch_tot_cnt, 1) if ch_tot_cnt > 0 else 0.0)
+            for ch_name in _CHANNEL_ORDER
+        }
+        if ch_tot_cnt > 0:
+            top_ch = max(_CHANNEL_ORDER, key=lambda k: (raw_ch_cnts[k], raw_ch_spends[k]))
+            other_sum = sum(v for k, v in ch_shares.items() if k != top_ch)
+            ch_shares[top_ch] = round(max(0.0, 100.0 - other_sum), 1)
+            pref_channel = top_ch
+            pref_channel_pct = ch_shares[top_ch]
+        else:
+            pref_channel = "No Card Activity"
+            pref_channel_pct = 0.0
+
+        for ch_name in _CHANNEL_ORDER:
+            channels_out.append({
+                "channel": ch_name,
+                "txn_count": raw_ch_cnts[ch_name],
+                "spend_chf": raw_ch_spends[ch_name],
+                "share_pct": ch_shares[ch_name],
+            })
+
+        digital_pct = round(
+            ch_shares.get("Online & E-Commerce", 0.0) + ch_shares.get("TWINT & Mobile", 0.0), 1
+        )
+        fx_ch_pct = ch_shares.get("Cross-Border & FX", 0.0)
+
+        # Product & Merchant Spend Categories (top 6 + Other rollup if >6)
+        categories_out: list[dict[str, Any]] = []
+        if not net_seg_cat.empty and seg in net_seg_cat.index.get_level_values(0):
+            sub_cat = net_seg_cat.loc[seg]
+            sub_cnt = cnt_seg_cat.loc[seg] if seg in cnt_seg_cat.index.get_level_values(0) else pd.Series(dtype=int)
+            cat_tot = max(1e-6, float(sub_cat.sum()))
+            sorted_cats = sub_cat[sub_cat > 0].sort_values(ascending=False)
+            for cat_name, val in sorted_cats.head(6).items():
+                c_str = str(cat_name)
+                categories_out.append({
+                    "category": c_str,
+                    "spend_chf": round(float(val), 1),
+                    "txn_count": int(sub_cnt.get(cat_name, 0)),
+                    "share_pct": round(100.0 * float(val) / cat_tot, 1),
+                    "portfolio_share_pct": port_cat_share.get(c_str, 0.0),
+                })
+            if len(sorted_cats) > 6:
+                rem_val = float(sorted_cats.iloc[6:].sum())
+                rem_cnt = int(sum(int(sub_cnt.get(k, 0)) for k in sorted_cats.iloc[6:].index))
+                if rem_val > 0:
+                    categories_out.append({
+                        "category": "Other Categories",
+                        "spend_chf": round(rem_val, 1),
+                        "txn_count": rem_cnt,
+                        "share_pct": round(100.0 * rem_val / cat_tot, 1),
+                        "portfolio_share_pct": 0.0,
+                    })
+        top_category = categories_out[0]["category"] if categories_out else "None"
+
+        # Card products held by segment
+        card_products_out: list[dict[str, Any]] = []
+        if not cards_with_seg.empty:
+            c_sub = cards_with_seg[cards_with_seg["_seg"] == seg]["product"].value_counts()
+        elif acct_cnt > 0 and "product" in ctx.columns:
+            c_sub = ctx.loc[seg_aids, "product"].astype(str).str.strip().replace("", "Standard").value_counts()
+        else:
+            c_sub = pd.Series(dtype=int)
+        c_prod_tot = max(1, int(c_sub.sum()))
+        for prod_name, p_cnt in c_sub.head(4).items():
+            card_products_out.append({
+                "product": str(prod_name),
+                "count": int(p_cnt),
+                "share_pct": round(100.0 * int(p_cnt) / c_prod_tot, 1),
+            })
+        top_card_prod = card_products_out[0]["product"] if card_products_out else "Standard"
+
+        # Monthly trend points aligned to trend_months
+        monthly_trend: list[dict[str, Any]] = []
+        for ym in trend_months:
+            m_sp = stmt_seg_month_spend.get((seg, ym), 0.0)
+            m_tx = stmt_seg_month_txns.get((seg, ym), 0.0)
+            m_n = stmt_seg_month_accts.get((seg, ym), acct_cnt)
+            denom_n = max(1, m_n if m_n > 0 else acct_cnt)
+            monthly_trend.append({
+                "month": ym,
+                "total_spend_chf": round(m_sp, 1),
+                "avg_spend_chf": round(m_sp / denom_n, 1) if acct_cnt > 0 else 0.0,
+                "avg_txns": round(m_tx / denom_n, 1) if acct_cnt > 0 else 0.0,
+                "portfolio_avg_spend_chf": port_month_avg_spend.get(ym, 0.0),
+            })
+
+        narrative, ai_insights = _compose_segment_narrative_and_insights(
+            seg=seg,
+            cust_count=cust_cnt,
+            cust_share_pct=cust_share,
+            acct_count=acct_cnt,
+            total_spend_chf=seg_tot_spend,
+            portfolio_total_spend_chf=portfolio_total_spend,
+            avg_monthly_spend_chf=avg_m_spend,
+            portfolio_avg_monthly_spend_chf=portfolio_avg_monthly_spend,
+            avg_monthly_txns=avg_m_txns,
+            total_txns=tot_txns,
+            active_cycle_pct=act_pct,
+            median_recency_days=med_rec,
+            preferred_channel=pref_channel,
+            preferred_channel_pct=pref_channel_pct,
+            fx_channel_pct=fx_ch_pct,
+            digital_engagement_pct=digital_pct,
+            top_category=top_category,
+            top_card_product=top_card_prod,
+            full_pay_pct=fp_pct,
+            avg_utilization_pct=util_pct,
+            declining_pct=dec_pct,
+            stress_pct=str_pct,
+        )
+
+        segment_details[seg] = {
+            "segment": seg,
+            "label": HUMAN_LABELS.get(seg, seg),
+            "definition": SEGMENT_DESCRIPTIONS.get(seg, ""),
+            "signals": SEGMENT_SIGNAL_SUMMARY.get(seg, ""),
+            "is_focus": seg in FOCUS_SEGMENTS,
+            "customer_count": cust_cnt,
+            "customer_share_pct": cust_share,
+            "account_count": acct_cnt,
+            "account_share_pct": acct_share,
+            "total_spend_chf": seg_tot_spend,
+            "total_monthly_spend_chf": tot_m_spend,
+            "avg_total_spend_chf": avg_tot_spend,
+            "avg_monthly_spend_chf": avg_m_spend,
+            "median_monthly_spend_chf": med_m_spend,
+            "avg_ticket_chf": avg_ticket,
+            "total_txns": tot_txns,
+            "avg_monthly_txns": avg_m_txns,
+            "active_cycle_pct": act_pct,
+            "avg_recency_days": avg_rec,
+            "median_recency_days": med_rec,
+            "digital_engagement_pct": digital_pct,
+            "full_pay_pct": fp_pct,
+            "avg_utilization_pct": util_pct,
+            "preferred_channel": pref_channel,
+            "top_category": top_category,
+            "top_card_product": top_card_prod,
+            "channels": channels_out,
+            "categories": categories_out,
+            "card_products": card_products_out,
+            "monthly_trend": monthly_trend,
+            "narrative_summary": narrative,
+            "ai_insights": ai_insights,
+        }
+
+    return trend_months, segment_details
 
 
 def _serialize_dataset(
@@ -1174,8 +1870,11 @@ def _serialize_dataset(
     full_payer_mask = preds["payment_class"] == "TRANSACTOR"
 
     sample_idx = _select_sample_index(preds, spend_s, max_accounts)
-    struct_kpis, acct_link_meta, customers_list = _build_customer_structures(
+    struct_kpis, acct_link_meta, customers_list, primary_seg_by_cid = _build_customer_structures(
         bundle, preds, ctx, feat, sample_idx
+    )
+    segment_trend_months, segment_details = _build_segment_analytics(
+        bundle, preds, ctx, feat, primary_seg_by_cid
     )
 
     portfolio = {
@@ -1279,6 +1978,8 @@ def _serialize_dataset(
         "adaptive_weights": result.adaptive_weights.to_dict(),
         "pca_poles": pca_poles,
         "profiles": result.segment_profiles.to_dict(orient="records"),
+        "segment_trend_months": segment_trend_months,
+        "segment_details": segment_details,
         "fingerprints": fingerprints,
         "accounts": accounts_list,
         "customers": customers_list,
@@ -1306,6 +2007,8 @@ def render_dashboard_html(
         "benchmark": benchmark.to_dict() if benchmark is not None else None,
         "featureBlocks": {k: list(v) for k, v in FEATURE_BLOCKS.items()},
         "descriptions": SEGMENT_DESCRIPTIONS,
+        "segmentSignals": SEGMENT_SIGNAL_SUMMARY,
+        "focusSegments": list(FOCUS_SEGMENTS),
         "actions": SEGMENT_ACTIONS,
         "labels": HUMAN_LABELS,
         "axes": {
@@ -1850,6 +2553,102 @@ tr.drill-row.is-active td { background: rgba(56,189,248,.12); }
   display: inline-block; width: 10px; height: 10px; border-radius: 3px; vertical-align: middle; margin-right: 4px;
 }
 
+/* ==================== SEGMENT PROFILES, CHARTS, AI INSIGHTS & SIDE-BY-SIDE COMPARE ==================== */
+.seg6-kpis {
+  display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin: 8px 0;
+  font-size: 11px; font-variant-numeric: tabular-nums;
+}
+.seg6-kpi-box {
+  background: var(--stat-bg); border: 1px solid var(--border); border-radius: 7px; padding: 5px 7px;
+}
+.seg6-kpi-box span { display: block; color: var(--muted); font-size: 10px; }
+.seg6-kpi-box strong { font-size: 12px; color: var(--text); }
+.focus-pill {
+  font-size: 9.5px; font-weight: 800; text-transform: uppercase; letter-spacing: .04em;
+  padding: 1px 6px; border-radius: 999px; background: rgba(56,189,248,.16);
+  color: var(--accent); border: 1px solid rgba(56,189,248,.45);
+}
+.seg-picker-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr));
+  gap: 10px; margin-bottom: 16px;
+}
+.seg-pick-btn {
+  text-align: left; background: var(--surface2); color: var(--text);
+  border: 1px solid var(--border); border-left: 4px solid var(--accent);
+  border-radius: 10px; padding: 10px 12px; cursor: pointer; transition: transform .12s, border-color .15s, box-shadow .15s;
+}
+.seg-pick-btn:hover { transform: translateY(-1px); border-color: var(--accent); }
+.seg-pick-btn.active {
+  background: var(--surface); border-color: var(--accent);
+  box-shadow: 0 0 0 2px rgba(56,189,248,.22);
+}
+.seg-detail-head {
+  display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start;
+  gap: 12px; padding-bottom: 14px; border-bottom: 1px solid var(--border); margin-bottom: 14px;
+}
+.seg-metrics-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(185px, 100%), 1fr));
+  gap: 10px; margin-bottom: 16px;
+}
+.seg-metric-card {
+  background: var(--stat-bg); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px;
+}
+.seg-metric-card span { display: block; font-size: 11px; font-weight: 600; color: var(--muted); }
+.seg-metric-card strong { display: block; font-size: 17px; font-weight: 800; margin-top: 3px; font-variant-numeric: tabular-nums; }
+.seg-metric-card small { display: block; font-size: 11px; color: var(--muted); margin-top: 2px; }
+.seg-ai-box {
+  background: linear-gradient(135deg, rgba(56,189,248,.10), rgba(16,185,129,.06));
+  border: 1px solid var(--border); border-left: 4px solid var(--accent);
+  border-radius: 11px; padding: 14px 16px; margin-bottom: 16px;
+}
+.seg-ai-eyebrow {
+  font-size: 11px; font-weight: 800; text-transform: uppercase; letter-spacing: .06em;
+  color: var(--accent); margin-bottom: 5px;
+}
+.seg-ai-narrative { margin: 0 0 12px; font-size: 13.5px; line-height: 1.55; color: var(--text); }
+.seg-ai-cards {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(250px, 100%), 1fr)); gap: 10px;
+}
+.seg-ai-card {
+  background: var(--surface); border: 1px solid var(--border); border-radius: 9px; padding: 10px 12px;
+}
+.seg-ai-card .ai-lbl {
+  font-size: 10.5px; font-weight: 800; text-transform: uppercase; letter-spacing: .05em;
+  color: var(--muted); margin-bottom: 4px;
+}
+.seg-ai-card .ai-txt { font-size: 12.5px; font-weight: 600; line-height: 1.45; }
+.seg-charts-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(340px, 100%), 1fr)); gap: 14px;
+}
+.seg-chart-card {
+  background: var(--surface2); border: 1px solid var(--border); border-radius: 11px; padding: 13px 15px;
+}
+.seg-chart-card h3 { margin: 0 0 3px; font-size: 13.5px; font-weight: 700; }
+.seg-chart-card .hint { font-size: 11.5px; color: var(--muted); margin-bottom: 10px; }
+.seg-svg { width: 100%; height: auto; display: block; }
+.pie-layout { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; }
+.pie-legend { flex: 1; min-width: 165px; font-size: 12px; }
+.pie-leg-row {
+  display: flex; justify-content: space-between; align-items: center; gap: 8px;
+  padding: 4px 0; border-bottom: 1px dashed var(--border); font-variant-numeric: tabular-nums;
+}
+.pie-leg-row:last-child { border-bottom: none; }
+.cmp-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; align-items: center; }
+.cmp-chip {
+  display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border-radius: 999px;
+  font-size: 11.5px; font-weight: 700; background: var(--surface2); color: var(--muted);
+  border: 1px solid var(--border); cursor: pointer;
+}
+.cmp-chip.on { color: var(--text); border-color: var(--accent); background: rgba(56,189,248,.12); }
+.def-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr)); gap: 10px;
+}
+.def-item {
+  background: var(--surface2); border: 1px solid var(--border); border-left: 3px solid var(--accent);
+  border-radius: 9px; padding: 10px 12px; font-size: 12px;
+}
+.def-item strong { font-size: 13px; display: flex; align-items: center; gap: 6px; margin-bottom: 4px; }
+
 @media (max-width: 768px) {
   header { position: static; padding: 12px 14px; }
   .subbar { padding: 10px 14px; }
@@ -1863,7 +2662,7 @@ tr.drill-row.is-active td { background: rgba(56,189,248,.12); }
 
 @media print {
   header { position: static; }
-  .subbar, .header-right, .toggle-group, .filter-bar, .preset-row, .active-chips, .pager, #cdBackBtn, .explorer-head-actions { display: none !important; }
+  .subbar, .header-right, .toggle-group, .filter-bar, .preset-row, .active-chips, .pager, #cdBackBtn, .explorer-head-actions, .cmp-chips, #segProfileJumpBtn { display: none !important; }
   .print-meta { display: block !important; }
   .tab-panel { display: block !important; }
   .card { break-inside: avoid; box-shadow: none; }
@@ -1895,6 +2694,7 @@ __LIVE_CSS__
   <div class="tabs" role="tablist">
     __LIVE_TAB_BTN__
     <button class="tab-btn active" id="tab-overview" data-tab="overview">Overview</button>
+    <button class="tab-btn" id="tab-segments" data-tab="segments">Segment Profiles</button>
     <button class="tab-btn" id="tab-customers" data-tab="customers">Customer Lookup</button>
     <button class="tab-btn" id="tab-technical" data-tab="technical">Technical Proof</button>
   </div>
@@ -1919,10 +2719,13 @@ __LIVE_CSS__
     <section class="card" id="customerSegmentsCard">
       <div class="card-head">
         <div>
-          <h2>Customer Segmentation (6 Core Segments)</h2>
-          <div class="hint">Primary customer groups derived from transaction types, spend intensity, activity trends, and repayment behavior — click any segment to inspect accounts</div>
+          <h2>Customer Segmentation (Core &amp; Focus Segments)</h2>
+          <div class="hint">Each customer belongs to one primary segment showing size, total &amp; average spend, and engagement — click any segment to open its detailed AI profile &amp; charts</div>
         </div>
-        <span class="shift-tag" id="seg6ShiftTag" style="display:none"></span>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <span class="shift-tag" id="seg6ShiftTag" style="display:none"></span>
+          <button class="btn-outline" id="openCompareSegmentsBtn" type="button">Compare Side by Side &rarr;</button>
+        </div>
       </div>
       <div class="seg6-grid" id="seg6Grid"></div>
     </section>
@@ -1959,6 +2762,67 @@ __LIVE_CSS__
       </div>
       <div class="alluvial-kpis" id="alluvialKpis"></div>
       <div id="alluvialBox"></div>
+    </section>
+  </div>
+
+  <!-- ==================== TAB 1B: AI CUSTOMER SEGMENT PROFILES & COMPARISON ==================== -->
+  <div class="tab-panel" id="panel-segments">
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2>Customer Segments — Select a Segment Profile</h2>
+          <div class="hint">Each customer is assigned to one primary segment from clustering &amp; behavioral signals · Click any segment below to view its charts, metrics, and AI recommendations</div>
+        </div>
+      </div>
+      <div class="seg-picker-grid" id="segProfilePicker"></div>
+
+      <div id="segmentProfileDetail">
+        <div class="seg-detail-head" id="segDetailHeader"></div>
+        <div class="seg-metrics-grid" id="segDetailMetrics"></div>
+        <div class="seg-ai-box" id="segmentAiPanel"></div>
+        <div class="seg-charts-grid" id="segmentChartsGrid">
+          <div class="seg-chart-card">
+            <h3>Product &amp; Merchant Spend Categories (Bar)</h3>
+            <div class="hint">Share of segment spend by category · White tick marks portfolio average</div>
+            <div id="segCategoryBarChart"></div>
+          </div>
+          <div class="seg-chart-card">
+            <h3>Preferred Purchase Channels (Pie)</h3>
+            <div class="hint">Breakdown across In-Store POS, Online, TWINT Mobile &amp; Cross-Border</div>
+            <div id="segChannelPieChart"></div>
+          </div>
+          <div class="seg-chart-card">
+            <h3>Monthly Spend &amp; Activity Trend (Line)</h3>
+            <div class="hint">Average monthly spend per customer vs portfolio average (dashed)</div>
+            <div id="segTrendLineChart"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="card" id="segmentCompareCard">
+      <div class="card-head">
+        <div>
+          <h2>Side-by-Side Segment Comparison</h2>
+          <div class="hint">Compare customer size, spend value, frequency, recency, channels, categories, and AI strategies side by side</div>
+        </div>
+        <div class="toggle-group" id="segCompareModeToggle">
+          <button class="tbtn" data-mode="focus" type="button">Focus 4 Segments</button>
+          <button class="tbtn active" data-mode="all" type="button">All Segments</button>
+        </div>
+      </div>
+      <div class="cmp-chips" id="segCompareChips"></div>
+      <div class="hm-wrap"><table id="segmentCompareTable"></table></div>
+    </section>
+
+    <section class="card" id="segmentDefinitionsPanel">
+      <div class="card-head">
+        <div>
+          <h2>Segment Names, Definitions &amp; Behavioral Signals</h2>
+          <div class="hint">Plain-English reference guide to every customer segment and how customers are grouped</div>
+        </div>
+      </div>
+      <div class="def-grid" id="segmentDefinitionsGrid"></div>
     </section>
   </div>
 
@@ -2217,6 +3081,8 @@ let profileAxis = "customer_segment";
 let explorerView = "customers";
 let activeCustomerId = null;
 let highlightAccountId = null;
+let activeSegmentProfile = (DATA.focusSegments && DATA.focusSegments[0]) || "HIGH_VALUE_HIGH_ENGAGEMENT";
+let comparedSegments = new Set(DATA.axes.customer_segment || []);
 let sortCol = "risk";
 let sortDir = -1;
 const PAGE_SIZE = 100;
@@ -2296,7 +3162,7 @@ function calcJSD(pMap, qMap, keys) {
   return Math.max(0, Math.min(1, jsd));
 }
 
-const VALID_TABS = ["live", "tasks", "overview", "customers", "technical"];
+const VALID_TABS = ["live", "tasks", "overview", "segments", "customers", "technical"];
 
 function readTabFromUrl() {
   try {
@@ -2544,6 +3410,19 @@ function initControls() {
   bindToggle("hmModeToggle", b => { hmMode = b.dataset.mode; renderHeatmap(DATA.datasets[currentDs]); });
   bindToggle("profileAxisToggle", b => { profileAxis = b.dataset.axis; renderProfiles(); });
   bindToggle("explorerViewToggle", b => { setExplorerView(b.dataset.view); });
+  bindToggle("segCompareModeToggle", b => {
+    const list = b.dataset.mode === "focus" ? (DATA.focusSegments || []) : (DATA.axes.customer_segment || []);
+    comparedSegments = new Set(list);
+    renderSegmentComparison(DATA.datasets[currentDs]);
+  });
+  const cmpJumpBtn = document.getElementById("openCompareSegmentsBtn");
+  if (cmpJumpBtn) {
+    cmpJumpBtn.onclick = () => {
+      setTab("segments", { updateUrl: true, fromUser: true });
+      const card = document.getElementById("segmentCompareCard");
+      if (card) card.scrollIntoView({ behavior: "smooth", block: "start" });
+    };
+  }
 
   let rTimer = null;
   window.addEventListener("resize", () => {
@@ -2661,9 +3540,23 @@ function renderHeroAndKPIs(ds) {
     ${invChip}`;
 }
 
+function openSegmentProfile(seg, { jumpToTab = true } = {}) {
+  const valid = DATA.axes.customer_segment || [];
+  activeSegmentProfile = valid.includes(seg) ? seg : (valid[0] || "HIGH_VALUE_HIGH_ENGAGEMENT");
+  renderSegmentProfilesTab(DATA.datasets[currentDs]);
+  if (jumpToTab) {
+    setTab("segments", { updateUrl: true, fromUser: true });
+    const detail = document.getElementById("segmentProfileDetail");
+    if (detail) detail.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+}
+window.openSegmentProfile = openSegmentProfile;
+
 function renderCustomerSegments(ds) {
   const ref = (refDs && refDs !== currentDs) ? DATA.datasets[refDs] : null;
   const order = DATA.axes.customer_segment || [];
+  const details = ds.segment_details || {};
+  const refDetails = (ref && ref.segment_details) || {};
   const curM = {};
   ds.profiles.filter(p => p.axis === "customer_segment").forEach(p => { curM[p.segment] = p; });
   const refM = {};
@@ -2681,31 +3574,389 @@ function renderCustomerSegments(ds) {
 
   document.getElementById("seg6Grid").innerHTML = order.map(seg => {
     const p = curM[seg] || { count: 0, share_pct: 0, median_cycle_spend_chf: 0 };
-    const rp = ref ? (refM[seg] || { share_pct: 0 }) : null;
+    const d = details[seg] || {};
+    const custCnt = d.customer_count ?? p.count;
+    const custShare = d.customer_share_pct ?? p.share_pct;
+    const rp = ref ? (refDetails[seg] ? { share_pct: refDetails[seg].customer_share_pct } : (refM[seg] || { share_pct: 0 })) : null;
     const c = colOf(seg);
     let deltaBadge = "", refTick = "";
     if (rp) {
-      const dpp = p.share_pct - rp.share_pct;
+      const dpp = custShare - rp.share_pct;
       const dc = Math.abs(dpp) < 1.0 ? "var(--muted)" : (dpp > 0 ? "var(--accent)" : "var(--warn)");
       deltaBadge = `<span style="color:${dc};font-weight:700;margin-left:4px">(${dpp>=0?"+":""}${dpp.toFixed(0)}pp)</span>`;
       refTick = `<div class="bar-ref-tick" style="left:${Math.min(99, rp.share_pct).toFixed(1)}%" title="${esc(refDs)}: ${rp.share_pct}%"></div>`;
     }
     const act = (DATA.actions && DATA.actions[seg]) || "";
-    const spendTxt = p.count > 0 ? `Typical: ${fmtChf(p.median_cycle_spend_chf)}/mo` : "No accounts in dataset";
-    return `<div class="seg6-tile" data-seg6="${seg}" style="border-left-color:${c}" role="button" tabindex="0">
+    const defTxt = DATA.descriptions[seg] || "";
+    const focusBadge = d.is_focus ? `<span class="focus-pill" title="Initial business focus segment">Focus</span>` : "";
+    const totSpTxt = (d.account_count ?? p.count) > 0 ? fmtChf(d.total_spend_chf || 0) : "CHF 0";
+    const avgSpTxt = (d.account_count ?? p.count) > 0 ? `${fmtChf(d.avg_monthly_spend_chf || p.median_cycle_spend_chf)}/mo` : "CHF 0/mo";
+    const engTxt = (d.account_count ?? p.count) > 0
+      ? `${(d.avg_monthly_txns || 0).toFixed(1)} txns/mo · ${(d.active_cycle_pct || 0).toFixed(0)}% active`
+      : "0 txns/mo";
+    return `<div class="seg6-tile" data-seg6="${seg}" title="${esc(lbl(seg))}: ${esc(defTxt)} (Click to open segment profile)" style="border-left-color:${c}" role="button" tabindex="0">
       <div class="seg6-meta">
-        <span class="seg6-title"><span class="dot" style="background:${c}"></span>${esc(lbl(seg))}</span>
-        <span><strong>${p.count}</strong> (${p.share_pct}%)${deltaBadge}</span>
+        <span class="seg6-title"><span class="dot" style="background:${c}"></span>${esc(lbl(seg))} ${focusBadge}</span>
+        <span><strong>${custCnt.toLocaleString()}</strong> customers (${custShare}%)${deltaBadge}</span>
       </div>
-      <div class="seg6-desc">${esc(DATA.descriptions[seg] || "")}</div>
-      <div class="bar-track"><div class="bar-fill" style="width:${p.share_pct}%;background:${c}"></div>${refTick}</div>
-      <div class="seg6-foot"><span>${spendTxt}</span><span style="color:var(--ok);font-weight:600">${esc(act)}</span></div>
+      <div class="seg6-desc">${esc(defTxt)}</div>
+      <div class="bar-track"><div class="bar-fill" style="width:${custShare}%;background:${c}"></div>${refTick}</div>
+      <div class="seg6-kpis">
+        <div class="seg6-kpi-box"><span>Total Spend</span><strong>${totSpTxt}</strong></div>
+        <div class="seg6-kpi-box"><span>Avg Spend</span><strong>${avgSpTxt}</strong></div>
+        <div class="seg6-kpi-box"><span>Engagement</span><strong>${engTxt}</strong></div>
+      </div>
+      <div class="seg6-foot">
+        <span style="color:var(--ok);font-weight:600">${esc(act)}</span>
+        <span style="display:inline-flex;gap:10px;align-items:center">
+          <span style="color:var(--accent);font-weight:700">Profile &rarr;</span>
+          <button type="button" class="drill-link" data-lookup-seg="${seg}" title="Filter individual customers in Customer Lookup">Customers (${custCnt})</button>
+        </span>
+      </div>
     </div>`;
   }).join("");
 
   document.querySelectorAll("#seg6Grid .seg6-tile").forEach(tile => {
-    tile.onclick = () => applyFilter({seg6: tile.dataset.seg6, pay:"", sp:"", tr:"", fp:"", out:false, watch:false, hidden:false});
+    const openProf = () => openSegmentProfile(tile.dataset.seg6, { jumpToTab: true });
+    tile.onclick = openProf;
+    tile.onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openProf(); } };
   });
+  document.querySelectorAll("#seg6Grid [data-lookup-seg]").forEach(btn => {
+    btn.onclick = ev => {
+      ev.stopPropagation();
+      applyFilter({seg6: btn.dataset.lookupSeg, pay:"", sp:"", tr:"", fp:"", out:false, watch:false, hidden:false});
+    };
+  });
+}
+
+const CHANNEL_COLORS = {
+  "In-Store POS": "#38bdf8",
+  "Online & E-Commerce": "#2dd4bf",
+  "TWINT & Mobile": "#c4b5fd",
+  "Cross-Border & FX": "#fbbf24"
+};
+
+function renderSegmentBarChartSvg(categories, segColor) {
+  if (!categories || !categories.length) {
+    return `<div class="hint" style="padding:18px 0">No purchase category activity recorded for this segment.</div>`;
+  }
+  const rows = categories.slice(0, 6);
+  const maxPct = Math.max(25, ...rows.map(r => Math.max(r.share_pct || 0, r.portfolio_share_pct || 0))) * 1.08;
+  const W = 440, rowH = 34, padL = 148, padR = 68, padT = 8;
+  const H = padT + rows.length * rowH + 8;
+  const barMaxW = W - padL - padR;
+  let svg = `<svg class="seg-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Spend by category bar chart">`;
+  rows.forEach((r, idx) => {
+    const y = padT + idx * rowH;
+    const bw = Math.max(2, ((r.share_pct || 0) / maxPct) * barMaxW);
+    const pw = ((r.portfolio_share_pct || 0) / maxPct) * barMaxW;
+    const catTxt = r.category.length > 21 ? r.category.slice(0, 20) + "…" : r.category;
+    svg += `<text x="${padL - 8}" y="${y + 15}" text-anchor="end" dominant-baseline="middle" fill="var(--text)" font-size="11.5" font-weight="600">${esc(catTxt)}</text>`;
+    svg += `<rect x="${padL}" y="${y + 6}" width="${barMaxW}" height="16" rx="5" fill="var(--stat-bg)"/>`;
+    svg += `<rect x="${padL}" y="${y + 6}" width="${bw.toFixed(1)}" height="16" rx="5" fill="${segColor}">
+      <title>${esc(r.category)}: ${r.share_pct}% (${fmtChf(r.spend_chf)} · ${r.txn_count} txns · Portfolio avg ${r.portfolio_share_pct}%)</title>
+    </rect>`;
+    if (r.portfolio_share_pct > 0) {
+      svg += `<line x1="${(padL + pw).toFixed(1)}" y1="${y + 3}" x2="${(padL + pw).toFixed(1)}" y2="${y + 25}" stroke="var(--text)" stroke-width="2">
+        <title>Portfolio average: ${r.portfolio_share_pct}%</title>
+      </line>`;
+    }
+    svg += `<text x="${padL + barMaxW + 6}" y="${y + 15}" text-anchor="start" dominant-baseline="middle" fill="var(--muted)" font-size="11" font-weight="700">${r.share_pct.toFixed(1)}%</text>`;
+  });
+  svg += `</svg>`;
+  return svg;
+}
+
+function renderSegmentPieChartHtml(channels, totalTxns) {
+  const list = channels || [];
+  if (!totalTxns || !list.some(c => c.share_pct > 0)) {
+    return `<div class="hint" style="padding:18px 0">No channel transactions recorded for this segment.</div>`;
+  }
+  const cx = 74, cy = 74, r = 60, innerR = 28;
+  let angle = -Math.PI / 2;
+  let slices = "";
+  const active = list.filter(c => c.share_pct > 0);
+  if (active.length === 1) {
+    const only = active[0];
+    const col = CHANNEL_COLORS[only.channel] || "#38bdf8";
+    slices += `<circle cx="${cx}" cy="${cy}" r="${r}" fill="${col}"><title>${esc(only.channel)}: ${only.share_pct}% (${only.txn_count} txns)</title></circle>`;
+  } else {
+    active.forEach(ch => {
+      const frac = Math.max(0, Math.min(1, ch.share_pct / 100));
+      const sweep = frac * Math.PI * 2;
+      const x1 = cx + r * Math.cos(angle);
+      const y1 = cy + r * Math.sin(angle);
+      const nextAngle = angle + sweep;
+      const x2 = cx + r * Math.cos(nextAngle);
+      const y2 = cy + r * Math.sin(nextAngle);
+      const largeArc = sweep > Math.PI ? 1 : 0;
+      const col = CHANNEL_COLORS[ch.channel] || "#94a3b8";
+      slices += `<path d="M${cx},${cy} L${x1.toFixed(2)},${y1.toFixed(2)} A${r},${r} 0 ${largeArc},1 ${x2.toFixed(2)},${y2.toFixed(2)} Z" fill="${col}" stroke="var(--surface2)" stroke-width="1.5">
+        <title>${esc(ch.channel)}: ${ch.share_pct}% (${ch.txn_count.toLocaleString()} txns · ${fmtChf(ch.spend_chf)})</title>
+      </path>`;
+      angle = nextAngle;
+    });
+  }
+  slices += `<circle cx="${cx}" cy="${cy}" r="${innerR}" fill="var(--surface2)"/>`;
+  slices += `<text x="${cx}" y="${cy - 3}" text-anchor="middle" dominant-baseline="middle" fill="var(--text)" font-size="11" font-weight="800">${totalTxns.toLocaleString()}</text>`;
+  slices += `<text x="${cx}" y="${cy + 10}" text-anchor="middle" dominant-baseline="middle" fill="var(--muted)" font-size="9">txns</text>`;
+  const svg = `<svg width="148" height="148" viewBox="0 0 148 148" role="img" aria-label="Preferred channels pie chart" style="flex-shrink:0">${slices}</svg>`;
+  const legend = `<div class="pie-legend">${list.map(ch => {
+    const col = CHANNEL_COLORS[ch.channel] || "#94a3b8";
+    return `<div class="pie-leg-row">
+      <span style="display:inline-flex;align-items:center;gap:6px"><span class="dot" style="background:${col}"></span>${esc(ch.channel)}</span>
+      <strong>${ch.share_pct.toFixed(1)}%</strong>
+    </div>`;
+  }).join("")}</div>`;
+  return `<div class="pie-layout">${svg}${legend}</div>`;
+}
+
+function renderSegmentLineChartSvg(trend, segColor) {
+  const pts = trend || [];
+  if (!pts.length) {
+    return `<div class="hint" style="padding:18px 0">No monthly timeline available for this dataset.</div>`;
+  }
+  const W = 440, H = 168, padL = 52, padR = 16, padT = 16, padB = 28;
+  const plotW = W - padL - padR, plotH = H - padT - padB;
+  const maxY = Math.max(10, ...pts.map(p => Math.max(p.avg_spend_chf || 0, p.portfolio_avg_spend_chf || 0))) * 1.14;
+  const xAt = i => padL + (pts.length <= 1 ? plotW / 2 : (i / (pts.length - 1)) * plotW);
+  const yAt = v => padT + plotH - (Math.max(0, v) / maxY) * plotH;
+
+  let svg = `<svg class="seg-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Monthly spend trend line chart">`;
+  [0, 0.5, 1].forEach(f => {
+    const y = padT + plotH * (1 - f);
+    const val = Math.round(maxY * f);
+    svg += `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="var(--grid-line)" stroke-dasharray="${f === 0 ? "" : "3,3"}"/>`;
+    svg += `<text x="${padL - 6}" y="${y.toFixed(1)}" text-anchor="end" dominant-baseline="middle" fill="var(--muted)" font-size="10">${val.toLocaleString("en-CH")}</text>`;
+  });
+
+  const portPts = pts.map((p, i) => `${xAt(i).toFixed(1)},${yAt(p.portfolio_avg_spend_chf || 0).toFixed(1)}`).join(" ");
+  const segCoords = pts.map((p, i) => [xAt(i), yAt(p.avg_spend_chf || 0)]);
+  const segPts = segCoords.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
+  if (segCoords.length >= 2) {
+    const areaD = `M${segCoords[0][0].toFixed(1)},${(padT + plotH).toFixed(1)} ` +
+      segCoords.map(([x, y]) => `L${x.toFixed(1)},${y.toFixed(1)}`).join(" ") +
+      ` L${segCoords[segCoords.length - 1][0].toFixed(1)},${(padT + plotH).toFixed(1)} Z`;
+    svg += `<path d="${areaD}" fill="${segColor}" opacity="0.14"/>`;
+  }
+  svg += `<polyline fill="none" stroke="var(--muted)" stroke-width="1.6" stroke-dasharray="4,3" points="${portPts}"/>`;
+  svg += `<polyline fill="none" stroke="${segColor}" stroke-width="2.5" points="${segPts}"/>`;
+
+  const stepLbl = Math.max(1, Math.ceil(pts.length / 6));
+  pts.forEach((p, i) => {
+    const [x, y] = segCoords[i];
+    svg += `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="3.8" fill="${segColor}" stroke="var(--surface2)" stroke-width="1.3">
+      <title>${esc(p.month)}: Avg ${fmtChf(p.avg_spend_chf)}/mo · ${(p.avg_txns || 0).toFixed(1)} txns/mo · Portfolio avg ${fmtChf(p.portfolio_avg_spend_chf)}/mo</title>
+    </circle>`;
+    if (i % stepLbl === 0 || i === pts.length - 1) {
+      svg += `<text x="${x.toFixed(1)}" y="${H - 8}" text-anchor="middle" fill="var(--muted)" font-size="10">${esc(p.month.slice(2))}</text>`;
+    }
+  });
+  svg += `</svg>`;
+  return svg;
+}
+
+function renderSegmentComparison(ds) {
+  const order = DATA.axes.customer_segment || [];
+  const details = ds.segment_details || {};
+  if (comparedSegments.size === 0) {
+    order.forEach(s => comparedSegments.add(s));
+  }
+  const chipsEl = document.getElementById("segCompareChips");
+  if (chipsEl) {
+    chipsEl.innerHTML = `<span style="font-size:11.5px;color:var(--muted);font-weight:600">Segments shown:</span>` +
+      order.map(seg => {
+        const on = comparedSegments.has(seg);
+        return `<button type="button" class="cmp-chip ${on ? "on" : ""}" data-cmp-seg="${seg}">
+          <span class="dot" style="background:${colOf(seg)}"></span>${esc(lbl(seg))}
+        </button>`;
+      }).join("");
+    chipsEl.querySelectorAll("[data-cmp-seg]").forEach(btn => {
+      btn.onclick = () => {
+        const s = btn.dataset.cmpSeg;
+        if (comparedSegments.has(s)) {
+          if (comparedSegments.size > 1) comparedSegments.delete(s);
+        } else {
+          comparedSegments.add(s);
+        }
+        renderSegmentComparison(ds);
+      };
+    });
+  }
+
+  const cols = order.filter(s => comparedSegments.has(s));
+  const tbl = document.getElementById("segmentCompareTable");
+  if (!tbl) return;
+
+  const metricRows = [
+    ["Customers (Primary Segment)", s => `<strong>${(details[s]?.customer_count || 0).toLocaleString()}</strong> <span style="color:var(--muted)">(${(details[s]?.customer_share_pct || 0).toFixed(1)}%)</span>`],
+    ["Total Spend (Period)", s => `<strong>${fmtChf(details[s]?.total_spend_chf || 0)}</strong>`],
+    ["Avg Monthly Spend / Customer", s => `<strong>${fmtChf(details[s]?.avg_monthly_spend_chf || 0)}/mo</strong>`],
+    ["Purchase Frequency", s => `${(details[s]?.avg_monthly_txns || 0).toFixed(1)} txns/mo <span style="color:var(--muted)">(${(details[s]?.total_txns || 0).toLocaleString()} total)</span>`],
+    ["Recency (Median Days)", s => `${(details[s]?.median_recency_days || 0).toFixed(0)} days`],
+    ["Active Months & Digital Share", s => `${(details[s]?.active_cycle_pct || 0).toFixed(0)}% active · ${(details[s]?.digital_engagement_pct || 0).toFixed(0)}% digital`],
+    ["Preferred Channel", s => esc(details[s]?.preferred_channel || "—")],
+    ["Top Spend Category", s => esc(details[s]?.top_category || "—")],
+    ["Primary Card Product", s => esc(details[s]?.top_card_product || "—")],
+    ["Repayment & Limit Used", s => `${(details[s]?.full_pay_pct || 0).toFixed(0)}% full-pay · ${(details[s]?.avg_utilization_pct || 0).toFixed(0)}% used`],
+    ["Risk or Opportunity", s => {
+      const ins = details[s]?.ai_insights || {};
+      const col = ins.risk_level === "high_risk" ? "var(--danger)" : (ins.risk_level === "watch" ? "var(--warn)" : "var(--ok)");
+      return `<span style="color:${col};font-weight:700">${esc(ins.risk_or_opportunity || "—")}</span>`;
+    }],
+    ["Suggested Campaign / Offer", s => esc(details[s]?.ai_insights?.campaign_offer || "—")],
+    ["Retention / Upsell Strategy", s => esc(details[s]?.ai_insights?.retention_upsell_strategy || "—")]
+  ];
+
+  let html = `<thead><tr><th style="min-width:190px">Metric</th>` +
+    cols.map(s => `<th style="min-width:175px">
+      <button type="button" class="drill-link" data-open-seg-prof="${s}" style="text-decoration:none;display:inline-flex;align-items:center;gap:6px">
+        <span class="dot" style="background:${colOf(s)}"></span>${esc(lbl(s))}
+      </button>
+    </th>`).join("") + `</tr></thead><tbody>`;
+  metricRows.forEach(([rName, fn]) => {
+    html += `<tr><td style="font-weight:700;color:var(--muted)">${rName}</td>` +
+      cols.map(s => `<td style="vertical-align:top;line-height:1.4">${fn(s)}</td>`).join("") +
+      `</tr>`;
+  });
+  html += `</tbody>`;
+  tbl.innerHTML = html;
+  tbl.querySelectorAll("[data-open-seg-prof]").forEach(btn => {
+    btn.onclick = () => openSegmentProfile(btn.dataset.openSegProf, { jumpToTab: true });
+  });
+}
+
+function renderSegmentProfilesTab(ds) {
+  const order = DATA.axes.customer_segment || [];
+  const details = ds.segment_details || {};
+  if (!order.includes(activeSegmentProfile)) {
+    activeSegmentProfile = order[0] || "HIGH_VALUE_HIGH_ENGAGEMENT";
+  }
+
+  const pickerEl = document.getElementById("segProfilePicker");
+  if (pickerEl) {
+    pickerEl.innerHTML = order.map(seg => {
+      const d = details[seg] || {};
+      const c = colOf(seg);
+      const isAct = seg === activeSegmentProfile;
+      return `<button type="button" class="seg-pick-btn ${isAct ? "active" : ""}" data-pick-seg="${seg}" style="border-left-color:${c}" title="${esc(d.definition || DATA.descriptions[seg] || "")}">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:3px">
+          <strong style="font-size:12.5px;display:inline-flex;align-items:center;gap:6px"><span class="dot" style="background:${c}"></span>${esc(lbl(seg))}</strong>
+          ${d.is_focus ? '<span class="focus-pill">Focus</span>' : ""}
+        </div>
+        <div style="font-size:11.5px;color:var(--muted);font-variant-numeric:tabular-nums">
+          <strong>${(d.customer_count || 0).toLocaleString()}</strong> customers (${(d.customer_share_pct || 0).toFixed(1)}%) · ${fmtChf(d.avg_monthly_spend_chf || 0)}/mo · ${(d.avg_monthly_txns || 0).toFixed(1)} txns/mo
+        </div>
+      </button>`;
+    }).join("");
+    pickerEl.querySelectorAll("[data-pick-seg]").forEach(btn => {
+      btn.onclick = () => openSegmentProfile(btn.dataset.pickSeg, { jumpToTab: false });
+    });
+  }
+
+  const d = details[activeSegmentProfile] || {};
+  const segCol = colOf(activeSegmentProfile);
+  const ins = d.ai_insights || {};
+  const riskCol = ins.risk_level === "high_risk" ? "var(--danger)" : (ins.risk_level === "watch" ? "var(--warn)" : "var(--ok)");
+
+  const headEl = document.getElementById("segDetailHeader");
+  if (headEl) {
+    headEl.innerHTML = `
+      <div>
+        <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:4px">
+          <span class="dot" style="background:${segCol};width:13px;height:13px"></span>
+          <h2 style="margin:0;font-size:19px">${esc(d.label || lbl(activeSegmentProfile))}</h2>
+          ${d.is_focus ? '<span class="focus-pill">Initial Focus Segment</span>' : ""}
+          <span class="pill" style="background:${segCol}22;color:${segCol};border:1px solid ${segCol}55">${(d.customer_count || 0).toLocaleString()} Customers (${(d.customer_share_pct || 0).toFixed(1)}%)</span>
+        </div>
+        <div class="hint" style="font-size:13px">${esc(d.definition || DATA.descriptions[activeSegmentProfile] || "")}</div>
+      </div>
+      <button class="btn-outline" id="segProfileJumpBtn" type="button">Inspect ${(d.customer_count || 0).toLocaleString()} Customers in Lookup &rarr;</button>`;
+    const jb = document.getElementById("segProfileJumpBtn");
+    if (jb) {
+      jb.onclick = () => applyFilter({seg6: activeSegmentProfile, pay:"", sp:"", tr:"", fp:"", out:false, watch:false, hidden:false});
+    }
+  }
+
+  const metricsEl = document.getElementById("segDetailMetrics");
+  if (metricsEl) {
+    const prodListTxt = (d.card_products || []).slice(0, 2).map(p => `${p.product} (${p.share_pct.toFixed(0)}%)`).join(", ") || "Standard";
+    metricsEl.innerHTML = `
+      <div class="seg-metric-card">
+        <span>Customers &amp; Share</span>
+        <strong>${(d.customer_count || 0).toLocaleString()} (${(d.customer_share_pct || 0).toFixed(1)}%)</strong>
+        <small>${(d.account_count || 0).toLocaleString()} linked accounts · 1 primary segment/customer</small>
+      </div>
+      <div class="seg-metric-card">
+        <span>Total &amp; Average Spend</span>
+        <strong>${fmtChf(d.avg_monthly_spend_chf || 0)}/mo</strong>
+        <small>Total: ${fmtChf(d.total_spend_chf || 0)} · Avg ticket ${fmtChf(d.avg_ticket_chf || 0)}</small>
+      </div>
+      <div class="seg-metric-card">
+        <span>Purchase Frequency</span>
+        <strong>${(d.avg_monthly_txns || 0).toFixed(1)} txns/mo</strong>
+        <small>${(d.total_txns || 0).toLocaleString()} total purchases · ${(d.active_cycle_pct || 0).toFixed(0)}% active months</small>
+      </div>
+      <div class="seg-metric-card">
+        <span>Recency (Last Purchase)</span>
+        <strong>${(d.median_recency_days || 0).toFixed(0)} days</strong>
+        <small>Mean recency: ${(d.avg_recency_days || 0).toFixed(1)} days since last swipe</small>
+      </div>
+      <div class="seg-metric-card">
+        <span>Preferred Channel</span>
+        <strong style="font-size:15px">${esc(d.preferred_channel || "—")}</strong>
+        <small>${(d.digital_engagement_pct || 0).toFixed(0)}% online &amp; mobile engagement</small>
+      </div>
+      <div class="seg-metric-card">
+        <span>Top Category &amp; Card Tier</span>
+        <strong style="font-size:15px">${esc(d.top_category || "—")}</strong>
+        <small>Cards: ${esc(prodListTxt)}</small>
+      </div>`;
+  }
+
+  const aiEl = document.getElementById("segmentAiPanel");
+  if (aiEl) {
+    aiEl.style.borderLeftColor = segCol;
+    aiEl.innerHTML = `
+      <div class="seg-ai-eyebrow">AI Segment Narrative &amp; Recommended Actions</div>
+      <p class="seg-ai-narrative">${esc(d.narrative_summary || "")}</p>
+      <div class="seg-ai-cards">
+        <div class="seg-ai-card">
+          <div class="ai-lbl">Suggested Campaign or Offer</div>
+          <div class="ai-txt" style="color:var(--accent)">${esc(ins.campaign_offer || "")}</div>
+        </div>
+        <div class="seg-ai-card">
+          <div class="ai-lbl">Retention &amp; Upsell Strategy</div>
+          <div class="ai-txt">${esc(ins.retention_upsell_strategy || "")}</div>
+        </div>
+        <div class="seg-ai-card">
+          <div class="ai-lbl">Risk or Opportunity</div>
+          <div class="ai-txt" style="color:${riskCol}">${esc(ins.risk_or_opportunity || "")}</div>
+        </div>
+      </div>`;
+  }
+
+  const barEl = document.getElementById("segCategoryBarChart");
+  if (barEl) barEl.innerHTML = renderSegmentBarChartSvg(d.categories || [], segCol);
+  const pieEl = document.getElementById("segChannelPieChart");
+  if (pieEl) pieEl.innerHTML = renderSegmentPieChartHtml(d.channels || [], d.total_txns || 0);
+  const lineEl = document.getElementById("segTrendLineChart");
+  if (lineEl) lineEl.innerHTML = renderSegmentLineChartSvg(d.monthly_trend || [], segCol);
+
+  renderSegmentComparison(ds);
+
+  const defEl = document.getElementById("segmentDefinitionsGrid");
+  if (defEl) {
+    defEl.innerHTML = order.map(seg => {
+      const sd = details[seg] || {};
+      const c = colOf(seg);
+      return `<div class="def-item" style="border-left-color:${c}">
+        <strong><span class="dot" style="background:${c}"></span>${esc(lbl(seg))} ${sd.is_focus ? '<span class="focus-pill">Focus</span>' : ""}</strong>
+        <div style="margin-bottom:4px">${esc(DATA.descriptions[seg] || "")}</div>
+        <div style="color:var(--muted);font-size:11px"><strong>Signals:</strong> ${esc((DATA.segmentSignals && DATA.segmentSignals[seg]) || sd.signals || "")}</div>
+      </div>`;
+    }).join("");
+  }
 }
 
 function renderAxes(ds) {
@@ -4157,6 +5408,7 @@ function renderAll() {
   document.getElementById("printMeta").textContent = `Dataset: ${currentDs}${refTxt} · Generated: ${new Date().toISOString().slice(0,16)}Z`;
   renderHeroAndKPIs(ds);
   renderCustomerSegments(ds);
+  renderSegmentProfilesTab(ds);
   renderAxes(ds);
   renderShiftStrip();
   renderAlluvial(ds);

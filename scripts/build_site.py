@@ -81,6 +81,12 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory(prefix="hackathon_site_") as td:
         tmp = Path(td)
+        d_6m = tmp / "synth_6m"
+        generate_dataset(
+            customers_n=250, months=6, end_ym="2026-11", seed=2026, out_dir=d_6m, scenario="baseline"
+        )
+        sources["Synth · Last 6 Months"] = d_6m
+
         synth_labels = (
             ("baseline", "Synth · Baseline"),
             ("recession-stress", "Synth · Recession"),
