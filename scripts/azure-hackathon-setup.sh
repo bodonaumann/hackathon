@@ -551,8 +551,8 @@ docker run -d --name hackathon-vllm --restart unless-stopped \
   -v /var/cache/hackathon-hf:/root/.cache/huggingface \
   -e HUGGING_FACE_HUB_TOKEN='${HF_TOKEN}' \
   '${VLLM_IMAGE}' \
+  '${gpu_model_id}' \
   --host 0.0.0.0 --port 8000 \
-  --model '${gpu_model_id}' \
   --trust-remote-code \
   --enable-auto-tool-choice \
   --tool-call-parser hermes \
