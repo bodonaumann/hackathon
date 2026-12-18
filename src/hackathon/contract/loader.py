@@ -20,6 +20,13 @@ from hackathon.contract.schema import (
     DataContractError,
     resolve_txn_roles,
 )
+from hackathon.store.protocol import (
+    CARD_USED_LABEL,
+    DEFAULT_WALLET_TOKEN_RATE,
+    EMPTY_WALLET_TOKENS,
+    TOKEN_USED_LABEL,
+    WalletIdAssigner,
+)
 
 MAX_ZIP_UNCOMPRESSED_BYTES: int = 2 * 1024 * 1024 * 1024  # 2 GiB zip-bomb guard
 
@@ -375,6 +382,51 @@ def _compute_whale_fence(organic_amounts: pd.Series) -> float:
     return max(q995, float(pos.median()) * 5.0)
 
 
+def resolve_wallet_ids(
+    transactions: pd.DataFrame,
+    *,
+    token_rate: float = DEFAULT_WALLET_TOKEN_RATE,
+    seed: int = 2026,
+) -> pd.Series:
+    """Resolve normalized `wallet_id` per transaction, backfilling legacy CSVs lacking `wallet_id`."""
+    if transactions.empty:
+        return pd.Series(dtype=str, index=transactions.index)
+    if "wallet_id" in transactions.columns:
+        raw_s = transactions["wallet_id"].fillna("").astype(str).str.strip()
+        return raw_s.where(~raw_s.str.upper().isin(EMPTY_WALLET_TOKENS), "")
+
+    assigner = WalletIdAssigner(token_rate=token_rate, seed=seed)
+    tid_s = (
+        transactions["transaction_id"].astype(str)
+        if "transaction_id" in transactions.columns
+        else pd.Series([str(i) for i in range(len(transactions))], index=transactions.index)
+    )
+    tcode_s = (
+        transactions["txn_type_code"].astype(str).str.strip()
+        if "txn_type_code" in transactions.columns
+        else pd.Series("", index=transactions.index)
+    )
+    chash_s = (
+        transactions["card_number_hash"].astype(str).str.strip()
+        if "card_number_hash" in transactions.columns
+        else pd.Series("", index=transactions.index)
+    )
+    tids = tid_s.to_numpy(dtype=str)
+    tcodes = tcode_s.to_numpy(dtype=str)
+    chashes = chash_s.to_numpy(dtype=str)
+    order = np.argsort(tids, kind="mergesort")
+    out = np.full(len(transactions), "", dtype=object)
+    for pos in order:
+        wid = assigner.assign_transaction(
+            transaction_id=tids[pos],
+            txn_type_code=tcodes[pos],
+            card_number_hash=chashes[pos],
+        )
+        if wid is not None:
+            out[pos] = wid
+    return pd.Series(out, index=transactions.index, dtype=str)
+
+
 def load_dataset(path: str | Path) -> DatasetBundle:
     """Load, validate, unit-normalize, cycle-align, and denoise a 7-table dataset."""
     src = Path(path)
@@ -542,6 +594,13 @@ def load_dataset(path: str | Path) -> DatasetBundle:
     is_whale = organic_mask & (transactions["posting_amount"] > fence) & (fence > 0.0)
     transactions["is_whale_spike"] = is_whale
     transactions["posting_amount_clean"] = transactions["posting_amount"].where(~is_whale, fence)
+
+    # Tokenized wallet_id resolution & Token_used / Card_used rule (Issues #24 & #26)
+    transactions["wallet_id"] = resolve_wallet_ids(transactions)
+    transactions["Token_used"] = transactions["wallet_id"] != ""
+    transactions["token_status"] = np.where(
+        transactions["Token_used"], TOKEN_USED_LABEL, CARD_USED_LABEL
+    )
 
     # Diagnostics
     n_txns = len(transactions)

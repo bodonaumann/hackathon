@@ -4863,8 +4863,15 @@ def render_live_js() -> str:
           const wSpan = document.createElement("span");
           wSpan.className = "synth-pill";
           wSpan.style.marginLeft = "6px";
-          wSpan.textContent = "Wallet " + String(tx.wallet_id);
+          wSpan.textContent = "Token_used · Wallet " + String(tx.wallet_id);
           c2.appendChild(wSpan);
+        } else {
+          const cSpan = document.createElement("span");
+          cSpan.className = "synth-pill";
+          cSpan.style.marginLeft = "6px";
+          cSpan.style.opacity = "0.75";
+          cSpan.textContent = "Card_used";
+          c2.appendChild(cSpan);
         }
         const c3 = document.createElement("td");
         c3.className = "num mono";
