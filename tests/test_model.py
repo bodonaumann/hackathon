@@ -263,3 +263,68 @@ def test_classifier_attaches_profile_context(tmp_path: Path) -> None:
     assert {"fixed_payment_code", "segment_code", "product", "mean_cycle_spend_chf"} <= set(
         res.profile_context.columns
     )
+
+
+def test_n_token_revolvers_classify_as_chronic_revolver_not_delinquent(
+    tmp_path: Path,
+) -> None:
+    # 1. Pure M + N + Z account without cash/gambling or 1..9 delinquency -> CHRONIC_REVOLVER (never DELINQUENT)
+    ds_dir = tmp_path / "mn_rev"
+    generate_dataset(customers_n=40, months=12, end_ym="2026-11", seed=414, out_dir=ds_dir)
+    acct_p = ds_dir / "accounts.csv"
+    stmt_p = ds_dir / "account_statements.csv"
+    txn_p = ds_dir / "cleared_transactions.csv"
+
+    accts = pd.read_csv(acct_p, dtype=str, keep_default_na=False)
+    target_aid = str(accts.loc[0, "account_id"])
+    accts.loc[0, "auto_status_code"] = ""
+    accts.loc[0, "payment_history"] = "MMMMNMNNMMNZZZZZZZZZZZZZ"
+    accts.to_csv(acct_p, index=False)
+
+    # Drop statements + cash/gambling/late-fee/reversal txns for target_aid so classification relies on M+N+Z + organic spend
+    stmts = pd.read_csv(stmt_p, dtype=str, keep_default_na=False)
+    stmts = stmts[stmts["account_id"] != target_aid]
+    stmts.to_csv(stmt_p, index=False)
+
+    txns = pd.read_csv(txn_p, dtype=str, keep_default_na=False)
+    txns = txns[
+        ~(
+            (txns["account_id"] == target_aid)
+            & (
+                txns["txn_type_code"].isin({"1040", "1060", "1090", "1140"})
+                | txns["mcc"].isin({"6011", "7995"})
+            )
+        )
+    ]
+    txns.to_csv(txn_p, index=False)
+
+    res_syn = CustomerClassifier(seed=414).fit_predict(load_dataset(ds_dir))
+    assert res_syn.predictions.loc[target_aid, "payment_class"] == "CHRONIC_REVOLVER"
+    assert res_syn.predictions.loc[target_aid, "customer_segment"] == "REVOLVER"
+
+    # 2. On Seed Swiss (if available), zero N-only non-1..9 non-DQPD accounts are misclassified as DELINQUENT_DISTRESSED
+    seed_zip = Path("/home/flapci/dataset/full_dataset.zip")
+    if not seed_zip.exists():
+        return
+    bundle = load_dataset(seed_zip)
+    res = CustomerClassifier(seed=2026).fit_predict(bundle)
+    joined = (
+        bundle.accounts[["account_id", "payment_history", "auto_status_code"]]
+        .merge(res.predictions, on="account_id")
+        .merge(res.feature_matrix[["cash_advance_share", "gambling_share"]].reset_index(), on="account_id")
+    )
+    no_dq = joined[
+        joined["payment_history"].str.contains("N")
+        & ~joined["payment_history"].str.contains(r"[1-9]")
+        & (joined["auto_status_code"] != "DQPD")
+    ]
+    assert len(no_dq) >= 20
+    assert (no_dq["payment_class"] == "DELINQUENT_DISTRESSED").sum() == 0
+    assert set(no_dq["payment_class"]) <= {"CHRONIC_REVOLVER", "CASH_GAMBLING_STRESS"}
+    assert "CHRONIC_REVOLVER" in set(no_dq["payment_class"])
+
+    # Old cured single 1-cycle slip with zero M partial-pay cycles -> TRANSACTOR, not CONVENIENCE_REVOLVER
+    cured = joined[joined["payment_history"] == "ZZBBBZBZB1ZZZZZZZZZZZZZZ"]
+    if not cured.empty:
+        assert (cured["payment_class"] == "TRANSACTOR").all()
+

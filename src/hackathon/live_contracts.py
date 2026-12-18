@@ -66,6 +66,40 @@ ALLOWED_FRAUD_SIGNATURES: tuple[str, ...] = (
 
 ALLOWED_SURGE_STATES: tuple[str, ...] = ("NORMAL", "ELEVATED", "SURGE")
 
+ALLOWED_CUSTOMER_SEGMENTS: tuple[str, ...] = (
+    "HIGH_VALUE_HIGH_ENGAGEMENT",
+    "FREQUENT_SHOPPERS",
+    "TRAVEL_ORIENTED",
+    "DINING_EVERYDAY",
+    "DECLINING_ACTIVITY",
+    "REVOLVER",
+)
+
+ALLOWED_PAYMENT_CLASSES: tuple[str, ...] = (
+    "TRANSACTOR",
+    "CONVENIENCE_REVOLVER",
+    "CHRONIC_REVOLVER",
+    "CASH_GAMBLING_STRESS",
+    "DELINQUENT_DISTRESSED",
+)
+
+ALLOWED_SPEND_PERSONAS: tuple[str, ...] = (
+    "EVERYDAY_DOMESTIC",
+    "AFFLUENT_TRAVEL_FX",
+    "DIGITAL_ECOM",
+    "COMMERCIAL_BUSINESS",
+    "LOW_ACTIVITY_DORMANT",
+)
+
+ALLOWED_TRAJECTORY_CLASSES: tuple[str, ...] = (
+    "STABLE",
+    "GROWING",
+    "SILENT_ATTRITION",
+    "EMERGING_STRESS",
+)
+
+ALLOWED_CUSTOMER_SORTS: tuple[str, ...] = ("risk", "spend", "limit", "name", "updated")
+
 _ALLOWED_SIGNATURE_MIXES: tuple[str, ...] = ("mixed", *ALLOWED_FRAUD_SIGNATURES)
 
 # Operational bucket-selection thresholds (milliseconds) documented in SPEC.md [STORE-1].
@@ -819,6 +853,350 @@ class FraudWaveCommand:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class CustomerRecord:
+    """Canonical synthetic customer identity & contact metadata (`[CUST-DB-1]`)."""
+
+    customer_id: str
+    first_name: str
+    family_name: str
+    birth_date: str = ""
+    language_code: str = "GERM"
+    gender_code: str = ""
+    branch_code: str = "CHZH"
+    main_contact_id: str = ""
+    email: str = ""
+    phone: str = ""
+    city: str = ""
+    country_code: str = "CHE"
+    is_synthetic: bool = True
+
+    def __post_init__(self) -> None:
+        _require_non_empty_str(self.customer_id, "customer_id")
+        _require_non_empty_str(self.first_name, "first_name")
+        _require_non_empty_str(self.family_name, "family_name")
+        for fname in (
+            "birth_date",
+            "language_code",
+            "gender_code",
+            "branch_code",
+            "main_contact_id",
+            "email",
+            "phone",
+            "city",
+            "country_code",
+        ):
+            _require_str(getattr(self, fname), fname)
+        _require_bool(self.is_synthetic, "is_synthetic")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "customer_id": self.customer_id,
+            "first_name": self.first_name,
+            "family_name": self.family_name,
+            "birth_date": self.birth_date,
+            "language_code": self.language_code,
+            "gender_code": self.gender_code,
+            "branch_code": self.branch_code,
+            "main_contact_id": self.main_contact_id,
+            "email": self.email,
+            "phone": self.phone,
+            "city": self.city,
+            "country_code": self.country_code,
+            "is_synthetic": self.is_synthetic,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> CustomerRecord:
+        return cls(
+            customer_id=data["customer_id"],
+            first_name=data["first_name"],
+            family_name=data["family_name"],
+            birth_date=str(data.get("birth_date") or ""),
+            language_code=str(data.get("language_code") or "GERM"),
+            gender_code=str(data.get("gender_code") or ""),
+            branch_code=str(data.get("branch_code") or "CHZH"),
+            main_contact_id=str(data.get("main_contact_id") or ""),
+            email=str(data.get("email") or ""),
+            phone=str(data.get("phone") or ""),
+            city=str(data.get("city") or ""),
+            country_code=str(data.get("country_code") or "CHE"),
+            is_synthetic=data.get("is_synthetic", True),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class CustomerAccountRecord:
+    """Linked account & live behavioral classification state for a customer (`[CUST-DB-1]`)."""
+
+    account_id: str
+    customer_id: str
+    account_type_code: str = "0001"
+    credit_limit_chf: float = 0.0
+    current_balance_chf: float = 0.0
+    fixed_payment_code: str = "FULL"
+    segment_code: str = "PRIVATE"
+    open_date: str = ""
+    auto_status_code: str = ""
+    primary_product: str = "CLASSIC"
+    number_active_cards: int = 1
+    has_virtual_card: bool = False
+    customer_segment: str = "DINING_EVERYDAY"
+    payment_class: str = "TRANSACTOR"
+    spend_persona: str = "EVERYDAY_DOMESTIC"
+    trajectory_class: str = "STABLE"
+    cycle_spend_chf: float = 0.0
+    recommended_action: str = ""
+    top_drivers: str = ""
+    updated_ts_ms: int = 0
+
+    def __post_init__(self) -> None:
+        _require_non_empty_str(self.account_id, "account_id")
+        _require_non_empty_str(self.customer_id, "customer_id")
+        if self.customer_segment not in ALLOWED_CUSTOMER_SEGMENTS:
+            raise ValueError(f"invalid customer_segment: {self.customer_segment!r}")
+        if self.payment_class not in ALLOWED_PAYMENT_CLASSES:
+            raise ValueError(f"invalid payment_class: {self.payment_class!r}")
+        if self.spend_persona not in ALLOWED_SPEND_PERSONAS:
+            raise ValueError(f"invalid spend_persona: {self.spend_persona!r}")
+        if self.trajectory_class not in ALLOWED_TRAJECTORY_CLASSES:
+            raise ValueError(f"invalid trajectory_class: {self.trajectory_class!r}")
+        object.__setattr__(
+            self, "credit_limit_chf", _require_finite_float(self.credit_limit_chf, "credit_limit_chf", min_val=0.0)
+        )
+        object.__setattr__(
+            self, "current_balance_chf", _require_finite_float(self.current_balance_chf, "current_balance_chf")
+        )
+        object.__setattr__(
+            self, "cycle_spend_chf", _require_finite_float(self.cycle_spend_chf, "cycle_spend_chf", min_val=0.0)
+        )
+        _require_int(self.number_active_cards, "number_active_cards", min_val=0)
+        _require_bool(self.has_virtual_card, "has_virtual_card")
+        _require_int(self.updated_ts_ms, "updated_ts_ms", min_val=0)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "account_id": self.account_id,
+            "customer_id": self.customer_id,
+            "account_type_code": self.account_type_code,
+            "credit_limit_chf": self.credit_limit_chf,
+            "current_balance_chf": self.current_balance_chf,
+            "fixed_payment_code": self.fixed_payment_code,
+            "segment_code": self.segment_code,
+            "open_date": self.open_date,
+            "auto_status_code": self.auto_status_code,
+            "primary_product": self.primary_product,
+            "number_active_cards": self.number_active_cards,
+            "has_virtual_card": self.has_virtual_card,
+            "customer_segment": self.customer_segment,
+            "payment_class": self.payment_class,
+            "spend_persona": self.spend_persona,
+            "trajectory_class": self.trajectory_class,
+            "cycle_spend_chf": self.cycle_spend_chf,
+            "recommended_action": self.recommended_action,
+            "top_drivers": self.top_drivers,
+            "updated_ts_ms": self.updated_ts_ms,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> CustomerAccountRecord:
+        return cls(
+            account_id=data["account_id"],
+            customer_id=data["customer_id"],
+            account_type_code=str(data.get("account_type_code") or "0001"),
+            credit_limit_chf=data.get("credit_limit_chf", 0.0),
+            current_balance_chf=data.get("current_balance_chf", 0.0),
+            fixed_payment_code=str(data.get("fixed_payment_code") or "FULL"),
+            segment_code=str(data.get("segment_code") or "PRIVATE"),
+            open_date=str(data.get("open_date") or ""),
+            auto_status_code=str(data.get("auto_status_code") or ""),
+            primary_product=str(data.get("primary_product") or "CLASSIC"),
+            number_active_cards=data.get("number_active_cards", 1),
+            has_virtual_card=data.get("has_virtual_card", False),
+            customer_segment=str(data.get("customer_segment") or "DINING_EVERYDAY"),
+            payment_class=str(data.get("payment_class") or "TRANSACTOR"),
+            spend_persona=str(data.get("spend_persona") or "EVERYDAY_DOMESTIC"),
+            trajectory_class=str(data.get("trajectory_class") or "STABLE"),
+            cycle_spend_chf=data.get("cycle_spend_chf", 0.0),
+            recommended_action=str(data.get("recommended_action") or ""),
+            top_drivers=str(data.get("top_drivers") or ""),
+            updated_ts_ms=data.get("updated_ts_ms", 0),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class CustomerSegmentView:
+    """Compact customer summary row returned by `GET /api/customers` (`[CUST-DB-1]`)."""
+
+    customer_id: str
+    first_name: str
+    family_name: str
+    full_name: str
+    branch_code: str
+    language_code: str
+    city: str
+    email: str
+    is_synthetic: bool
+    primary_account_id: str
+    account_count: int
+    card_count: int
+    customer_segment: str
+    payment_class: str
+    spend_persona: str
+    trajectory_class: str
+    total_credit_limit_chf: float
+    total_balance_chf: float
+    cycle_spend_chf: float
+    recommended_action: str = ""
+    top_drivers: str = ""
+    updated_ts_ms: int = 0
+
+    def __post_init__(self) -> None:
+        _require_non_empty_str(self.customer_id, "customer_id")
+        _require_non_empty_str(self.full_name, "full_name")
+        if self.customer_segment not in ALLOWED_CUSTOMER_SEGMENTS:
+            raise ValueError(f"invalid customer_segment: {self.customer_segment!r}")
+        if self.payment_class not in ALLOWED_PAYMENT_CLASSES:
+            raise ValueError(f"invalid payment_class: {self.payment_class!r}")
+        if self.spend_persona not in ALLOWED_SPEND_PERSONAS:
+            raise ValueError(f"invalid spend_persona: {self.spend_persona!r}")
+        if self.trajectory_class not in ALLOWED_TRAJECTORY_CLASSES:
+            raise ValueError(f"invalid trajectory_class: {self.trajectory_class!r}")
+        _require_bool(self.is_synthetic, "is_synthetic")
+        _require_int(self.account_count, "account_count", min_val=0)
+        _require_int(self.card_count, "card_count", min_val=0)
+        object.__setattr__(
+            self, "total_credit_limit_chf", _require_finite_float(self.total_credit_limit_chf, "total_credit_limit_chf", min_val=0.0)
+        )
+        object.__setattr__(
+            self, "total_balance_chf", _require_finite_float(self.total_balance_chf, "total_balance_chf")
+        )
+        object.__setattr__(
+            self, "cycle_spend_chf", _require_finite_float(self.cycle_spend_chf, "cycle_spend_chf", min_val=0.0)
+        )
+        _require_int(self.updated_ts_ms, "updated_ts_ms", min_val=0)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "customer_id": self.customer_id,
+            "first_name": self.first_name,
+            "family_name": self.family_name,
+            "full_name": self.full_name,
+            "branch_code": self.branch_code,
+            "language_code": self.language_code,
+            "city": self.city,
+            "email": self.email,
+            "is_synthetic": self.is_synthetic,
+            "primary_account_id": self.primary_account_id,
+            "account_count": self.account_count,
+            "card_count": self.card_count,
+            "customer_segment": self.customer_segment,
+            "payment_class": self.payment_class,
+            "spend_persona": self.spend_persona,
+            "trajectory_class": self.trajectory_class,
+            "total_credit_limit_chf": self.total_credit_limit_chf,
+            "total_balance_chf": self.total_balance_chf,
+            "cycle_spend_chf": self.cycle_spend_chf,
+            "recommended_action": self.recommended_action,
+            "top_drivers": self.top_drivers,
+            "updated_ts_ms": self.updated_ts_ms,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> CustomerSegmentView:
+        return cls(
+            customer_id=data["customer_id"],
+            first_name=str(data.get("first_name") or ""),
+            family_name=str(data.get("family_name") or ""),
+            full_name=data["full_name"],
+            branch_code=str(data.get("branch_code") or "CHZH"),
+            language_code=str(data.get("language_code") or "GERM"),
+            city=str(data.get("city") or ""),
+            email=str(data.get("email") or ""),
+            is_synthetic=data.get("is_synthetic", True),
+            primary_account_id=str(data.get("primary_account_id") or ""),
+            account_count=data.get("account_count", 0),
+            card_count=data.get("card_count", 0),
+            customer_segment=data["customer_segment"],
+            payment_class=data["payment_class"],
+            spend_persona=data["spend_persona"],
+            trajectory_class=data["trajectory_class"],
+            total_credit_limit_chf=data.get("total_credit_limit_chf", 0.0),
+            total_balance_chf=data.get("total_balance_chf", 0.0),
+            cycle_spend_chf=data.get("cycle_spend_chf", 0.0),
+            recommended_action=str(data.get("recommended_action") or ""),
+            top_drivers=str(data.get("top_drivers") or ""),
+            updated_ts_ms=data.get("updated_ts_ms", 0),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class CustomerDetailResponse:
+    """Full individual customer profile returned by `GET /api/customers/{id}` (`[CUST-DB-1]`)."""
+
+    customer: CustomerRecord
+    primary_segment: str
+    payment_class: str
+    spend_persona: str
+    trajectory_class: str
+    recommended_action: str = ""
+    top_drivers: str = ""
+    accounts: tuple[CustomerAccountRecord, ...] = ()
+    cards: tuple[dict[str, Any], ...] = ()
+    recent_transactions: tuple[dict[str, Any], ...] = ()
+    recent_alerts: tuple[dict[str, Any], ...] = ()
+    focus_account_id: str = ""
+    server_ts_ms: int = 0
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.customer, CustomerRecord):
+            raise TypeError("customer must be a CustomerRecord")
+        if self.primary_segment not in ALLOWED_CUSTOMER_SEGMENTS:
+            raise ValueError(f"invalid primary_segment: {self.primary_segment!r}")
+        if self.payment_class not in ALLOWED_PAYMENT_CLASSES:
+            raise ValueError(f"invalid payment_class: {self.payment_class!r}")
+        if self.spend_persona not in ALLOWED_SPEND_PERSONAS:
+            raise ValueError(f"invalid spend_persona: {self.spend_persona!r}")
+        if self.trajectory_class not in ALLOWED_TRAJECTORY_CLASSES:
+            raise ValueError(f"invalid trajectory_class: {self.trajectory_class!r}")
+        _require_int(self.server_ts_ms, "server_ts_ms", min_val=0)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "customer": self.customer.to_dict(),
+            "primary_segment": self.primary_segment,
+            "payment_class": self.payment_class,
+            "spend_persona": self.spend_persona,
+            "trajectory_class": self.trajectory_class,
+            "recommended_action": self.recommended_action,
+            "top_drivers": self.top_drivers,
+            "accounts": [a.to_dict() for a in self.accounts],
+            "cards": [copy.deepcopy(c) for c in self.cards],
+            "recent_transactions": [copy.deepcopy(t) for t in self.recent_transactions],
+            "recent_alerts": [copy.deepcopy(al) for al in self.recent_alerts],
+            "focus_account_id": self.focus_account_id,
+            "server_ts_ms": self.server_ts_ms,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> CustomerDetailResponse:
+        return cls(
+            customer=CustomerRecord.from_dict(data["customer"]),
+            primary_segment=data["primary_segment"],
+            payment_class=data["payment_class"],
+            spend_persona=data["spend_persona"],
+            trajectory_class=data["trajectory_class"],
+            recommended_action=str(data.get("recommended_action") or ""),
+            top_drivers=str(data.get("top_drivers") or ""),
+            accounts=tuple(CustomerAccountRecord.from_dict(a) for a in data.get("accounts", ())),
+            cards=tuple(copy.deepcopy(c) for c in data.get("cards", ())),
+            recent_transactions=tuple(copy.deepcopy(t) for t in data.get("recent_transactions", ())),
+            recent_alerts=tuple(copy.deepcopy(al) for al in data.get("recent_alerts", ())),
+            focus_account_id=str(data.get("focus_account_id") or ""),
+            server_ts_ms=data.get("server_ts_ms", 0),
+        )
+
+
 _GOLDEN_TXN_EVENT: dict[str, Any] = {
     "event_id": "evt-2026-06-15-000001",
     "ts_ms": 1_781_524_800_000,
@@ -933,5 +1311,118 @@ GOLDEN_FIXTURES: dict[str, dict[str, Any]] = {
         "signature_mix": "mixed",
         "duration_s": 90,
         "intensity": 5.0,
+    },
+    "CustomerRecord": {
+        "customer_id": "CUST-CH-0001",
+        "first_name": "Anna",
+        "family_name": "Keller",
+        "birth_date": "1988-05-14",
+        "language_code": "GERM",
+        "gender_code": "FEML",
+        "branch_code": "CHZH",
+        "main_contact_id": "CNT-CH-0001",
+        "email": "anna.keller@example.ch",
+        "phone": "+41 44 000 01 01",
+        "city": "Zurich",
+        "country_code": "CHE",
+        "is_synthetic": True,
+    },
+    "CustomerAccountRecord": {
+        "account_id": "ACC-000001",
+        "customer_id": "CUST-CH-0001",
+        "account_type_code": "0001",
+        "credit_limit_chf": 12_000.0,
+        "current_balance_chf": 1_450.0,
+        "fixed_payment_code": "FULL",
+        "segment_code": "PRIVATE",
+        "open_date": "2022-03-10",
+        "auto_status_code": "",
+        "primary_product": "GOLD",
+        "number_active_cards": 1,
+        "has_virtual_card": False,
+        "customer_segment": "TRAVEL_ORIENTED",
+        "payment_class": "TRANSACTOR",
+        "spend_persona": "AFFLUENT_TRAVEL_FX",
+        "trajectory_class": "GROWING",
+        "cycle_spend_chf": 2_450.0,
+        "recommended_action": "Travel lounge, insurance & zero-FX perks",
+        "top_drivers": "fx_txn_share(+2.1σ)",
+        "updated_ts_ms": 1_781_524_810_000,
+    },
+    "CustomerSegmentView": {
+        "customer_id": "CUST-CH-0001",
+        "first_name": "Anna",
+        "family_name": "Keller",
+        "full_name": "Anna Keller",
+        "branch_code": "CHZH",
+        "language_code": "GERM",
+        "city": "Zurich",
+        "email": "anna.keller@example.ch",
+        "is_synthetic": True,
+        "primary_account_id": "ACC-000001",
+        "account_count": 1,
+        "card_count": 1,
+        "customer_segment": "TRAVEL_ORIENTED",
+        "payment_class": "TRANSACTOR",
+        "spend_persona": "AFFLUENT_TRAVEL_FX",
+        "trajectory_class": "GROWING",
+        "total_credit_limit_chf": 12_000.0,
+        "total_balance_chf": 1_450.0,
+        "cycle_spend_chf": 2_450.0,
+        "recommended_action": "Travel lounge, insurance & zero-FX perks",
+        "top_drivers": "fx_txn_share(+2.1σ)",
+        "updated_ts_ms": 1_781_524_810_000,
+    },
+    "CustomerDetailResponse": {
+        "customer": {
+            "customer_id": "CUST-CH-0001",
+            "first_name": "Anna",
+            "family_name": "Keller",
+            "birth_date": "1988-05-14",
+            "language_code": "GERM",
+            "gender_code": "FEML",
+            "branch_code": "CHZH",
+            "main_contact_id": "CNT-CH-0001",
+            "email": "anna.keller@example.ch",
+            "phone": "+41 44 000 01 01",
+            "city": "Zurich",
+            "country_code": "CHE",
+            "is_synthetic": True,
+        },
+        "primary_segment": "TRAVEL_ORIENTED",
+        "payment_class": "TRANSACTOR",
+        "spend_persona": "AFFLUENT_TRAVEL_FX",
+        "trajectory_class": "GROWING",
+        "recommended_action": "Travel lounge, insurance & zero-FX perks",
+        "top_drivers": "fx_txn_share(+2.1σ)",
+        "accounts": [
+            {
+                "account_id": "ACC-000001",
+                "customer_id": "CUST-CH-0001",
+                "account_type_code": "0001",
+                "credit_limit_chf": 12_000.0,
+                "current_balance_chf": 1_450.0,
+                "fixed_payment_code": "FULL",
+                "segment_code": "PRIVATE",
+                "open_date": "2022-03-10",
+                "auto_status_code": "",
+                "primary_product": "GOLD",
+                "number_active_cards": 1,
+                "has_virtual_card": False,
+                "customer_segment": "TRAVEL_ORIENTED",
+                "payment_class": "TRANSACTOR",
+                "spend_persona": "AFFLUENT_TRAVEL_FX",
+                "trajectory_class": "GROWING",
+                "cycle_spend_chf": 2_450.0,
+                "recommended_action": "Travel lounge, insurance & zero-FX perks",
+                "top_drivers": "fx_txn_share(+2.1σ)",
+                "updated_ts_ms": 1_781_524_810_000,
+            }
+        ],
+        "cards": [],
+        "recent_transactions": [],
+        "recent_alerts": [],
+        "focus_account_id": "ACC-000001",
+        "server_ts_ms": 1_781_524_810_000,
     },
 }

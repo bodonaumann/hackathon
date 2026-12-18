@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import hmac
 import json
+import re
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
+from urllib.parse import urlparse
 
 import anyio
 from starlette.applications import Starlette
@@ -25,8 +27,21 @@ from hackathon.live_contracts import (
     TxnEvent,
     select_resolution_for_span,
 )
-from hackathon.server.runtime import LiveRuntime, ServerConfig
+from hackathon.server.auth import (
+    INSPECTOR_SESSION_COOKIE_NAME,
+    PGADMIN_SESSION_COOKIE_NAME,
+    PGADMIN_SSO_COOKIE_NAME,
+    ROLE_GROUPS,
+    SESSION_COOKIE_NAME,
+    AuthUser,
+    derive_pgadmin_webserver_secret,
+    role_at_least,
+    shared_cookie_domain,
+)
+from hackathon.server.runtime import ALLOWED_SPEEDUPS, LiveRuntime, ServerConfig
 from hackathon.server.sse import SSE_HEADERS, validate_dim_key
+from hackathon.server.vlm_gate import MAX_VLM_MESSAGES, MAX_VLM_PROMPT_CHARS
+from hackathon.workflow import FlowableError
 
 # Operational payload caps documented in SPEC.md [API-1].
 MAX_CONTROL_BODY_BYTES: int = 1024
@@ -34,6 +49,7 @@ MAX_INGEST_BODY_BYTES: int = 4 * 1024 * 1024
 MAX_INGEST_EVENTS: int = 5000
 MAX_BPMN_BODY_BYTES: int = 256 * 1024
 MAX_EPOCH_MS: int = 4_102_444_800_000  # 2100-01-01T00:00:00Z operational upper bound
+_ENTITY_ID_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
 
 
 def _verify_token(request: Request, header_name: str, expected_secret: str) -> JSONResponse | None:
@@ -146,10 +162,61 @@ def create_app(
         finally:
             await rt.stop()
 
+    def _resolve_user(request: Request) -> AuthUser | None:
+        cookie_val = request.cookies.get(SESSION_COOKIE_NAME)
+        user = rt.auth.verify_session_cookie(cookie_val)
+        if user is not None:
+            return user
+        if rt.config.admin_token:
+            provided = request.headers.get("x-admin-token")
+            if provided and hmac.compare_digest(
+                provided.encode("utf-8"), rt.config.admin_token.encode("utf-8")
+            ):
+                return AuthUser(
+                    username="admin-token",
+                    role="ADMIN",
+                    groups=ROLE_GROUPS["ADMIN"],
+                    source="admin-token",
+                    exp_ts=int(time.time()) + 3600,
+                )
+        return None
+
+    def _require_role(
+        request: Request, min_role: str = "OPERATOR"
+    ) -> tuple[AuthUser | None, JSONResponse | None]:
+        cookie_val = request.cookies.get(SESSION_COOKIE_NAME)
+        if cookie_val:
+            user = rt.auth.verify_session_cookie(cookie_val)
+            if user is not None:
+                if role_at_least(user.role, min_role):
+                    return user, None
+                return None, JSONResponse(
+                    {"error": f"requires role {min_role} or higher (current: {user.role})"},
+                    status_code=403,
+                )
+        token_err = _verify_token(request, "x-admin-token", rt.config.admin_token)
+        if token_err is not None:
+            return None, token_err
+        return (
+            AuthUser(
+                username="admin-token",
+                role="ADMIN",
+                groups=ROLE_GROUPS["ADMIN"],
+                source="admin-token",
+                exp_ts=int(time.time()) + 3600,
+            ),
+            None,
+        )
+
     async def health_endpoint(_request: Request) -> JSONResponse:
         db_ok = await anyio.to_thread.run_sync(rt.store.health_check)
         flowable_st = await rt.flowable_status()
+        canonical_accounts = 0
+        if db_ok:
+            summary = await anyio.to_thread.run_sync(rt.store.canonical_dataset_summary)
+            canonical_accounts = int(summary["counts"]["accounts"])
         status_code = 200 if db_ok else 503
+        sim = rt.sim_status()
         return JSONResponse(
             {
                 "status": "ok" if db_ok else "degraded",
@@ -159,9 +226,22 @@ def create_app(
                 "scenario": rt.scenario,
                 "sse_clients": rt.sse_hub.client_count,
                 "fraud_surge_state": rt.fraud_surge_monitor.state,
+                "canonical_accounts": canonical_accounts,
+                "speedup": sim["speedup"],
+                "sim_date": sim["sim_date"],
+                "inspector_public_url": rt.config.inspector_public_url,
+                "pgadmin_public_url": rt.config.pgadmin_public_url,
             },
             status_code=status_code,
         )
+
+    async def dataset_summary_endpoint(_request: Request) -> JSONResponse:
+        summary = await anyio.to_thread.run_sync(rt.store.canonical_dataset_summary)
+        return JSONResponse({**summary, "server_ts_ms": int(time.time() * 1000)})
+
+    async def reference_mccs_endpoint(_request: Request) -> JSONResponse:
+        ref = await anyio.to_thread.run_sync(rt.store.fetch_merchant_categories)
+        return JSONResponse(ref)
 
     async def snapshot_endpoint(request: Request) -> JSONResponse:
         try:
@@ -372,7 +452,7 @@ def create_app(
         return JSONResponse(result)
 
     async def control_scenario_endpoint(request: Request) -> JSONResponse:
-        auth_err = _verify_token(request, "x-admin-token", rt.config.admin_token)
+        _user, auth_err = _require_role(request, "OPERATOR")
         if auth_err is not None:
             return auth_err
 
@@ -410,7 +490,7 @@ def create_app(
         return JSONResponse(resp_body)
 
     async def control_bpmn_trigger_endpoint(request: Request) -> JSONResponse:
-        auth_err = _verify_token(request, "x-admin-token", rt.config.admin_token)
+        _user, auth_err = _require_role(request, "OPERATOR")
         if auth_err is not None:
             return auth_err
 
@@ -451,7 +531,7 @@ def create_app(
         )
 
     async def control_fraud_wave_endpoint(request: Request) -> JSONResponse:
-        auth_err = _verify_token(request, "x-admin-token", rt.config.admin_token)
+        _user, auth_err = _require_role(request, "OPERATOR")
         if auth_err is not None:
             return auth_err
 
@@ -490,7 +570,7 @@ def create_app(
         )
 
     async def control_fraud_wave_stop_endpoint(request: Request) -> JSONResponse:
-        auth_err = _verify_token(request, "x-admin-token", rt.config.admin_token)
+        _user, auth_err = _require_role(request, "OPERATOR")
         if auth_err is not None:
             return auth_err
 
@@ -507,11 +587,632 @@ def create_app(
             }
         )
 
+    # -----------------------------------------------------------------------
+    # Auth (Process Inspector backed), User Profiles, Clearing, Speedup, Tasks, Inspector
+    # -----------------------------------------------------------------------
+
+    def _sso_cookie_domain(request: Request) -> str | None:
+        req_host = (
+            request.headers.get("x-forwarded-host")
+            or request.headers.get("host")
+            or request.url.hostname
+            or ""
+        )
+        for pub_url in (rt.config.inspector_public_url, rt.config.pgadmin_public_url):
+            if pub_url:
+                target_host = urlparse(pub_url).hostname or ""
+                dom = shared_cookie_domain(req_host, target_host)
+                if dom:
+                    return dom
+        return None
+
+    def _is_https_request(request: Request) -> bool:
+        return (
+            request.headers.get("x-forwarded-proto", "").lower() == "https"
+            or request.url.scheme == "https"
+        )
+
+    async def auth_login_endpoint(request: Request) -> JSONResponse:
+        body = await _read_bounded_body(request, MAX_CONTROL_BODY_BYTES)
+        if isinstance(body, JSONResponse):
+            return body
+        try:
+            parsed = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return JSONResponse({"error": f"invalid JSON body: {exc}"}, status_code=400)
+        if not isinstance(parsed, dict):
+            return JSONResponse({"error": "request body must be a JSON object"}, status_code=400)
+        username = str(parsed.get("username", "")).strip()
+        password = str(parsed.get("password", ""))
+        user, inspector_jsid = await rt.auth.authenticate_with_session(username, password)
+        if user is None:
+            return JSONResponse({"error": "invalid credentials"}, status_code=401)
+
+        existing = await anyio.to_thread.run_sync(rt.store.get_user_profile, user.username)
+        if existing is None:
+            profile = await anyio.to_thread.run_sync(
+                rt.store.upsert_user_profile,
+                {
+                    "username": user.username,
+                    "display_name": user.username.title(),
+                    "email": f"{user.username}@hackathon.local",
+                    "role": user.role,
+                    "theme": "dark",
+                    "default_speedup": 1,
+                    "notes": "",
+                },
+            )
+        else:
+            existing["role"] = user.role
+            profile = await anyio.to_thread.run_sync(rt.store.upsert_user_profile, existing)
+
+        cookie_val = rt.auth.issue_session_cookie(user)
+        resp = JSONResponse({"status": "ok", "user": user.to_dict(), "profile": profile})
+        is_https = _is_https_request(request)
+        resp.set_cookie(
+            SESSION_COOKIE_NAME,
+            cookie_val,
+            httponly=True,
+            samesite="lax",
+            secure=is_https,
+            path="/",
+            max_age=12 * 3600,
+        )
+        cookie_domain = _sso_cookie_domain(request)
+        if cookie_domain:
+            resp.set_cookie(
+                PGADMIN_SSO_COOKIE_NAME,
+                cookie_val,
+                domain=cookie_domain,
+                httponly=True,
+                samesite="lax",
+                secure=is_https,
+                path="/",
+                max_age=12 * 3600,
+            )
+        if inspector_jsid and cookie_domain:
+            resp.set_cookie(
+                INSPECTOR_SESSION_COOKIE_NAME,
+                inspector_jsid,
+                domain=cookie_domain,
+                httponly=True,
+                samesite="lax",
+                secure=is_https,
+                path="/",
+            )
+        return resp
+
+    async def auth_logout_endpoint(request: Request) -> JSONResponse:
+        jsid = request.cookies.get(INSPECTOR_SESSION_COOKIE_NAME)
+        if jsid:
+            await rt.auth.logout_inspector_session(jsid)
+        resp = JSONResponse({"status": "ok"})
+        resp.delete_cookie(SESSION_COOKIE_NAME, path="/")
+        cookie_domain = _sso_cookie_domain(request)
+        if cookie_domain:
+            resp.delete_cookie(INSPECTOR_SESSION_COOKIE_NAME, path="/", domain=cookie_domain)
+            resp.delete_cookie(PGADMIN_SSO_COOKIE_NAME, path="/", domain=cookie_domain)
+            resp.delete_cookie(PGADMIN_SESSION_COOKIE_NAME, path="/", domain=cookie_domain)
+        return resp
+
+    async def auth_me_endpoint(request: Request) -> JSONResponse:
+        user = _resolve_user(request)
+        if user is None:
+            return JSONResponse({"authenticated": False, "user": None, "profile": None})
+        profile = await anyio.to_thread.run_sync(rt.store.get_user_profile, user.username)
+        if profile is None:
+            profile = {
+                "username": user.username,
+                "display_name": user.username.title(),
+                "email": f"{user.username}@hackathon.local",
+                "role": user.role,
+                "theme": "dark",
+                "default_speedup": 1,
+                "notes": "",
+            }
+        resp = JSONResponse({"authenticated": True, "user": user.to_dict(), "profile": profile})
+        cookie_domain = _sso_cookie_domain(request)
+        raw_sess = request.cookies.get(SESSION_COOKIE_NAME)
+        if cookie_domain and raw_sess and PGADMIN_SSO_COOKIE_NAME not in request.cookies:
+            resp.set_cookie(
+                PGADMIN_SSO_COOKIE_NAME,
+                raw_sess,
+                domain=cookie_domain,
+                httponly=True,
+                samesite="lax",
+                secure=_is_https_request(request),
+                path="/",
+                max_age=12 * 3600,
+            )
+        return resp
+
+    async def pgadmin_sso_endpoint(request: Request) -> Response:
+        sso_tok = (
+            request.cookies.get(PGADMIN_SSO_COOKIE_NAME)
+            or request.cookies.get(SESSION_COOKIE_NAME)
+        )
+        user = rt.auth.verify_session_cookie(sso_tok)
+        cookie_domain = _sso_cookie_domain(request)
+        if user is None:
+            accept = request.headers.get("accept", "").lower()
+            if "text/html" in accept:
+                proto = "https" if _is_https_request(request) else "http"
+                fwd_host = (
+                    request.headers.get("x-forwarded-host")
+                    or request.headers.get("host")
+                    or ""
+                ).split(":", 1)[0].strip().lower()
+                if fwd_host.startswith("pgadmin-"):
+                    dash_host = fwd_host[len("pgadmin-") :]
+                elif cookie_domain:
+                    dash_host = f"hackathon.{cookie_domain}"
+                else:
+                    dash_host = fwd_host
+                loc = f"{proto}://{dash_host}/#live" if dash_host else "/#live"
+                return Response(
+                    status_code=302,
+                    headers={"Location": loc, "Cache-Control": "no-store"},
+                )
+            return JSONResponse(
+                {"error": "authentication required"},
+                status_code=401,
+                headers={"Cache-Control": "no-store"},
+            )
+        if not role_at_least(user.role, "OPERATOR"):
+            return JSONResponse(
+                {"error": f"requires role OPERATOR or higher (current: {user.role})"},
+                status_code=403,
+                headers={"Cache-Control": "no-store"},
+            )
+        email_domain = cookie_domain or "naumann.cloud"
+        pgadmin_user = (
+            f"admin@{email_domain}" if user.role.upper() == "ADMIN" else f"operator@{email_domain}"
+        )
+        secret_seed = rt.config.internal_bpmn_token or rt.config.session_secret
+        ws_secret = derive_pgadmin_webserver_secret(secret_seed) if secret_seed else ""
+        return JSONResponse(
+            {"status": "ok", "pgadmin_user": pgadmin_user, "role": user.role},
+            headers={
+                "X-Forwarded-User": pgadmin_user,
+                "X-Pgadmin-Webserver-Secret": ws_secret,
+                "Cache-Control": "no-store",
+            },
+        )
+
+    async def profile_endpoint(request: Request) -> JSONResponse:
+        user = _resolve_user(request)
+        if user is None:
+            return JSONResponse({"error": "authentication required"}, status_code=401)
+        if request.method == "GET":
+            prof = await anyio.to_thread.run_sync(rt.store.get_user_profile, user.username)
+            if prof is None:
+                prof = await anyio.to_thread.run_sync(
+                    rt.store.upsert_user_profile,
+                    {
+                        "username": user.username,
+                        "display_name": user.username.title(),
+                        "email": f"{user.username}@hackathon.local",
+                        "role": user.role,
+                    },
+                )
+            return JSONResponse({"profile": prof, "user": user.to_dict()})
+
+        body = await _read_bounded_body(request, 4096)
+        if isinstance(body, JSONResponse):
+            return body
+        try:
+            parsed = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return JSONResponse({"error": f"invalid JSON body: {exc}"}, status_code=400)
+        if not isinstance(parsed, dict):
+            return JSONResponse({"error": "request body must be a JSON object"}, status_code=400)
+        speedup_raw = parsed.get("default_speedup", 1)
+        try:
+            default_speedup = int(speedup_raw)
+        except (TypeError, ValueError):
+            return JSONResponse({"error": "default_speedup must be an integer"}, status_code=400)
+        if default_speedup not in ALLOWED_SPEEDUPS:
+            return JSONResponse(
+                {"error": f"default_speedup must be one of {ALLOWED_SPEEDUPS}"}, status_code=400
+            )
+        updated = await anyio.to_thread.run_sync(
+            rt.store.upsert_user_profile,
+            {
+                "username": user.username,
+                "display_name": str(parsed.get("display_name") or user.username.title())[:80],
+                "email": str(parsed.get("email") or "")[:120],
+                "role": user.role,
+                "theme": str(parsed.get("theme") or "dark"),
+                "default_speedup": default_speedup,
+                "notes": str(parsed.get("notes") or "")[:500],
+            },
+        )
+        return JSONResponse({"status": "ok", "profile": updated})
+
+    def _require_authenticated(request: Request) -> tuple[AuthUser | None, JSONResponse | None]:
+        user = _resolve_user(request)
+        if user is None:
+            return None, JSONResponse({"error": "authentication required"}, status_code=401)
+        return user, None
+
+    async def clearing_status_endpoint(request: Request) -> JSONResponse:
+        _user, auth_err = _require_authenticated(request)
+        if auth_err is not None:
+            return auth_err
+        lim = 15
+        if "limit" in request.query_params:
+            try:
+                lim = min(100, _parse_int_param(request.query_params.get("limit"), "limit", min_val=1))
+            except ValueError as exc:
+                return JSONResponse({"error": str(exc)}, status_code=400)
+        summary = await anyio.to_thread.run_sync(lambda: rt.store.clearing_summary(limit=lim))
+        return JSONResponse({**summary, "sim": rt.sim_status()})
+
+    async def clearing_run_endpoint(request: Request) -> JSONResponse:
+        _user, auth_err = _require_role(request, "OPERATOR")
+        if auth_err is not None:
+            return auth_err
+        body = await _read_bounded_body(request, MAX_CONTROL_BODY_BYTES)
+        if isinstance(body, JSONResponse):
+            return body
+        parsed: dict[str, Any] = {}
+        if body.strip():
+            try:
+                raw_p = json.loads(body.decode("utf-8"))
+                if isinstance(raw_p, dict):
+                    parsed = raw_p
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                return JSONResponse({"error": f"invalid JSON body: {exc}"}, status_code=400)
+        batch = await rt.run_daily_clearing(
+            clearing_date=parsed.get("clearing_date"),
+            inject_exception=bool(parsed.get("inject_exception", False)),
+        )
+        summary = await anyio.to_thread.run_sync(lambda: rt.store.clearing_summary(limit=10))
+        return JSONResponse({"status": "ok", "batch": batch, "summary": summary, "sim": rt.sim_status()})
+
+    async def sim_status_endpoint(_request: Request) -> JSONResponse:
+        return JSONResponse(rt.sim_status())
+
+    async def sim_speedup_endpoint(request: Request) -> JSONResponse:
+        _user, auth_err = _require_role(request, "OPERATOR")
+        if auth_err is not None:
+            return auth_err
+        body = await _read_bounded_body(request, MAX_CONTROL_BODY_BYTES)
+        if isinstance(body, JSONResponse):
+            return body
+        try:
+            parsed = json.loads(body.decode("utf-8"))
+            speedup = int(parsed.get("speedup"))
+            sim = rt.set_speedup(speedup)
+        except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        return JSONResponse({"status": "ok", **sim})
+
+    async def tasks_list_endpoint(request: Request) -> JSONResponse:
+        user, auth_err = _require_authenticated(request)
+        if auth_err is not None:
+            return auth_err
+        assert user is not None
+        mine = request.query_params.get("mine") in {"1", "true"}
+        unassigned = request.query_params.get("unassigned") in {"1", "true"}
+        assignee = user.username if mine else None
+        tasks = await rt.list_tasks(assignee=assignee, unassigned=unassigned, size=50)
+        return JSONResponse(
+            {
+                "tasks": tasks,
+                "count": len(tasks),
+                "server_ts_ms": int(time.time() * 1000),
+            }
+        )
+
+    async def task_action_endpoint(request: Request) -> JSONResponse:
+        user, auth_err = _require_role(request, "RESPONDER")
+        if auth_err is not None:
+            return auth_err
+        assert user is not None
+        task_id = str(request.path_params.get("task_id", "")).strip()
+        action = str(request.path_params.get("action", "")).strip()
+        if not task_id or action not in {"claim", "unclaim", "complete"}:
+            return JSONResponse({"error": "invalid task action"}, status_code=400)
+        body = await _read_bounded_body(request, 4096)
+        if isinstance(body, JSONResponse):
+            return body
+        parsed: dict[str, Any] = {}
+        if body.strip():
+            try:
+                raw_p = json.loads(body.decode("utf-8"))
+                if isinstance(raw_p, dict):
+                    parsed = raw_p
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                return JSONResponse({"error": f"invalid JSON body: {exc}"}, status_code=400)
+        try:
+            if action == "claim":
+                res = await rt.claim_task(task_id, user.username)
+            elif action == "unclaim":
+                res = await rt.unclaim_task(task_id)
+            else:
+                res = await rt.complete_task(
+                    task_id,
+                    username=user.username,
+                    decision=str(parsed.get("decision") or "APPROVED")[:40],
+                    comment=str(parsed.get("comment") or "")[:500],
+                )
+        except KeyError:
+            return JSONResponse({"error": "task not found"}, status_code=404)
+        except FlowableError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=exc.status_code or 502)
+        return JSONResponse({"status": "ok", **res})
+
+    async def inspector_overview_endpoint(request: Request) -> JSONResponse:
+        _user, auth_err = _require_authenticated(request)
+        if auth_err is not None:
+            return auth_err
+        overview = await rt.inspector_overview()
+        return JSONResponse({**overview, "server_ts_ms": int(time.time() * 1000)})
+
+    async def inspector_instance_endpoint(request: Request) -> JSONResponse:
+        _user, auth_err = _require_authenticated(request)
+        if auth_err is not None:
+            return auth_err
+        engine_id = str(request.path_params.get("engine_id", "")).strip()
+        instance_id = str(request.path_params.get("instance_id", "")).strip()
+        if not engine_id or not instance_id:
+            return JSONResponse({"error": "missing engine_id or instance_id"}, status_code=400)
+        try:
+            data = await rt.inspector_instance_detail(engine_id, instance_id)
+        except KeyError:
+            return JSONResponse({"error": "instance not found"}, status_code=404)
+        except FlowableError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=exc.status_code or 502)
+        return JSONResponse(data)
+
+    async def inspector_instance_diagram_endpoint(request: Request) -> JSONResponse:
+        _user, auth_err = _require_authenticated(request)
+        if auth_err is not None:
+            return auth_err
+        engine_id = str(request.path_params.get("engine_id", "")).strip()
+        instance_id = str(request.path_params.get("instance_id", "")).strip()
+        if not engine_id or not instance_id:
+            return JSONResponse({"error": "missing engine_id or instance_id"}, status_code=400)
+        process_key = str(request.query_params.get("process_key", "")).strip()
+        try:
+            data = await rt.inspector_instance_diagram(
+                engine_id, instance_id, process_key=process_key
+            )
+        except KeyError:
+            return JSONResponse({"error": "diagram not found"}, status_code=404)
+        return JSONResponse(data)
+
+    async def vlm_overview_endpoint(request: Request) -> JSONResponse:
+        _user, auth_err = _require_authenticated(request)
+        if auth_err is not None:
+            return auth_err
+        data = await rt.vlm_gate.overview()
+        return JSONResponse(data, headers={"Cache-Control": "no-store"})
+
+    async def vlm_prompt_endpoint(request: Request) -> JSONResponse:
+        user, auth_err = _require_authenticated(request)
+        if auth_err is not None:
+            return auth_err
+        assert user is not None
+        body = await _read_bounded_body(request, 64 * 1024)
+        if isinstance(body, JSONResponse):
+            return body
+        try:
+            parsed = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return JSONResponse({"error": f"invalid JSON body: {exc}"}, status_code=400)
+        if not isinstance(parsed, dict):
+            return JSONResponse({"error": "request body must be a JSON object"}, status_code=400)
+
+        mode = str(parsed.get("mode") or "chat").strip().lower()
+        if mode not in {"chat", "workspace"}:
+            return JSONResponse({"error": "mode must be 'chat' or 'workspace'"}, status_code=400)
+        model = str(parsed.get("model") or "").strip()[:120]
+        host = str(parsed.get("host") or "").strip()[:64]
+
+        if mode == "workspace":
+            if not role_at_least(user.role, "OPERATOR"):
+                return JSONResponse(
+                    {"error": f"workspace Hermes Agent requires OPERATOR or ADMIN (current: {user.role})"},
+                    status_code=403,
+                )
+            prompt = str(parsed.get("prompt") or "").strip()
+            if not prompt:
+                raw_msgs = parsed.get("messages")
+                if isinstance(raw_msgs, list) and raw_msgs:
+                    last = raw_msgs[-1]
+                    if isinstance(last, dict):
+                        prompt = str(last.get("content") or "").strip()
+            if not prompt or len(prompt) > MAX_VLM_PROMPT_CHARS:
+                return JSONResponse({"error": "prompt must be 1..16000 chars"}, status_code=400)
+            session_id = str(parsed.get("session_id") or "").strip()[:80]
+            try:
+                res = await rt.vlm_gate.run_workspace_prompt(
+                    prompt=prompt, model=model, session_id=session_id
+                )
+            except RuntimeError as exc:
+                return JSONResponse({"error": str(exc)}, status_code=502)
+            return JSONResponse(res, headers={"Cache-Control": "no-store"})
+
+        # mode == "chat" -> route multi-turn chat through VLM Gate
+        messages: list[dict[str, str]] = []
+        raw_msgs = parsed.get("messages")
+        if isinstance(raw_msgs, list) and raw_msgs:
+            for item in raw_msgs[-MAX_VLM_MESSAGES:]:
+                if not isinstance(item, dict):
+                    continue
+                role = str(item.get("role") or "user").strip().lower()
+                if role not in {"system", "user", "assistant"}:
+                    continue
+                content = str(item.get("content") or "").strip()
+                if content:
+                    messages.append({"role": role, "content": content[:MAX_VLM_PROMPT_CHARS]})
+        else:
+            prompt = str(parsed.get("prompt") or "").strip()
+            if prompt:
+                messages.append({"role": "user", "content": prompt[:MAX_VLM_PROMPT_CHARS]})
+
+        if not messages:
+            return JSONResponse({"error": "messages or prompt required"}, status_code=400)
+        try:
+            res = await rt.vlm_gate.chat(messages=messages, model=model, host=host)
+        except RuntimeError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=502)
+        return JSONResponse(res, headers={"Cache-Control": "no-store"})
+
+    async def vlm_workspace_action_endpoint(request: Request) -> JSONResponse:
+        user, auth_err = _require_authenticated(request)
+        if auth_err is not None:
+            return auth_err
+        assert user is not None
+        if not role_at_least(user.role, "OPERATOR"):
+            return JSONResponse(
+                {"error": f"requires role OPERATOR or higher (current: {user.role})"},
+                status_code=403,
+            )
+        body = await _read_bounded_body(request, 4096)
+        if isinstance(body, JSONResponse):
+            return body
+        try:
+            parsed = json.loads(body.decode("utf-8")) if body.strip() else {}
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return JSONResponse({"error": f"invalid JSON body: {exc}"}, status_code=400)
+        action = str((parsed or {}).get("action") or "").strip().lower()
+        if action not in {"diff", "reset"}:
+            return JSONResponse({"error": "action must be 'diff' or 'reset'"}, status_code=400)
+        try:
+            res = await rt.vlm_gate.workspace_action(action)
+        except RuntimeError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=502)
+        return JSONResponse(res, headers={"Cache-Control": "no-store"})
+
+    async def customers_list_endpoint(request: Request) -> JSONResponse:
+        qp = request.query_params
+        try:
+            limit = _parse_int_param(qp.get("limit"), "limit", min_val=1, max_val=200) if qp.get("limit") is not None else 50
+            offset = _parse_int_param(qp.get("offset"), "offset", min_val=0) if qp.get("offset") is not None else 0
+            data = await anyio.to_thread.run_sync(
+                lambda: rt.store.list_customers(
+                    segment=qp.get("segment"),
+                    payment_class=qp.get("payment_class"),
+                    spend_persona=qp.get("spend_persona"),
+                    trajectory_class=qp.get("trajectory_class"),
+                    branch_code=qp.get("branch"),
+                    query=qp.get("q"),
+                    sort_by=qp.get("sort") or "spend",
+                    sort_dir=qp.get("dir") or "desc",
+                    limit=limit,
+                    offset=offset,
+                )
+            )
+        except (ValueError, TypeError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        data["server_ts_ms"] = int(time.time() * 1000)
+        return JSONResponse(data, headers={"Cache-Control": "no-store"})
+
+    async def customer_detail_endpoint(request: Request) -> JSONResponse:
+        cid = str(request.path_params.get("customer_id") or "").strip()
+        if not _ENTITY_ID_RE.fullmatch(cid):
+            return JSONResponse({"error": "invalid customer_id"}, status_code=400)
+        qp = request.query_params
+        try:
+            t_lim = _parse_int_param(qp.get("txn_limit"), "txn_limit", min_val=1, max_val=100) if qp.get("txn_limit") is not None else 25
+            a_lim = _parse_int_param(qp.get("alert_limit"), "alert_limit", min_val=1, max_val=100) if qp.get("alert_limit") is not None else 20
+        except (ValueError, TypeError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        detail = await anyio.to_thread.run_sync(
+            lambda: rt.store.get_customer(cid, txn_limit=t_lim, alert_limit=a_lim)
+        )
+        if detail is None:
+            return JSONResponse({"error": "customer_not_found"}, status_code=404)
+        return JSONResponse(detail, headers={"Cache-Control": "no-store"})
+
+    async def account_customer_endpoint(request: Request) -> JSONResponse:
+        aid = str(request.path_params.get("account_id") or "").strip()
+        if not _ENTITY_ID_RE.fullmatch(aid):
+            return JSONResponse({"error": "invalid account_id"}, status_code=400)
+        qp = request.query_params
+        try:
+            t_lim = _parse_int_param(qp.get("txn_limit"), "txn_limit", min_val=1, max_val=100) if qp.get("txn_limit") is not None else 25
+            a_lim = _parse_int_param(qp.get("alert_limit"), "alert_limit", min_val=1, max_val=100) if qp.get("alert_limit") is not None else 20
+        except (ValueError, TypeError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        detail = await anyio.to_thread.run_sync(
+            lambda: rt.store.get_customer_by_account(aid, txn_limit=t_lim, alert_limit=a_lim)
+        )
+        if detail is None:
+            return JSONResponse({"error": "account_not_found"}, status_code=404)
+        return JSONResponse(detail, headers={"Cache-Control": "no-store"})
+
+    async def ingest_customers_endpoint(request: Request) -> JSONResponse:
+        auth_err = _verify_token(request, "x-ingest-token", rt.config.ingest_token)
+        if auth_err is not None:
+            return auth_err
+        body = await _read_bounded_body(request, MAX_INGEST_BODY_BYTES)
+        if isinstance(body, JSONResponse):
+            return body
+        try:
+            parsed = json.loads(body.decode("utf-8")) if body.strip() else {}
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return JSONResponse({"error": f"invalid JSON payload: {exc}"}, status_code=400)
+        if not isinstance(parsed, dict):
+            return JSONResponse({"error": "payload must be a JSON object"}, status_code=400)
+        raw_custs = parsed.get("customers", [])
+        raw_accts = parsed.get("accounts", [])
+        if not isinstance(raw_custs, list) or not isinstance(raw_accts, list):
+            return JSONResponse({"error": "'customers' and 'accounts' must be lists"}, status_code=400)
+        if not all(isinstance(x, dict) for x in raw_custs) or not all(isinstance(x, dict) for x in raw_accts):
+            return JSONResponse({"error": "each customer and account entry must be an object"}, status_code=400)
+        if len(raw_custs) + len(raw_accts) > MAX_INGEST_EVENTS:
+            return JSONResponse({"error": f"batch exceeds {MAX_INGEST_EVENTS} record cap"}, status_code=400)
+        try:
+            res = await anyio.to_thread.run_sync(
+                lambda: rt.store.upsert_customers(raw_custs, raw_accts)
+            )
+        except (ValueError, TypeError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        return JSONResponse(
+            {**res, "server_ts_ms": int(time.time() * 1000)},
+            headers={"Cache-Control": "no-store"},
+        )
+
     routes = [
         Route("/api/health", health_endpoint, methods=["GET"]),
+        Route("/api/dataset/summary", dataset_summary_endpoint, methods=["GET"]),
+        Route("/api/reference/mccs", reference_mccs_endpoint, methods=["GET"]),
         Route("/api/snapshot", snapshot_endpoint, methods=["GET"]),
         Route("/api/series", series_endpoint, methods=["GET"]),
         Route("/api/stream", stream_endpoint, methods=["GET"]),
+        Route("/api/auth/login", auth_login_endpoint, methods=["POST"]),
+        Route("/api/auth/logout", auth_logout_endpoint, methods=["POST"]),
+        Route("/api/auth/me", auth_me_endpoint, methods=["GET"]),
+        Route("/api/auth/pgadmin-sso", pgadmin_sso_endpoint, methods=["GET"]),
+        Route("/api/profile", profile_endpoint, methods=["GET", "PUT"]),
+        Route("/api/clearing/status", clearing_status_endpoint, methods=["GET"]),
+        Route("/api/clearing/run", clearing_run_endpoint, methods=["POST"]),
+        Route("/api/sim/status", sim_status_endpoint, methods=["GET"]),
+        Route("/api/sim/speedup", sim_speedup_endpoint, methods=["POST"]),
+        Route("/api/tasks", tasks_list_endpoint, methods=["GET"]),
+        Route("/api/tasks/{task_id}/{action}", task_action_endpoint, methods=["POST"]),
+        Route("/api/inspector/overview", inspector_overview_endpoint, methods=["GET"]),
+        Route(
+            "/api/inspector/instances/{engine_id}/{instance_id}",
+            inspector_instance_endpoint,
+            methods=["GET"],
+        ),
+        Route(
+            "/api/inspector/instances/{engine_id}/{instance_id}/diagram",
+            inspector_instance_diagram_endpoint,
+            methods=["GET"],
+        ),
+        Route("/api/vlm/overview", vlm_overview_endpoint, methods=["GET"]),
+        Route("/api/vlm/prompt", vlm_prompt_endpoint, methods=["POST"]),
+        Route("/api/vlm/workspace/action", vlm_workspace_action_endpoint, methods=["POST"]),
+        Route("/api/customers", customers_list_endpoint, methods=["GET"]),
+        Route("/api/customers/{customer_id}", customer_detail_endpoint, methods=["GET"]),
+        Route("/api/accounts/{account_id}/customer", account_customer_endpoint, methods=["GET"]),
+        Route("/api/ingest/customers", ingest_customers_endpoint, methods=["POST"]),
         Route("/api/ingest/events", ingest_events_endpoint, methods=["POST"]),
         Route("/api/control/scenario", control_scenario_endpoint, methods=["POST"]),
         Route("/api/control/bpmn/trigger", control_bpmn_trigger_endpoint, methods=["POST"]),

@@ -14,6 +14,7 @@ FEATURE_BLOCKS: dict[str, tuple[str, ...]] = {
         "full_pay_rate",
         "median_pay_ratio",
         "revolving_cycle_rate",
+        "ph_min_pay_rate",
         "pay_to_min_pay_ratio",
         "missed_or_late_rate",
         "interest_cycle_rate",
@@ -80,7 +81,13 @@ TRAVEL_ONLY_GROUPS: frozenset[str] = frozenset({"50", "51"})
 BUSINESS_MCCS: frozenset[str] = frozenset({"4511", "7011", "7512", "5732", "4121", "4814"})
 NEIGHBOR_COUNTRIES: frozenset[str] = frozenset({"DEU", "FRA", "ITA", "AUT"})
 
-# Delinquency token -> DPD severity depth (0..9); left-most token in payment_history = newest
+# Delinquency token -> billing-cycle delinquency depth (1..9; fallback bureau D/C);
+# left-most token in payment_history = newest completed cycle:
+#   B = opening balance paid in full
+#   M = minimum (not full) balance paid
+#   N = no payment required (other reason) -> NOT delinquent (depth 0)
+#   Z = no payment required (account has zero balance) -> NOT delinquent (depth 0)
+#   1..9 = delinquency level in number of billing cycles
 _DPD_DEPTH: dict[str, int] = {
     "1": 1,
     "2": 2,
@@ -91,10 +98,10 @@ _DPD_DEPTH: dict[str, int] = {
     "7": 7,
     "8": 8,
     "9": 9,
-    "N": 2,
     "D": 4,
     "C": 5,
 }
+_PH_CANON_REQ: frozenset[str] = frozenset(_DPD_DEPTH) | {"B", "M"}
 
 _PROFILE_CTX_COLS: tuple[str, ...] = (
     "fixed_payment_code",
@@ -122,18 +129,90 @@ def _theil_sen_slope(values: np.ndarray) -> float:
     return float(np.median(slopes))
 
 
-def _parse_payment_history(ph_raw: str) -> tuple[float, float, int]:
-    """Return (recency_weighted_late_rate, dpd_max_depth, recent_6_max_depth)."""
-    s = str(ph_raw or "").strip().upper()
-    active = [ch for ch in s if ch not in {"Z", " ", ""}]
-    if not active:
-        return 0.0, 0.0, 0
-    weights = np.power(0.90, np.arange(len(active), dtype=float))
-    depths = np.array([_DPD_DEPTH.get(ch, 0) for ch in active], dtype=int)
-    late_rate = float(np.dot(weights, (depths > 0).astype(float)) / weights.sum())
-    max_depth = float(depths.max())
-    recent_6_max = int(depths[:6].max())
-    return late_rate, max_depth, recent_6_max
+@dataclass(frozen=True, slots=True)
+class _ParsedPaymentHistory:
+    late_rate: float
+    max_depth: float
+    recent_6_max: int
+    has_canon_req: bool
+    has_legacy_zero: bool
+    ph_full_rate: float
+    ph_min_rate: float
+    ph_med_pay: float
+    n_req_cycles: int
+    ph_pay_delta: float
+    ph_stress_onset: float
+
+
+def _parse_payment_history(ph_raw: str) -> _ParsedPaymentHistory:
+    """Parse 24-month payment_history tokens (B, M, N, Z, 1..9; newest on left)."""
+    s = "".join(ch for ch in str(ph_raw or "").strip().upper() if ch != " ")
+    window = s.rstrip("Z")
+    if window:
+        weights = np.power(0.90, np.arange(len(window), dtype=float))
+        depths = np.array([_DPD_DEPTH.get(ch, 0) for ch in window], dtype=int)
+        late_rate = float(np.dot(weights, (depths > 0).astype(float)) / weights.sum())
+        max_depth = float(depths.max())
+    else:
+        late_rate = 0.0
+        max_depth = 0.0
+    recent_6_max = int(max((_DPD_DEPTH.get(ch, 0) for ch in s[:6]), default=0))
+
+    req = [ch for ch in s if ch in _PH_CANON_REQ]
+    has_legacy_zero = ("0" in s) and not req
+    if not req:
+        return _ParsedPaymentHistory(
+            late_rate=late_rate,
+            max_depth=max_depth,
+            recent_6_max=recent_6_max,
+            has_canon_req=False,
+            has_legacy_zero=has_legacy_zero,
+            ph_full_rate=1.0,
+            ph_min_rate=0.0,
+            ph_med_pay=1.0,
+            n_req_cycles=0,
+            ph_pay_delta=0.0,
+            ph_stress_onset=0.0,
+        )
+
+    n_req = len(req)
+    ph_full_rate = sum(ch == "B" for ch in req) / n_req
+    ph_min_rate = sum(ch == "M" for ch in req) / n_req
+    chrono = list(reversed(req))
+    pay_proxy = np.array(
+        [1.0 if ch == "B" else (0.25 if ch == "M" else 0.0) for ch in chrono], dtype=float
+    )
+    stress_proxy = np.array(
+        [
+            0.0
+            if ch == "B"
+            else (0.40 if ch == "M" else min(1.5, 0.65 + 0.20 * (_DPD_DEPTH[ch] - 1)))
+            for ch in chrono
+        ],
+        dtype=float,
+    )
+    ph_med_pay = float(np.median(pay_proxy))
+    if n_req >= 2:
+        half = n_req // 2
+        ph_pay_delta = float(pay_proxy[half:].mean() - pay_proxy[:half].mean())
+        ph_stress_onset = float(stress_proxy[half:].mean() - stress_proxy[:half].mean())
+    else:
+        ph_pay_delta = 0.0
+        ph_stress_onset = 0.0
+
+    return _ParsedPaymentHistory(
+        late_rate=late_rate,
+        max_depth=max_depth,
+        recent_6_max=recent_6_max,
+        has_canon_req=True,
+        has_legacy_zero=False,
+        ph_full_rate=float(ph_full_rate),
+        ph_min_rate=float(ph_min_rate),
+        ph_med_pay=ph_med_pay,
+        n_req_cycles=n_req,
+        ph_pay_delta=ph_pay_delta,
+        ph_stress_onset=ph_stress_onset,
+    )
 
 
 def _vectorized_mcc_entropy(net_grp: pd.Series, acct_index: pd.Index) -> pd.Series:
@@ -522,6 +601,8 @@ def extract_features(bundle: DatasetBundle) -> FeatureFrame:
     full_pay_arr = np.ones(n_accts, dtype=float)
     med_pay_arr = np.ones(n_accts, dtype=float)
     revolve_arr = np.zeros(n_accts, dtype=float)
+    has_billed_arr = np.zeros(n_accts, dtype=bool)
+    has_multi_stmt_arr = np.zeros(n_accts, dtype=bool)
     pay_minp_arr = np.ones(n_accts, dtype=float)
     med_util_arr = np.zeros(n_accts, dtype=float)
     max_util_arr = np.zeros(n_accts, dtype=float)
@@ -565,6 +646,7 @@ def extract_features(bundle: DatasetBundle) -> FeatureFrame:
         billed_ratios = pay_ratios[billed_mask]
 
         if len(billed_ratios) > 0:
+            has_billed_arr[idx_i] = True
             full_pay_arr[idx_i] = float((billed_ratios >= 0.99).mean())
             med_pay_arr[idx_i] = float(np.median(billed_ratios))
             revolve_arr[idx_i] = float((billed_ratios < 0.95).mean())
@@ -591,6 +673,7 @@ def extract_features(bundle: DatasetBundle) -> FeatureFrame:
 
         # Guard n_cycles < 2: all trajectory deltas stay 0.0 (no empty-slice NaN)
         if n_cycles >= 2:
+            has_multi_stmt_arr[idx_i] = True
             half = n_cycles // 2
             shrink = min(1.0, max(0.0, float(n_cycles - 2)) / 8.0)
 
@@ -622,23 +705,43 @@ def extract_features(bundle: DatasetBundle) -> FeatureFrame:
                 cv_sp = float(np.std(cyc_sp)) / mean_sp
                 spend_stab_arr[idx_i] = 1.0 / (1.0 + cv_sp)
 
-    # --- 3. Payment history DPD severity & recency ---
+    # --- 3. Payment history (B/M/N/Z/1..9) discipline, DPD severity & fallback ---
     late_rate_arr = np.zeros(n_accts, dtype=float)
     dpd_depth_arr = np.zeros(n_accts, dtype=float)
     delinq_flag_arr = np.zeros(n_accts, dtype=float)
+    ph_min_pay_arr = np.zeros(n_accts, dtype=float)
     pay_rev_arr = pay_rev_cnt_s.to_numpy(dtype=float)
     auto_status_vals = acct_lookup["auto_status_code"].astype(str).str.strip().str.upper().to_numpy()
     ph_vals = acct_lookup["payment_history"].to_numpy()
 
     for idx_i in range(n_accts):
-        lr, max_d, rec6_d = _parse_payment_history(ph_vals[idx_i])
+        ph_info = _parse_payment_history(ph_vals[idx_i])
+        lr = ph_info.late_rate
         if pay_rev_arr[idx_i] > 0:
-            lr = min(1.0, lr + pay_rev_arr[idx_i] / n_cycles_arr[idx_i])
+            denom_cyc = max(n_cycles_arr[idx_i], float(max(1, ph_info.n_req_cycles)))
+            lr = min(1.0, lr + pay_rev_arr[idx_i] / denom_cyc)
         late_rate_arr[idx_i] = lr
-        dpd_depth_arr[idx_i] = max_d
+        dpd_depth_arr[idx_i] = ph_info.max_depth
         delinq_flag_arr[idx_i] = (
-            1.0 if (auto_status_vals[idx_i] == "DQPD" or lr >= 0.35 or rec6_d >= 2) else 0.0
+            1.0
+            if (auto_status_vals[idx_i] == "DQPD" or lr >= 0.35 or ph_info.recent_6_max >= 2)
+            else 0.0
         )
+
+        if ph_info.has_canon_req:
+            ph_min_pay_arr[idx_i] = ph_info.ph_min_rate
+            if not has_billed_arr[idx_i]:
+                full_pay_arr[idx_i] = ph_info.ph_full_rate
+                med_pay_arr[idx_i] = ph_info.ph_med_pay
+                revolve_arr[idx_i] = 1.0 - ph_info.ph_full_rate
+                pay_minp_arr[idx_i] = 1.0 if ph_info.max_depth == 0.0 else max(0.0, 1.0 - lr)
+            if not has_multi_stmt_arr[idx_i] and ph_info.n_req_cycles >= 2:
+                pay_del_arr[idx_i] = ph_info.ph_pay_delta
+                stress_on_arr[idx_i] = ph_info.ph_stress_onset
+        elif ph_info.has_legacy_zero:
+            ph_min_pay_arr[idx_i] = max(0.0, revolve_arr[idx_i] - lr)
+        else:
+            ph_min_pay_arr[idx_i] = 0.0
 
     # --- 4. Scale-invariant relative spend & rank features ---
     raw_cycle_spend_s = pd.Series(cyc_spend_arr, index=acct_idx, dtype=float)
@@ -664,6 +767,7 @@ def extract_features(bundle: DatasetBundle) -> FeatureFrame:
             "full_pay_rate": full_pay_arr,
             "median_pay_ratio": med_pay_arr,
             "revolving_cycle_rate": revolve_arr,
+            "ph_min_pay_rate": ph_min_pay_arr,
             "pay_to_min_pay_ratio": pay_minp_arr,
             "missed_or_late_rate": late_rate_arr,
             "interest_cycle_rate": interest_rate_arr,

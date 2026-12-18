@@ -42,6 +42,7 @@ EXPECTED_BPMN_NODES = (
     "alert_or_drift_gate",
     "publish_snapshot",
     "triage_alerts",
+    "review_triaged_alerts",
     "endNormal",
     "endAlert",
 )
@@ -76,6 +77,49 @@ def test_live_tab_hidden_by_default_and_tabs_1_to_3_intact(rendered_html: str) -
     assert re.search(r"\bhidden\b", tag) is not None, "#tab-live must have hidden attribute"
     assert "Live Monitor" in rendered_html
     assert 'id="panel-live"' in rendered_html
+    # MCC reference labels embedded and resolved cleanly (never raw "MCC 5411" codes)
+    assert '"5411": "Grocery stores, supermarkets"' in rendered_html
+    assert '"5814": "Fast food"' in rendered_html
+    assert "mccDisplayLabel(" in rendered_html
+    assert "`MCC ${rawMcc}`" not in rendered_html
+
+    # Tasks, Process Inspector, pgAdmin, Presenter button, and operator findings MUST stay hidden until signed in
+    for gated_id in (
+        "operatorMenuWrap",
+        "operatorMenuBtn",
+        "operatorMenuDropdown",
+        "tab-tasks",
+        "tab-vlm",
+        "tab-inspector",
+        "tab-pgadmin",
+        "liveLockBtn",
+        "liveKpiFraud",
+        "liveKpiHiddenCard",
+        "liveKpiStressCard",
+        "bpmnControlCard",
+        "liveAlertsWrap",
+        "clearingPipelineCard",
+    ):
+        el_match = re.search(rf'<[a-z]+[^>]*\bid="{gated_id}"[^>]*>', rendered_html)
+        assert el_match is not None, f"Missing gated element #{gated_id}"
+        assert re.search(r"\bhidden\b", el_match.group(0)) is not None, (
+            f"#{gated_id} must be hidden by default until signed in"
+        )
+
+    # Process Inspector & pgAdmin nav items link directly to external tools (no local panel)
+    assert '<a class="tab-btn" id="tab-inspector"' in rendered_html
+    assert '<a class="tab-btn" id="tab-pgadmin"' in rendered_html
+    assert "pgAdmin &#8599;" in rendered_html
+    assert "pgadmin_public_url" in rendered_html
+    assert "!(canPresent && pgadminPublicUrl)" in rendered_html
+    assert 'target="_blank"' in rendered_html
+    assert 'id="panel-inspector"' not in rendered_html
+    assert 'id="panel-pgadmin"' not in rendered_html
+
+    # Task list separates compact inbox (#tasksListView) from dedicated task completion front end (#taskDetailView)
+    assert 'id="tasksListView"' in rendered_html
+    assert 'id="taskDetailView"' in rendered_html
+    assert 'id="taskCompleteForm"' in rendered_html
 
     # Live Monitor tab MUST appear first (before Overview, Customer Lookup, Technical Proof)
     pos_live = rendered_html.index('id="tab-live"')
@@ -197,7 +241,7 @@ def test_bpmn_svg_nodes_match_flowable_xml_verbatim(rendered_html: str) -> None:
     assert proc.attrib["id"] == "portfolioMonitor"
 
     xml_node_ids = []
-    for tag in ("startEvent", "serviceTask", "exclusiveGateway", "endEvent"):
+    for tag in ("startEvent", "serviceTask", "userTask", "exclusiveGateway", "endEvent"):
         for el in proc.findall(f"bpmn:{tag}", BPMN_NS):
             xml_node_ids.append(el.attrib["id"])
 

@@ -1,6 +1,6 @@
 # hackathon — Swiss Credit-Card Customer & Payment Classification
 
-Six-segment transaction-type customer segmentation (`High-Value / High-Engagement`, `Frequent Shoppers`, `Travel-Oriented`, `Dining & Everyday Spend`, `Declining Activity`, `Revolver`) backed by orthogonal payment behavior, spend persona discovery, and temporal drift diagnostics built to generalize from synthetic Swiss card datasets to unseen production data.
+Six-segment transaction-type customer segmentation (`High-Value / High-Engagement`, `Frequent Shoppers`, `Travel-Oriented`, `Everyday Spend`, `Declining Activity`, `Revolver`) backed by orthogonal payment behavior, spend persona discovery, and temporal drift diagnostics built to generalize from synthetic Swiss card datasets to unseen production data.
 
 **[View the four visual reports](docs/reports/README.md)** · [PDF](docs/reports/ML_Reports.pdf) · Synthetic data only
 
@@ -15,6 +15,8 @@ uv run ruff check src tests
 ```
 
 ## Architecture
+
+See [`docs/architecture.md`](docs/architecture.md) for the full solution architecture (system context diagrams, offline batch pipeline, real-time two-speed fraud/SPC streaming, Flowable BPMN 2.0 control plane, PostgreSQL 17 multi-resolution storage, API/SSE contract, and Traefik/Azure deployment topologies).
 
 - **Data contract & denoiser:** `src/hackathon/contract/` — loads dir or `.zip`, auto-normalizes CHF vs Rappen, aligns transactions to billing cycles, denoises unknown codes/missing MCCs/whale spikes.
 - **Synthetic stress-test generator (stdlib-only):**
@@ -77,7 +79,9 @@ Live public demo: **https://hackathon.naumann.cloud**
 
 ## Documentation Contract
 
-- `SPEC.md` — WHAT the system does (data contract, 3-axis taxonomy, adaptive weighting, eval bars).
+- [`docs/architecture.md`](docs/architecture.md) — end-to-end solution architecture, diagrams, data/control flows, security, and deployment topologies.
+- [`docs/azure-hackathon-setup.md`](docs/azure-hackathon-setup.md) — Azure VNet, Workspace VM, H100 vLLM, and Web VM operator runbook.
+- `SPEC.md` — WHAT the system does (data contract, 3-axis taxonomy, adaptive weighting, live/fraud contracts, eval bars).
 - `AGENTS.md` — coordination & engineering rules.
 - `.claude/skills/` — HOW-to skills adapted from `flap`.
 

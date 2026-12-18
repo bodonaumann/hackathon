@@ -48,8 +48,8 @@ def test_map_uci_with_sparkov_roundtrips_through_data_contract(tmp_path: Path) -
         (bundle.transactions["account_id"] == aid_rev)
         & (bundle.transactions["txn_type_code"] == "1010")
     ).any()
-    # Account 3 (PAY_0..4 delinquent): has 'N' or '1', DQPD, and late fee 1060
-    assert any(ch in accts.loc[2, "payment_history"][:6] for ch in ("1", "N"))
+    # Account 3 (PAY_0..5 = 2,2,1,2,0,0): exact 1..9 billing-cycle delinquency levels, DQPD, and late fee 1060
+    assert accts.loc[2, "payment_history"].startswith("2212MM")
     assert accts.loc[2, "auto_status_code"] == "DQPD"
     aid_del = accts.loc[2, "account_id"]
     assert (

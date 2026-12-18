@@ -302,6 +302,11 @@ def _classify_payment_axis(
 
     full_pay = feat["full_pay_rate"].to_numpy(dtype=float)
     revolve = feat["revolving_cycle_rate"].to_numpy(dtype=float)
+    min_pay = (
+        feat["ph_min_pay_rate"].to_numpy(dtype=float)
+        if "ph_min_pay_rate" in feat.columns
+        else revolve
+    )
     late = feat["missed_or_late_rate"].to_numpy(dtype=float)
     interest = feat["interest_cycle_rate"].to_numpy(dtype=float)
     late_fee = feat["late_fee_cycle_rate"].to_numpy(dtype=float)
@@ -315,6 +320,7 @@ def _classify_payment_axis(
     # Adaptive presence scaling (dropped/constant columns contribute 0.0 cleanly)
     w_fp = _presence(aw, "full_pay_rate") or 1.0
     w_rev = _presence(aw, "revolving_cycle_rate") or 1.0
+    w_mp = _presence(aw, "ph_min_pay_rate")
     w_late = _presence(aw, "missed_or_late_rate")
     w_int = _presence(aw, "interest_cycle_rate")
     w_fee = _presence(aw, "late_fee_cycle_rate")
@@ -344,10 +350,20 @@ def _classify_payment_axis(
 
     scores = np.zeros((n, len(PAYMENT_CLASSES)), dtype=float)
 
+    # Blend statement payment ratios with 24-month payment_history B/M/1..9 discipline when present
+    if w_mp > 0.0:
+        rev_eff = 0.5 * (revolve + min_pay)
+        full_eff = 0.5 * (full_pay + np.clip(1.0 - min_pay - late, 0.0, 1.0))
+        conv_rev = min_pay
+    else:
+        rev_eff = revolve
+        full_eff = full_pay
+        conv_rev = revolve
+
     # 0: TRANSACTOR
     scores[:, 0] = (
-        4.2 * w_fp * full_pay
-        - 6.0 * w_rev * revolve
+        4.2 * w_fp * full_eff
+        - 6.0 * w_rev * rev_eff
         - 8.0 * late_eff
         - 5.0 * fee_eff
         - 4.0 * int_eff
@@ -355,13 +371,13 @@ def _classify_payment_axis(
         - 3.0 * cg_cyc_eff
     )
 
-    # 1: CONVENIENCE_REVOLVER (occasional partial payer: revolve ~0.10..0.48, low late & cash/gamb)
-    conv_center = np.exp(-(((revolve - 0.27) / 0.18) ** 2))
+    # 1: CONVENIENCE_REVOLVER (occasional partial/M payer: revolve ~0.10..0.48, low late & cash/gamb)
+    conv_center = np.exp(-(((conv_rev - 0.27) / 0.18) ** 2))
     scores[:, 1] = (
         3.8 * conv_center
-        + 1.2 * (revolve > 0.04).astype(float)
-        - 2.2 * (revolve < 0.02).astype(float)
-        - 3.5 * np.maximum(0.0, revolve - 0.50) * 3.0
+        + 1.2 * (conv_rev > 0.04).astype(float)
+        - 2.2 * (conv_rev < 0.02).astype(float)
+        - 3.5 * np.maximum(0.0, conv_rev - 0.50) * 3.0
         - 7.0 * late_eff
         - 5.0 * fee_eff
         - 3.0 * delinq_eff
@@ -369,11 +385,11 @@ def _classify_payment_axis(
         - 3.0 * cg_cyc_eff
     )
 
-    # 2: CHRONIC_REVOLVER (sustained partial/min paying + interest, low severe delinquency & cash/gamb)
+    # 2: CHRONIC_REVOLVER (sustained partial/min M paying + interest, low severe delinquency & cash/gamb)
     scores[:, 2] = (
-        5.2 * w_rev * revolve
+        5.2 * w_rev * rev_eff
         + 2.5 * int_eff
-        - 3.5 * w_fp * full_pay
+        - 3.5 * w_fp * full_eff
         - 5.5 * np.maximum(0.0, late - 0.18) * (1.0 if w_late > 0 else 0.0)
         - 3.5 * np.maximum(0.0, late_fee - 0.18) * (1.0 if w_fee > 0 else 0.0)
         - 3.0 * delinq_eff * (late >= 0.22).astype(float)

@@ -292,3 +292,75 @@ def test_border_fx_split_disjoint_mccs_and_rich_signals_present(tmp_path: Path) 
         + f["mcc_ecom_subs_share"]
     )
     assert (mcc_sum <= 1.0 + 1e-6).all()
+
+
+def test_payment_history_b_m_n_z_1_to_9_token_semantics_and_fallback(
+    tmp_path: Path,
+) -> None:
+    ds_dir = tmp_path / "ph_tokens"
+    generate_dataset(customers_n=10, months=6, end_ym="2026-11", seed=909, out_dir=ds_dir)
+    acct_p = ds_dir / "accounts.csv"
+    stmt_p = ds_dir / "account_statements.csv"
+    txn_p = ds_dir / "cleared_transactions.csv"
+
+    accts = pd.read_csv(acct_p, dtype=str, keep_default_na=False)
+    aids = list(accts["account_id"][:5])
+    for idx in range(5):
+        accts.loc[idx, "auto_status_code"] = ""
+
+    # 0: B + Z -> full payer, zero min-pay, zero delinquency
+    accts.loc[0, "payment_history"] = "BBBBBBBBBBBZZZZZZZZZZZZZ"
+    # 1: M + N + Z -> N is 'no payment required (other reason)', NOT delinquency!
+    accts.loc[1, "payment_history"] = "MMMMNMNNMMNZZZZZZZZZZZZZ"
+    # 2: Multi-cycle delinquency 1..9 (escalating 1 -> 2 -> 3 billing cycles past due)
+    accts.loc[2, "payment_history"] = "321BBBBBBBBZZZZZZZZZZZZZ"
+    # 3: Single old 1-cycle delinquency 9 months ago followed by 9 zero-balance Z cycles
+    accts.loc[3, "payment_history"] = "ZZZZZZZZZ1ZZZZZZZZZZZZZZ"
+    # 4: Statement-less account with deteriorating payment_history (BBBBBB -> MMMM21)
+    accts.loc[4, "payment_history"] = "12MMMMBBBBBBZZZZZZZZZZZZ"
+    accts.to_csv(acct_p, index=False)
+
+    # Remove payment reversals on accounts 0..4 and drop all statements for account 4
+    txns = pd.read_csv(txn_p, dtype=str, keep_default_na=False)
+    txns = txns[~((txns["account_id"].isin(aids)) & (txns["txn_type_code"] == "1090"))]
+    txns.to_csv(txn_p, index=False)
+
+    stmts = pd.read_csv(stmt_p, dtype=str, keep_default_na=False)
+    stmts = stmts[stmts["account_id"] != aids[4]]
+    stmts.to_csv(stmt_p, index=False)
+
+    ff = extract_features(load_dataset(ds_dir))
+    f = ff.features
+    assert "ph_min_pay_rate" in FEATURE_BLOCKS["payment_discipline"]
+    assert "ph_min_pay_rate" in f.columns
+
+    # Account 0: pure B/Z
+    assert f.loc[aids[0], "ph_min_pay_rate"] == 0.0
+    assert f.loc[aids[0], "missed_or_late_rate"] == 0.0
+    assert f.loc[aids[0], "dpd_max_depth"] == 0.0
+    assert f.loc[aids[0], "delinq_status_flag"] == 0.0
+
+    # Account 1: M + N + Z -> 100% of required-payment cycles are M, ZERO delinquency!
+    assert abs(f.loc[aids[1], "ph_min_pay_rate"] - 1.0) < 1e-6
+    assert f.loc[aids[1], "missed_or_late_rate"] == 0.0
+    assert f.loc[aids[1], "dpd_max_depth"] == 0.0
+    assert f.loc[aids[1], "delinq_status_flag"] == 0.0
+
+    # Account 2: 321BBBBBBBB -> max depth 3 cycles, recent_6 >= 2 -> delinq_status_flag == 1
+    assert f.loc[aids[2], "dpd_max_depth"] == 3.0
+    assert f.loc[aids[2], "delinq_status_flag"] == 1.0
+    assert f.loc[aids[2], "missed_or_late_rate"] > 0.25
+    assert f.loc[aids[2], "ph_min_pay_rate"] == 0.0
+
+    # Account 3: ZZZZZZZZZ1 -> 9 clean Z cycles since 1-cycle slip -> not in recent 6, decayed rate
+    assert f.loc[aids[3], "dpd_max_depth"] == 1.0
+    assert f.loc[aids[3], "delinq_status_flag"] == 0.0
+    assert 0.0 < f.loc[aids[3], "missed_or_late_rate"] < 0.15
+
+    # Account 4: zero statements -> falls back to 12-cycle payment_history (BBBBBB -> MMMM21)
+    assert abs(f.loc[aids[4], "full_pay_rate"] - 0.5) < 1e-6
+    assert abs(f.loc[aids[4], "revolving_cycle_rate"] - 0.5) < 1e-6
+    assert abs(f.loc[aids[4], "ph_min_pay_rate"] - (4.0 / 12.0)) < 1e-6
+    assert f.loc[aids[4], "pay_ratio_delta"] < -0.5
+    assert f.loc[aids[4], "late_stress_onset"] > 0.3
+

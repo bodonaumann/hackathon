@@ -160,7 +160,15 @@ def main(argv: list[str] | None = None) -> int:
             "diagnostics.json",
             "summary.md",
         ]
-        result.predictions.reset_index().to_csv(stage / "classifications.csv", index=False)
+        cls_df = result.predictions.reset_index()
+        if not bundle.accounts.empty and {"account_id", "customer_id"} <= set(bundle.accounts.columns):
+            cid_map = (
+                bundle.accounts[["account_id", "customer_id"]]
+                .drop_duplicates(subset=["account_id"])
+                .set_index("account_id")["customer_id"]
+            )
+            cls_df.insert(1, "customer_id", cls_df["account_id"].map(cid_map).fillna(""))
+        cls_df.to_csv(stage / "classifications.csv", index=False)
         result.segment_profiles.to_csv(stage / "segment_profiles.csv", index=False)
         (stage / "diagnostics.json").write_text(
             json.dumps(diag_payload, indent=2), encoding="utf-8"

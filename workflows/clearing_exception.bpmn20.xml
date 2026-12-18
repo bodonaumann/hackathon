@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Flowable 7.x BPMN 2.0 Process: clearingExceptionReview
+  Triggered automatically when a daily clearing file contains unmatched or amount-mismatch
+  authorized transactions requiring operator/admin review and resolution.
+-->
+<definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL"
+             xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+             xmlns:flowable="http://flowable.org/bpmn"
+             xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI"
+             xmlns:omgdc="http://www.omg.org/spec/DD/20100524/DC"
+             xmlns:omgdi="http://www.omg.org/spec/DD/20100524/DI"
+             typeLanguage="http://www.w3.org/2001/XMLSchema"
+             expressionLanguage="http://www.w3.org/1999/XPath"
+             targetNamespace="http://hackathon.naumann.cloud/bpmn">
+
+  <process id="clearingExceptionReview" name="Clearing Exception Review" isExecutable="true">
+    <startEvent id="startClearingException" name="Clearing Mismatch Detected"/>
+    <sequenceFlow id="flow_start_resolve" sourceRef="startClearingException" targetRef="resolve_clearing_exception"/>
+    <userTask id="resolve_clearing_exception"
+              name="Resolve Clearing Exception"
+              flowable:candidateGroups="operators,admins">
+      <documentation>Review unmatched or variance clearing records from batch ${batchId} (${clearingDate}) and approve manual match, force-clear, or dispute.</documentation>
+    </userTask>
+    <sequenceFlow id="flow_resolve_end" sourceRef="resolve_clearing_exception" targetRef="endClearingResolved"/>
+    <endEvent id="endClearingResolved" name="Clearing Exception Resolved"/>
+  </process>
+
+  <bpmndi:BPMNDiagram id="BPMNDiagram_clearingExceptionReview">
+    <bpmndi:BPMNPlane id="BPMNPlane_clearingExceptionReview" bpmnElement="clearingExceptionReview">
+      <bpmndi:BPMNShape id="Shape_startClearingException" bpmnElement="startClearingException">
+        <omgdc:Bounds x="100" y="122" width="36" height="36"/>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Shape_resolve_clearing_exception" bpmnElement="resolve_clearing_exception">
+        <omgdc:Bounds x="220" y="100" width="150" height="80"/>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Shape_endClearingResolved" bpmnElement="endClearingResolved">
+        <omgdc:Bounds x="454" y="122" width="36" height="36"/>
+      </bpmndi:BPMNShape>
+
+      <bpmndi:BPMNEdge id="Edge_flow_start_resolve" bpmnElement="flow_start_resolve">
+        <omgdi:waypoint x="136" y="140"/>
+        <omgdi:waypoint x="220" y="140"/>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Edge_flow_resolve_end" bpmnElement="flow_resolve_end">
+        <omgdi:waypoint x="370" y="140"/>
+        <omgdi:waypoint x="454" y="140"/>
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+
+</definitions>

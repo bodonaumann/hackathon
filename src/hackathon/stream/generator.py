@@ -64,6 +64,14 @@ _MONTH_INDEX: dict[str, int] = {abbr: i + 1 for i, abbr in enumerate(MONTH_ABBR)
 # Domain-structural stress transaction codes & MCCs (SPEC.md [MODEL-1] / [DATA-3]).
 STRESS_TXN_CODES: frozenset[str] = frozenset({"1010", "1040", "1060", "1090", "1140"})
 STRESS_MCCS: frozenset[str] = frozenset({"6011", "7995"})
+BRANCH_TO_CITY: dict[str, str] = {
+    "CHZH": "ZURICH",
+    "CHBS": "BASEL",
+    "CHBE": "BERN",
+    "CHGE": "GENEVA",
+    "CHSG": "ST. GALLEN",
+    "CHTI": "LUGANO",
+}
 _FULL_PAY_RATIO_FLOOR: float = 0.99  # Accounting boundary: >= 0.99 is full payment
 _NON_MERCHANT_CODES: frozenset[str] = frozenset({"1010", "1060", "1070", "1080", "1090", "1160"})
 _BENIGN_TRAVEL_MIN_GAP_MS: int = 8 * 3_600 * 1_000  # > 8h physical flight gap
@@ -347,6 +355,52 @@ class LiveEventGenerator:
         with self._lock:
             self._rate_per_sec = clamped
             return self._rate_per_sec
+
+    def seed_canonical_accounts(self, accounts: Sequence[Mapping[str, Any]]) -> int:
+        """Replace synthetic account roster with real accounts loaded from the 7-table schema."""
+        if not accounts:
+            return 0
+        with self._lock:
+            cfg = SCENARIOS[self._scenario]
+            pay_w: Mapping[str, float] = cfg["payment_weights"]  # type: ignore[assignment]
+            per_w: Mapping[str, float] = cfg["persona_weights"]  # type: ignore[assignment]
+            trj_w: Mapping[str, float] = cfg["trajectory_weights"]  # type: ignore[assignment]
+            pool_rng = random.Random(self._seed ^ 0xA5A5A5A5)
+            seeded: list[_LiveAccount] = []
+            for row in accounts:
+                acct_id = str(row.get("account_id", "")).strip()
+                if not acct_id:
+                    continue
+                pay = _weighted_choice(pool_rng, pay_w)
+                per = _weighted_choice(pool_rng, per_w)
+                trj = _weighted_choice(pool_rng, trj_w)
+                if per == "LOW_ACTIVITY_DORMANT" and trj == "SILENT_ATTRITION":
+                    trj = "STABLE"
+                limit_raw = float(row.get("credit_limit_chf") or 0.0)
+                credit_limit = limit_raw if limit_raw > 0.0 else 5000.0
+                fixed_pay = str(row.get("fixed_payment_code") or "FULL").strip().upper()
+                if fixed_pay not in {"FULL", "MINP"}:
+                    fixed_pay = "FULL"
+                branch = str(row.get("branch_code") or "").strip().upper()
+                home_city = BRANCH_TO_CITY.get(branch) or pool_rng.choice(SWISS_CITIES)
+                seeded.append(
+                    _LiveAccount(
+                        account_id=acct_id,
+                        credit_limit_chf=credit_limit,
+                        fixed_payment_code=fixed_pay,
+                        payment_class=pay,
+                        spend_persona=per,
+                        trajectory_class=trj,
+                        acct_amt_mult=pool_rng.uniform(0.75, 1.35),
+                        home_city=home_city,
+                    )
+                )
+            if not seeded:
+                return 0
+            self._pool = seeded
+            self._accounts_n = len(seeded)
+            self._pool_weights = self._compute_pool_weights()
+            return len(seeded)
 
     def switch_scenario(self, name: str) -> str:
         _validate_scenario(name)

@@ -23,7 +23,12 @@ import pytest
 import uvicorn
 
 from hackathon.contract import load_dataset
-from hackathon.contract.schema import TXN_ROLE_MAP, TXN_SEMANTIC_MAP
+from hackathon.contract.schema import (
+    EXPECTED_TABLES,
+    STATEMENT_MONEY_COLS,
+    TXN_ROLE_MAP,
+    TXN_SEMANTIC_MAP,
+)
 from hackathon.live_contracts import ALLOWED_FRAUD_SIGNATURES, TxnEvent
 from hackathon.model import CustomerClassifier
 from hackathon.server import LiveRuntime, ServerConfig, create_app
@@ -214,12 +219,19 @@ def test_nginx_conf_sse_proxy_security_and_header_inheritance() -> None:
     assert "proxy_http_version 1.1;" in api_loc
     assert "proxy_read_timeout 15s;" in api_loc
 
+    # Dedicated ForwardAuth subrequest location (unthrottled by ctrl_per_ip 1r/s)
+    assert "= /api/auth/pgadmin-sso" in locations, "Missing location = /api/auth/pgadmin-sso block"
+    sso_loc = locations["= /api/auth/pgadmin-sso"]
+    assert "limit_except GET HEAD" in sso_loc
+    assert "ctrl_per_ip" not in sso_loc
+    assert "proxy_pass http://api:8000;" in sso_loc
+
 
 def test_compose_hardening_isolation_and_zero_secrets() -> None:
     compose = (DOCKER_DIR / "docker-compose.dashboard.yml").read_text(encoding="utf-8")
     services = _extract_compose_services(compose)
-    assert {"db", "flowable", "api", "web"}.issubset(services.keys()), (
-        f"Expected db, flowable, api, web services; got {sorted(services.keys())}"
+    assert {"db", "flowable", "api", "web", "pgadmin"}.issubset(services.keys()), (
+        f"Expected db, flowable, api, web, pgadmin services; got {sorted(services.keys())}"
     )
 
     # Networks: docker_discovery (external) + hackathon_internal (internal: true)
@@ -229,9 +241,10 @@ def test_compose_hardening_isolation_and_zero_secrets() -> None:
     assert "hackathon_internal:" in networks_block
     assert "internal: true" in networks_block
 
-    # Volumes: hackathon_pgdata named volume
+    # Volumes: hackathon_pgdata + hackathon_pgadmin named volumes
     volumes_block = _extract_yaml_top_section(compose, "volumes")
     assert "hackathon_pgdata:" in volumes_block
+    assert "hackathon_pgadmin:" in volumes_block
 
     # Internal-only services: zero published ports, zero Traefik labels, hackathon_internal ONLY
     for svc_name in ("db", "flowable", "api"):
@@ -307,6 +320,52 @@ def test_compose_hardening_isolation_and_zero_secrets() -> None:
     assert set(_extract_service_networks(web_svc)) == {"docker_discovery", "hackathon_internal"}
     assert "traefik.http.services.hackathon.loadbalancer.responseforwarding.flushinterval=100ms" in web_svc
 
+    # pgadmin service specifics (Traefik TLS edge + internal DB access, preloaded server + pgpass, hardened)
+    pga_svc = services["pgadmin"]
+    assert "dpage/pgadmin4:9.20.0" in pga_svc
+    assert "ports:" not in pga_svc, "pgadmin must not publish host ports"
+    assert "no-new-privileges:true" in pga_svc
+    assert "cap_drop:" in pga_svc
+    assert "cap_add" not in pga_svc
+    assert "mem_limit:" in pga_svc
+    assert "pids_limit:" in pga_svc
+    assert "hackathon_pgadmin:/var/lib/pgadmin" in pga_svc
+    assert set(_extract_service_networks(pga_svc)) == {"docker_discovery", "hackathon_internal"}
+    assert "Host(`pgadmin-hackathon.naumann.cloud`)" in pga_svc
+    assert "traefik.http.routers.hackathon-pgadmin.middlewares=hackathon-pgadmin-sso" in pga_svc
+    assert (
+        "traefik.http.middlewares.hackathon-pgadmin-sso.forwardauth.address="
+        "http://hackathon-web-1:8080/api/auth/pgadmin-sso"
+    ) in pga_svc
+    assert (
+        "traefik.http.middlewares.hackathon-pgadmin-sso.forwardauth.authResponseHeaders="
+        "X-Forwarded-User,X-Pgadmin-Webserver-Secret"
+    ) in pga_svc
+    assert "traefik.http.services.hackathon-pgadmin.loadbalancer.server.port=8080" in pga_svc
+    assert "['webserver']" in pga_svc
+    assert "./pgadmin-bootstrap.py:/pgadmin-bootstrap.py:ro" in pga_svc
+    assert "/misc/ping" in pga_svc
+
+    bootstrap_path = DOCKER_DIR / "pgadmin-bootstrap.py"
+    assert bootstrap_path.is_file(), f"Missing {bootstrap_path}"
+    bootstrap_src = bootstrap_path.read_text(encoding="utf-8")
+    for token in (
+        "add-external-user",
+        "Hackathon PostgreSQL 17",
+        '"Group": "Servers"',
+        '"Host": "db"',
+        '"PassFile": "/.pgpass"',
+        "browser_tree_state",
+        "Browser/Layout",
+        "id-query-tool_",
+        "application_state",
+        "user_macros",
+        "user_preferences",
+        "01_operator_workbench.sql",
+        "02_schema_ddl_templates.sql",
+    ):
+        assert token in bootstrap_src, f"pgadmin-bootstrap.py missing {token!r}"
+
     # Zero hardcoded passwords or tokens in YAML
     secret_env_re = re.compile(
         r"^\s*(?:-\s*)?([A-Z0-9_]*(?:PASSWORD|TOKEN|SECRET)[A-Z0-9_]*)\s*[:=]\s*(.+?)\s*$"
@@ -322,6 +381,136 @@ def test_compose_hardening_isolation_and_zero_secrets() -> None:
         # Never embed a non-empty hardcoded default secret like :-changeme or :-test
         default_match = re.search(r":-(.+)\}$", val)
         assert default_match is None, f"Secret env {key} must not have a hardcoded default: {val!r}"
+
+
+def test_pgadmin_bootstrap_fresh_volume_passes_distro_log_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib.util
+    import sqlite3
+    import sys
+    import types
+
+    if "cryptography.fernet" not in sys.modules:
+        crypto_mod = types.ModuleType("cryptography")
+        fernet_mod = types.ModuleType("cryptography.fernet")
+
+        class _StubFernet:
+            def __init__(self, _key: bytes) -> None:
+                pass
+
+            def encrypt(self, payload: bytes) -> bytes:
+                return payload
+
+        fernet_mod.Fernet = _StubFernet  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "cryptography", crypto_mod)
+        monkeypatch.setitem(sys.modules, "cryptography.fernet", fernet_mod)
+
+    spec = importlib.util.spec_from_file_location(
+        "pgadmin_bootstrap_under_test", DOCKER_DIR / "pgadmin-bootstrap.py"
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    data_dir = tmp_path / "pgadmin_data"
+    tmp_dir = tmp_path / "tmp"
+    data_dir.mkdir()
+    tmp_dir.mkdir()
+
+    orig_path = mod.pathlib.Path
+
+    def _redirect_path(raw: str | Path) -> Path:
+        s = str(raw)
+        if s.startswith("/var/lib/pgadmin"):
+            suffix = s.removeprefix("/var/lib/pgadmin").lstrip("/")
+            return orig_path(data_dir / suffix) if suffix else orig_path(data_dir)
+        if s.startswith("/tmp/"):
+            return orig_path(tmp_dir / s.removeprefix("/tmp/"))
+        return orig_path(raw)
+
+    monkeypatch.setattr(mod.pathlib, "Path", _redirect_path)
+    monkeypatch.setattr(mod, "_query_postgres_oids", lambda *_a, **_kw: (16384, 2200))
+    monkeypatch.setenv("POSTGRES_PASSWORD", "test-pg-pass")
+    monkeypatch.setenv("INTERNAL_BPMN_TOKEN", "test-bpmn-token")
+    monkeypatch.setenv("PGADMIN_DEFAULT_EMAIL", "pgadmin-internal@naumann.cloud")
+    monkeypatch.delenv("PGADMIN_DEFAULT_PASSWORD", raising=False)
+    monkeypatch.delenv("CONFIG_DISTRO_FILE_PATH", raising=False)
+
+    recorded_runs: list[tuple[list[str], dict[str, str]]] = []
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> Any:
+        env = dict(kwargs.get("env") or {})
+        recorded_runs.append((list(cmd), env))
+        if cmd[1].endswith("run_pgadmin.py"):
+            with sqlite3.connect(str(data_dir / "pgadmin4.db")) as con:
+                con.executescript(
+                    """
+                    CREATE TABLE keys (name TEXT PRIMARY KEY, value TEXT);
+                    INSERT INTO keys VALUES ('SECRET_KEY', '0123456789abcdef0123456789abcdef');
+                    CREATE TABLE user (id INTEGER PRIMARY KEY, username TEXT, auth_source TEXT);
+                    CREATE TABLE servergroup (id INTEGER PRIMARY KEY, user_id INTEGER, name TEXT);
+                    CREATE TABLE server (
+                        id INTEGER PRIMARY KEY, user_id INTEGER, servergroup_id INTEGER,
+                        name TEXT, host TEXT, maintenance_db TEXT, username TEXT
+                    );
+                    CREATE TABLE module_preference (id INTEGER PRIMARY KEY, name TEXT);
+                    CREATE TABLE preference_category (id INTEGER PRIMARY KEY, mid INTEGER, name TEXT);
+                    CREATE TABLE preferences (id INTEGER PRIMARY KEY, cid INTEGER, name TEXT);
+                    CREATE TABLE user_preferences (pid INTEGER, uid INTEGER, value TEXT, PRIMARY KEY (pid, uid));
+                    CREATE TABLE user_macros (id INTEGER PRIMARY KEY, mid INTEGER, uid INTEGER, name TEXT, sql TEXT);
+                    CREATE TABLE setting (user_id INTEGER, setting TEXT, value TEXT);
+                    CREATE TABLE application_state (uid INTEGER, id INTEGER, connection_info TEXT, tool_data TEXT);
+                    """
+                )
+        elif len(cmd) >= 3 and cmd[2] == "add-external-user":
+            uname = cmd[3]
+            with sqlite3.connect(str(data_dir / "pgadmin4.db")) as con:
+                cur = con.execute(
+                    "INSERT INTO user (username, auth_source) VALUES (?, 'webserver')", (uname,)
+                )
+                con.execute(
+                    "INSERT INTO servergroup (user_id, name) VALUES (?, 'Servers')",
+                    (cur.lastrowid,),
+                )
+        elif len(cmd) >= 3 and cmd[2] == "load-servers":
+            uname = cmd[cmd.index("--user") + 1]
+            with sqlite3.connect(str(data_dir / "pgadmin4.db")) as con:
+                urow = con.execute("SELECT id FROM user WHERE username = ?", (uname,)).fetchone()
+                grow = con.execute(
+                    "SELECT id FROM servergroup WHERE user_id = ? AND name = 'Servers'", (urow[0],)
+                ).fetchone()
+                con.execute(
+                    "INSERT INTO server (user_id, servergroup_id, name, host, maintenance_db, username) "
+                    "VALUES (?, ?, 'Hackathon PostgreSQL 17', 'db', 'hackathon', 'hackathon')",
+                    (urow[0], grow[0]),
+                )
+        return types.SimpleNamespace(returncode=0)
+
+    execv_calls: list[tuple[str, list[str], dict[str, str]]] = []
+    monkeypatch.setattr(mod.subprocess, "run", _fake_run)
+    monkeypatch.setattr(
+        mod.os,
+        "execv",
+        lambda path, argv: execv_calls.append((path, list(argv), dict(os.environ))),
+    )
+
+    mod.main()
+
+    assert len(recorded_runs) == 5, f"Expected 1 run_pgadmin + 4 setup.py calls, got {len(recorded_runs)}"
+    for cmd, sub_env in recorded_runs:
+        distro_path = sub_env.get("CONFIG_DISTRO_FILE_PATH", "")
+        assert distro_path, f"Subprocess {cmd} missing CONFIG_DISTRO_FILE_PATH override"
+        distro_text = orig_path(distro_path).read_text(encoding="utf-8")
+        assert "LOG_FILE = '/dev/null'" in distro_text
+        assert "CHECK_EMAIL_DELIVERABILITY = False" in distro_text
+
+    assert len(execv_calls) == 1
+    assert execv_calls[0][0] == "/entrypoint.sh"
+    assert "CONFIG_DISTRO_FILE_PATH" not in execv_calls[0][2], (
+        "Must not leak CONFIG_DISTRO_FILE_PATH into /entrypoint.sh os.environ"
+    )
+
 
 
 def test_postgres_init_sql_and_dockerfile_api_hardening() -> None:
@@ -359,6 +548,209 @@ def test_postgres_init_sql_and_dockerfile_api_hardening() -> None:
         "idx_fraud_surge_ts",
     ):
         assert idx in schema_sql, f"Missing index {idx} in {schema_sql_path}"
+
+
+def _extract_sql_table_columns(schema_sql: str, table_name: str) -> dict[str, str]:
+    """Parse `CREATE TABLE IF NOT EXISTS <table> ( ... );` into ordered `{col: ddl_rest}`."""
+    m = re.search(
+        rf"CREATE TABLE IF NOT EXISTS {re.escape(table_name)}\s*\((.*?)\);",
+        schema_sql,
+        re.DOTALL,
+    )
+    assert m is not None, f"Missing CREATE TABLE IF NOT EXISTS {table_name} block"
+    cols: dict[str, str] = {}
+    for raw_line in m.group(1).splitlines():
+        line = re.sub(r"--.*$", "", raw_line).strip().rstrip(",")
+        if not line:
+            continue
+        first_tok = line.split()[0].upper()
+        if first_tok in {"PRIMARY", "FOREIGN", "UNIQUE", "CHECK", "CONSTRAINT"}:
+            continue
+        col_name, rest = line.split(None, 1)
+        cols[col_name] = rest
+    return cols
+
+
+def test_postgres_canonical_7_table_csv_schema_and_chf_views() -> None:
+    """02-hackathon-schema.sql must define all 7 canonical CSV tables, FKs, raw units, and CHF views."""
+    schema_sql = (DOCKER_DIR / "postgres-init" / "02-hackathon-schema.sql").read_text(
+        encoding="utf-8"
+    )
+
+    # 1. Exact column-name & order parity with EXPECTED_TABLES from the 7 CSVs
+    for csv_name, expected_cols in EXPECTED_TABLES.items():
+        tbl = csv_name.removesuffix(".csv")
+        cols = _extract_sql_table_columns(schema_sql, tbl)
+        assert tuple(cols.keys()) == expected_cols, (
+            f"Column mismatch for {tbl}: expected {expected_cols}, got {tuple(cols.keys())}"
+        )
+
+    # 2. Monetary units: raw Rappen BIGINT on accounts.current_balance_amt & statements, CHF NUMERIC elsewhere
+    accounts_cols = _extract_sql_table_columns(schema_sql, "accounts")
+    assert accounts_cols["current_balance_amt"].startswith("BIGINT")
+    for chf_col in ("credit_limit_amt", "cash_limit_amt", "highest_payment_amt"):
+        assert accounts_cols[chf_col].startswith("NUMERIC")
+
+    stmt_cols = _extract_sql_table_columns(schema_sql, "account_statements")
+    for rappen_col in STATEMENT_MONEY_COLS:
+        assert stmt_cols[rappen_col].startswith("BIGINT"), (
+            f"account_statements.{rappen_col} must be BIGINT Rappen, got {stmt_cols[rappen_col]}"
+        )
+
+    cards_cols = _extract_sql_table_columns(schema_sql, "cards")
+    for chf_col in (
+        "spending_limit_amt",
+        "cash_limit_amt",
+        "available_amt",
+        "transferable_credit_amt",
+    ):
+        assert cards_cols[chf_col].startswith("NUMERIC")
+
+    txn_cols = _extract_sql_table_columns(schema_sql, "cleared_transactions")
+    for chf_col in ("txn_amount", "posting_amount", "markup_amt"):
+        assert txn_cols[chf_col].startswith("NUMERIC")
+
+    # 3. Leading-zero-bearing identifiers & codes must stay TEXT (never INT/BIGINT)
+    assert accounts_cols["account_type_code"].startswith("TEXT")
+    assert stmt_cols["currency_code"].startswith("TEXT")
+    for text_code in (
+        "transaction_id",
+        "txn_type_code",
+        "txn_currency",
+        "posting_currency",
+        "mcc",
+        "authorization_code",
+        "merchant_id",
+    ):
+        assert txn_cols[text_code].startswith("TEXT"), (
+            f"cleared_transactions.{text_code} must be TEXT, got {txn_cols[text_code]}"
+        )
+
+    # 4. Referential integrity FKs across the 7 CSV tables
+    assert "REFERENCES customers (customer_id)" in accounts_cols["customer_id"]
+    assert "REFERENCES accounts (account_id)" in cards_cols["account_id"]
+    assert "REFERENCES customers (customer_id)" in cards_cols["customer_id"]
+    assert "UNIQUE" in cards_cols["card_number_hash"]
+    assert "REFERENCES accounts (account_id)" in stmt_cols["account_id"]
+    assert "REFERENCES accounts (account_id)" in txn_cols["account_id"]
+    assert "REFERENCES txn_type_codes (txn_type_code)" in txn_cols["txn_type_code"]
+    assert "REFERENCES cards (card_number_hash)" in txn_cols["card_number_hash"]
+    assert "REFERENCES merchant_categories (mcc)" in txn_cols["mcc"]
+
+    # 5. CHF-normalized views over Rappen tables
+    assert "CREATE OR REPLACE VIEW accounts_chf AS" in schema_sql
+    assert "current_balance_chf" in schema_sql
+    assert "CREATE OR REPLACE VIEW account_statements_chf AS" in schema_sql
+    for col in (
+        "opening_balance_chf",
+        "total_debits_chf",
+        "total_credits_chf",
+        "closing_balance_chf",
+        "closing_min_payment_chf",
+        "credit_limit_chf",
+        "statement_math_ok",
+    ):
+        assert col in schema_sql, f"Missing view column {col} in 02-hackathon-schema.sql"
+
+    # 6. Tokenized wallet_id migration on cleared_transactions (Issue #24)
+    assert "ALTER TABLE cleared_transactions ADD COLUMN IF NOT EXISTS wallet_id TEXT" in schema_sql
+    assert "chk_cleared_transactions_wallet_id_hex16" in schema_sql
+    assert "idx_cleared_txns_wallet_id" in schema_sql
+
+
+def test_postgres_canonical_7_table_schema_live_load(tmp_path: Path) -> None:
+    """When DATABASE_URL is set, apply 02-hackathon-schema.sql idempotently and load 7 synth CSVs."""
+    if not DATABASE_URL:
+        pytest.skip("DATABASE_URL not set; skipping live PG17 7-table schema round-trip")
+
+    schema_sql = (DOCKER_DIR / "postgres-init" / "02-hackathon-schema.sql").read_text(
+        encoding="utf-8"
+    )
+    out_dir = tmp_path / "synth_pg_schema"
+    generate_dataset(
+        customers_n=12,
+        months=3,
+        end_ym="2026-11",
+        seed=77,
+        out_dir=out_dir,
+        scenario="baseline",
+    )
+
+    temp_schema = f"test_csv_schema_{uuid.uuid4().hex[:10]}"
+    load_order = (
+        "merchant_categories",
+        "txn_type_codes",
+        "customers",
+        "accounts",
+        "cards",
+        "account_statements",
+        "cleared_transactions",
+    )
+    with psycopg.connect(DATABASE_URL, autocommit=False) as conn:
+        try:
+            with conn.cursor() as cur:
+                cur.execute(f"CREATE SCHEMA {temp_schema}")
+                cur.execute(f"SET LOCAL search_path TO {temp_schema}")
+                # Execute DDL twice to guarantee idempotency
+                cur.execute(schema_sql)
+                cur.execute(schema_sql)
+
+                expected_counts: dict[str, int] = {}
+                for tbl in load_order:
+                    csv_path = out_dir / f"{tbl}.csv"
+                    with csv_path.open("r", encoding="utf-8-sig", newline="") as fh:
+                        reader = csv.DictReader(fh)
+                        cols = list(reader.fieldnames or [])
+                        rows = list(reader)
+                    expected_counts[tbl] = len(rows)
+                    placeholders = ", ".join(["%s"] * len(cols))
+                    col_list = ", ".join(cols)
+                    sql = f"INSERT INTO {tbl} ({col_list}) VALUES ({placeholders})"
+                    converted: list[tuple[Any, ...]] = []
+                    for r in rows:
+                        vals: list[Any] = []
+                        for c in cols:
+                            v = r[c]
+                            if v == "":
+                                vals.append(None)
+                            elif c == "txn_time":
+                                vals.append(v.replace(".", ":"))
+                            elif c in ("birth_date", "holder_birth_date"):
+                                # Guard 2-digit birth year century (e.g. '83' -> 1983, '04' -> 2004)
+                                dd, mon, yy = v.split("-")
+                                yyyy = f"19{yy}" if int(yy) > 26 else f"20{yy}"
+                                vals.append(f"{dd}-{mon}-{yyyy}")
+                            else:
+                                vals.append(v)
+                        converted.append(tuple(vals))
+                    if converted:
+                        cur.executemany(sql, converted)
+
+                for tbl, exp_n in expected_counts.items():
+                    cur.execute(f"SELECT COUNT(*) FROM {tbl}")
+                    got_n = cur.fetchone()[0]
+                    assert got_n == exp_n, f"{tbl}: expected {exp_n}, got {got_n}"
+
+                # Verify CHF views and double-entry statement math
+                cur.execute(
+                    "SELECT COUNT(*), SUM(CASE WHEN statement_math_ok THEN 1 ELSE 0 END) "
+                    "FROM account_statements_chf"
+                )
+                total_s, ok_s = cur.fetchone()
+                assert total_s == expected_counts["account_statements"]
+                assert ok_s == total_s
+
+                cur.execute(
+                    "SELECT COUNT(*) FROM accounts_chf "
+                    "WHERE current_balance_chf = ROUND(current_balance_amt / 100.0, 2)"
+                )
+                assert cur.fetchone()[0] == expected_counts["accounts"]
+            conn.rollback()
+        finally:
+            conn.rollback()
+            with conn.cursor() as cur:
+                cur.execute(f"DROP SCHEMA IF EXISTS {temp_schema} CASCADE")
+            conn.commit()
 
     dockerfile_path = DOCKER_DIR / "Dockerfile.api"
     assert dockerfile_path.is_file(), f"Missing {dockerfile_path}"
@@ -1720,12 +2112,22 @@ def test_e2e_real_flowable_and_postgres_fraud_surge_escalation() -> None:
                 f"Expected real Flowable processInstanceId, got fallback run_id={run_id!r}"
             )
 
-            # Verify real Flowable 7.1.0 historic trace took flow_alert -> triage_alerts -> endAlert
-            # Poll boundedly so Flowable finishes endAlert & commits its PG CommandContext txn
-            # before trace assertions and server/schema teardown.
+            # Verify real Flowable 7.1.0 historic trace took flow_alert -> triage_alerts ->
+            # review_triaged_alerts (human userTask), then claim/complete it and verify endAlert.
             async with FlowableClient(
                 FLOWABLE_URL, username=flowable_user, password=flowable_pass
             ) as flw:
+                await _wait_for_flowable_trace(
+                    flw, run_id, "review_triaged_alerts", timeout_s=10.0, poll_s=0.1
+                )
+                open_tasks = await flw.list_tasks(size=50)
+                matching_tasks = [t for t in open_tasks if t["process_instance_id"] == run_id]
+                assert matching_tasks, f"Expected review_triaged_alerts userTask for {run_id}"
+                tid = matching_tasks[0]["id"]
+                await flw.claim_task(tid, "operator")
+                await flw.complete_task(
+                    tid, variables={"resolutionDecision": "APPROVED", "resolvedBy": "operator"}
+                )
                 trace = await _wait_for_flowable_trace(
                     flw, run_id, "endAlert", timeout_s=10.0, poll_s=0.1
                 )
@@ -1737,6 +2139,7 @@ def test_e2e_real_flowable_and_postgres_fraud_surge_escalation() -> None:
                     "reclassify_portfolio",
                     "alert_or_drift_gate",
                     "triage_alerts",
+                    "review_triaged_alerts",
                     "endAlert",
                 ):
                     assert expected_id in activity_ids, (

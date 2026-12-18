@@ -6,6 +6,7 @@ import asyncio
 import json
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -912,6 +913,8 @@ def test_server_config_from_env() -> None:
             "DEMO_BACKFILL_ACCOUNTS": "50",
             "MONITOR_INTERVAL_S": "45",
             "RETENTION_INTERVAL_S": "1800",
+            "INSPECTOR_PUBLIC_URL": "https://pi-hackathon.naumann.cloud",
+            "PGADMIN_PUBLIC_URL": "https://pgadmin-hackathon.naumann.cloud",
         }
     )
     assert cfg.database_url == "postgresql://u:p@localhost:5432/db"
@@ -929,6 +932,8 @@ def test_server_config_from_env() -> None:
     assert cfg.demo_backfill_accounts == 50
     assert cfg.monitor_interval_s == 45.0
     assert cfg.retention_interval_s == 1800.0
+    assert cfg.inspector_public_url == "https://pi-hackathon.naumann.cloud"
+    assert cfg.pgadmin_public_url == "https://pgadmin-hackathon.naumann.cloud"
 
 
 # ---------------------------------------------------------------------------
@@ -1913,6 +1918,593 @@ def test_control_fraud_wave_stop_auth_validation_and_immediate_normal_reset() ->
                 assert seen_normal_sse, "Expected fraud_surge NORMAL SSE event after stop"
 
     asyncio.run(_run())
+
+
+def test_canonical_7_table_import_seeds_live_generator_and_dataset_summary(tmp_path: Any) -> None:
+    """Loading 7 CSVs into store must seed LiveEventGenerator with real canonical account_ids and power /api/dataset/summary."""
+    from hackathon.synth.generate import generate_dataset
+
+    data_dir = tmp_path / "canonical_seed"
+    generate_dataset(
+        customers_n=10,
+        months=2,
+        end_ym="2026-11",
+        seed=42,
+        out_dir=data_dir,
+        scenario="baseline",
+    )
+
+    store = InMemoryEventStore()
+    store.init_schema()
+    counts_first = store.import_dataset_zip(data_dir)
+    counts_second = store.import_dataset_zip(data_dir)
+    assert counts_first == counts_second
+    assert counts_first["accounts"] == 10
+    assert counts_first["customers"] >= 10
+    assert counts_first["account_statements"] == 20
+    assert counts_first["cleared_transactions"] > 0
+    assert counts_first["merchant_categories"] > 0
+    assert counts_first["txn_type_codes"] > 0
+
+    canonical_accts = store.fetch_canonical_accounts(limit=50)
+    assert len(canonical_accts) == 10
+    canonical_ids = {a["account_id"] for a in canonical_accts}
+
+    async def _run() -> None:
+        rt = LiveRuntime(config=_make_config(), store=store)
+        app = create_app(rt)
+        async with app.router.lifespan_context(app):
+            batch = rt.generator.next_batch(count=15, now_ms=BASE_TS_MS)
+            assert batch
+            assert all(ev.account_id in canonical_ids for ev in batch), (
+                f"Expected live events to use canonical account_ids, got {[e.account_id for e in batch[:3]]}"
+            )
+
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                health = (await client.get("/api/health")).json()
+                assert health["canonical_accounts"] == 10
+
+                summary_resp = await client.get("/api/dataset/summary")
+                assert summary_resp.status_code == 200
+                summary = summary_resp.json()
+                assert summary["loaded"] is True
+                assert summary["counts"]["accounts"] == 10
+                assert summary["counts"]["account_statements"] == 20
+                assert summary["statements_chf"]["statement_math_ok_rate"] == 1.0
+                assert summary["accounts_chf"]["avg_credit_limit_chf"] > 0.0
+
+    asyncio.run(_run())
+
+
+def test_auth_profiles_speedup_clearing_tasks_and_inspector_flow() -> None:
+    """End-to-end check: login via ladder RBAC, user profile CRUD, speedup, auth->clearing match, Flowable tasks & inspector."""
+    store = InMemoryEventStore()
+    store.init_schema()
+    cfg = _make_config(
+        dev_users_password="demo-pass-123",
+        session_secret="test-session-secret-xyz",
+    )
+
+    async def _run() -> None:
+        rt = LiveRuntime(config=cfg, store=store)
+        app = create_app(rt)
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+
+            # 0. Anonymous caller can read MCC reference data, but is denied (401) on Tasks, Process Inspector, and Clearing status
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as anon:
+                mcc_ref = await anon.get("/api/reference/mccs")
+                assert mcc_ref.status_code == 200
+                ref_body = mcc_ref.json()
+                assert ref_body["mccs"]["5411"] == "Grocery stores, supermarkets"
+                assert ref_body["mccs"]["5814"] == "Fast food"
+                assert ref_body["mccs"]["4511"] == "Airlines"
+                assert ref_body["groups"]["10"] == "Groceries"
+                assert (await anon.get("/api/tasks")).status_code == 401
+                assert (await anon.get("/api/inspector/overview")).status_code == 401
+                assert (await anon.get("/api/clearing/status")).status_code == 401
+
+            # 1. Viewer login: can view/edit own profile, blocked (403) from presenter speedup & tasks
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as viewer:
+                bad = await viewer.post(
+                    "/api/auth/login", json={"username": "viewer", "password": "wrong"}
+                )
+                assert bad.status_code == 401
+
+                ok = await viewer.post(
+                    "/api/auth/login", json={"username": "viewer", "password": "demo-pass-123"}
+                )
+                assert ok.status_code == 200
+                assert ok.json()["user"]["role"] == "VIEWER"
+                assert ok.json()["user"]["can_present"] is False
+
+                me = (await viewer.get("/api/auth/me")).json()
+                assert me["authenticated"] is True
+                assert me["user"]["username"] == "viewer"
+
+                upd = await viewer.put(
+                    "/api/profile",
+                    json={
+                        "display_name": "Viewer One",
+                        "email": "viewer@bank.ch",
+                        "theme": "light",
+                        "default_speedup": 60,
+                        "notes": "Read-only observer",
+                    },
+                )
+                assert upd.status_code == 200
+                assert upd.json()["profile"]["display_name"] == "Viewer One"
+                assert upd.json()["profile"]["theme"] == "light"
+
+                denied_sp = await viewer.post("/api/sim/speedup", json={"speedup": 3600})
+                assert denied_sp.status_code == 403
+
+            # 2. Operator (presenter) login: unlocks speedup, authorized -> daily clearing + exception task, task claim/complete, inspector
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as op:
+                login = await op.post(
+                    "/api/auth/login", json={"username": "operator", "password": "demo-pass-123"}
+                )
+                assert login.status_code == 200
+                assert login.json()["user"]["can_present"] is True
+
+                # Ingest 3 live transactions -> enter authorized_transactions as PENDING
+                events = [_make_event(i, amount_chf=50.0 + i * 10.0) for i in range(1, 4)]
+                ing = rt.ingest_events(events, broadcast=True)
+                assert ing.accepted == 3
+
+                clr_before = (await op.get("/api/clearing/status")).json()
+                assert clr_before["pending_count"] == 3
+                assert clr_before["matched_count"] == 0
+
+                # Set simulation speedup
+                bad_sp = await op.post("/api/sim/speedup", json={"speedup": 999})
+                assert bad_sp.status_code == 400
+                good_sp = await op.post("/api/sim/speedup", json={"speedup": 14400})
+                assert good_sp.status_code == 200
+                assert good_sp.json()["speedup"] == 14400
+
+                # Run daily clearing with 1 injected exception -> 2 matched to cleared_transactions, 1 exception spawns Flowable task
+                clr_run = await op.post("/api/clearing/run", json={"inject_exception": True})
+                assert clr_run.status_code == 200
+                batch = clr_run.json()["batch"]
+                assert batch["total_records"] == 3
+                assert batch["matched_count"] == 2
+                assert batch["unmatched_count"] == 1
+                assert batch["status"] == "PARTIAL_EXCEPTIONS"
+
+                clr_after = (await op.get("/api/clearing/status")).json()
+                assert clr_after["pending_count"] == 0
+                assert clr_after["matched_count"] == 2
+                assert clr_after["unmatched_count"] == 1
+                assert clr_after["cleared_total_count"] == 2
+
+                # Open Flowable clearing exception task appears in /api/tasks with exception record details -> claim -> complete
+                tasks_resp = (await op.get("/api/tasks")).json()
+                assert tasks_resp["count"] == 1
+                first_task = tasks_resp["tasks"][0]
+                tid = first_task["id"]
+                assert first_task["task_definition_key"] == "resolve_clearing_exception"
+                assert "apiBaseUrl" not in first_task["variables"]
+                assert first_task["variables"]["exceptionAccountId"]
+                assert len(first_task["variables"]["exceptionRecords"]) == 1
+                assert batch["file_name"].endswith("_0001.csv")
+
+                # Second clearing run same day increments filename to _0002.csv and reconciles exact cleared delta
+                rt.ingest_events([_make_event(99, amount_chf=42.5)], broadcast=True)
+                clr_run2 = await op.post("/api/clearing/run", json={"inject_exception": False})
+                assert clr_run2.status_code == 200
+                batch2 = clr_run2.json()["batch"]
+                assert batch2["file_name"].endswith("_0002.csv")
+                assert batch2["matched_count"] == 1
+                assert (await op.get("/api/clearing/status")).json()["cleared_total_count"] == 3
+
+                claim = await op.post(f"/api/tasks/{tid}/claim", json={})
+                assert claim.status_code == 200
+                assert claim.json()["assignee"] == "operator"
+
+                comp = await op.post(
+                    f"/api/tasks/{tid}/complete",
+                    json={"decision": "APPROVED", "comment": "FX tip variance confirmed"},
+                )
+                assert comp.status_code == 200
+                assert (await op.get("/api/tasks")).json()["count"] == 0
+
+                # Process Inspector overview + BPMN-DI diagram endpoint work cleanly
+                insp = await op.get("/api/inspector/overview")
+                assert insp.status_code == 200
+                assert "engines" in insp.json()
+                assert "instances" in insp.json()
+
+                diag_pm = await op.get(
+                    "/api/inspector/instances/hackathon-flowable/inst-1/diagram?process_key=portfolioMonitor"
+                )
+                assert diag_pm.status_code == 200
+                assert "BPMNDiagram_portfolioMonitor" in diag_pm.json()["xml"]
+
+                diag_clr = await op.get(
+                    "/api/inspector/instances/hackathon-flowable/inst-2/diagram?process_key=clearingExceptionReview"
+                )
+                assert diag_clr.status_code == 200
+                assert "BPMNDiagram_clearingExceptionReview" in diag_clr.json()["xml"]
+
+                # Logout clears session cookie
+                out = await op.post("/api/auth/logout")
+                assert out.status_code == 200
+                assert (await op.get("/api/auth/me")).json()["authenticated"] is False
+
+                # Anonymous diagram fetch rejected with 401
+                anon_diag = await op.get(
+                    "/api/inspector/instances/hackathon-flowable/inst-1/diagram"
+                )
+                assert anon_diag.status_code == 401
+
+    asyncio.run(_run())
+
+
+def test_process_inspector_sso_cookie_forwarding_and_logout() -> None:
+    import time as _time
+
+    from hackathon.server.auth import AuthUser, shared_cookie_domain
+
+    assert shared_cookie_domain("hackathon.naumann.cloud", "pi-hackathon.naumann.cloud") == "naumann.cloud"
+    assert shared_cookie_domain("hackathon.naumann.cloud:443", "pi-hackathon.naumann.cloud") == "naumann.cloud"
+    assert shared_cookie_domain("localhost", "pi-hackathon.naumann.cloud") is None
+    assert shared_cookie_domain("127.0.0.1", "127.0.0.1") is None
+    assert shared_cookie_domain("a.example.com", "b.other.com") is None
+
+    logged_out: list[str] = []
+
+    async def _run() -> None:
+        cfg = ServerConfig(
+            ingest_token="tok-in",
+            admin_token="tok-ad",
+            internal_bpmn_token="tok-bp",
+            inspector_public_url="https://pi-hackathon.naumann.cloud",
+            pgadmin_public_url="https://pgadmin-hackathon.naumann.cloud",
+            dev_users_password="demo-password",
+            session_secret="test-secret-sso",
+        )
+        async with _running_client(config=cfg) as (client, rt):
+            health_res = await client.get("/api/health")
+            assert health_res.status_code == 200
+            health_json = health_res.json()
+            assert health_json["inspector_public_url"] == "https://pi-hackathon.naumann.cloud"
+            assert health_json["pgadmin_public_url"] == "https://pgadmin-hackathon.naumann.cloud"
+            async def _fake_auth(username: str, password: str) -> tuple[AuthUser | None, str]:
+                if username in {"operator", "presenter"} and password == "demo-password":
+                    return (
+                        AuthUser(
+                            username="operator",
+                            role="OPERATOR",
+                            groups=("viewers", "responders", "operators"),
+                            source="process-inspector",
+                            exp_ts=int(_time.time()) + 3600,
+                        ),
+                        "SPRING-JSESSION-ABC123",
+                    )
+                return None, ""
+
+            async def _fake_logout(jsid: str) -> None:
+                logged_out.append(jsid)
+
+            rt.auth.authenticate_with_session = _fake_auth  # type: ignore[method-assign]
+            rt.auth.logout_inspector_session = _fake_logout  # type: ignore[method-assign]
+
+            res = await client.post(
+                "/api/auth/login",
+                json={"username": "operator", "password": "demo-password"},
+                headers={"Host": "hackathon.naumann.cloud", "X-Forwarded-Proto": "https"},
+            )
+            assert res.status_code == 200
+            set_cookies = res.headers.get_list("set-cookie")
+            jsid_headers = [h for h in set_cookies if h.startswith("JSESSIONID=")]
+            assert len(jsid_headers) == 1
+            assert "SPRING-JSESSION-ABC123" in jsid_headers[0]
+            assert "Domain=naumann.cloud" in jsid_headers[0]
+            assert "HttpOnly" in jsid_headers[0]
+            assert "Secure" in jsid_headers[0]
+
+            out = await client.post(
+                "/api/auth/logout",
+                cookies={"JSESSIONID": "SPRING-JSESSION-ABC123"},
+                headers={"Host": "hackathon.naumann.cloud", "X-Forwarded-Proto": "https"},
+            )
+            assert out.status_code == 200
+            assert logged_out == ["SPRING-JSESSION-ABC123"]
+            del_headers = [h for h in out.headers.get_list("set-cookie") if h.startswith("JSESSIONID=")]
+            assert any("Domain=naumann.cloud" in h and "Max-Age=0" in h for h in del_headers)
+
+    asyncio.run(_run())
+
+
+def test_pgadmin_sso_forwardauth_rbac_cookie_backfill_and_logout() -> None:
+    from http.cookies import SimpleCookie
+
+    from hackathon.server.auth import (
+        PGADMIN_SESSION_COOKIE_NAME,
+        PGADMIN_SSO_COOKIE_NAME,
+        SESSION_COOKIE_NAME,
+        derive_pgadmin_webserver_secret,
+    )
+
+    async def _run() -> None:
+        cfg = ServerConfig(
+            ingest_token="tok-in",
+            admin_token="tok-ad",
+            internal_bpmn_token="tok-bp-sso",
+            inspector_public_url="https://pi-hackathon.naumann.cloud",
+            pgadmin_public_url="https://pgadmin-hackathon.naumann.cloud",
+            dev_users_password="demo-password",
+            session_secret="test-secret-pgadmin-sso",
+        )
+        expected_ws_secret = derive_pgadmin_webserver_secret("tok-bp-sso")
+        assert len(expected_ws_secret) == 64
+
+        async with _running_client(config=cfg) as (client, _rt):
+            # 1. Anonymous browser navigation -> 302 redirect back to dashboard #live
+            anon_html = await client.get(
+                "/api/auth/pgadmin-sso",
+                headers={
+                    "Host": "pgadmin-hackathon.naumann.cloud",
+                    "X-Forwarded-Proto": "https",
+                    "X-Forwarded-Host": "pgadmin-hackathon.naumann.cloud",
+                    "Accept": "text/html,application/xhtml+xml",
+                },
+            )
+            assert anon_html.status_code == 302
+            assert anon_html.headers["location"] == "https://hackathon.naumann.cloud/#live"
+            assert "x-forwarded-user" not in anon_html.headers
+            assert "x-pgadmin-webserver-secret" not in anon_html.headers
+
+            # Anonymous XHR/JSON request -> 401
+            anon_json = await client.get(
+                "/api/auth/pgadmin-sso",
+                headers={
+                    "Host": "pgadmin-hackathon.naumann.cloud",
+                    "Accept": "application/json",
+                },
+            )
+            assert anon_json.status_code == 401
+
+            # 2. Viewer / Responder login -> 403 Forbidden on pgAdmin SSO
+            for low_role_user in ("viewer", "responder"):
+                low_login = await client.post(
+                    "/api/auth/login",
+                    json={"username": low_role_user, "password": "demo-password"},
+                    headers={"Host": "hackathon.naumann.cloud", "X-Forwarded-Proto": "https"},
+                )
+                assert low_login.status_code == 200
+                jar = SimpleCookie()
+                for raw in low_login.headers.get_list("set-cookie"):
+                    jar.load(raw)
+                assert PGADMIN_SSO_COOKIE_NAME in jar
+                low_sso = await client.get(
+                    "/api/auth/pgadmin-sso",
+                    headers={
+                        "Host": "pgadmin-hackathon.naumann.cloud",
+                        "X-Forwarded-Proto": "https",
+                        "Cookie": f"{PGADMIN_SSO_COOKIE_NAME}={jar[PGADMIN_SSO_COOKIE_NAME].value}",
+                    },
+                )
+                assert low_sso.status_code == 403
+                assert "x-forwarded-user" not in low_sso.headers
+                assert "x-pgadmin-webserver-secret" not in low_sso.headers
+
+            # 3. Operator login -> issues hackathon_sso on Domain=naumann.cloud & grants 200 with headers
+            op_login = await client.post(
+                "/api/auth/login",
+                json={"username": "operator", "password": "demo-password"},
+                headers={"Host": "hackathon.naumann.cloud", "X-Forwarded-Proto": "https"},
+            )
+            assert op_login.status_code == 200
+            op_set_cookies = op_login.headers.get_list("set-cookie")
+            sso_headers = [h for h in op_set_cookies if h.startswith(f"{PGADMIN_SSO_COOKIE_NAME}=")]
+            assert len(sso_headers) == 1
+            assert "Domain=naumann.cloud" in sso_headers[0]
+            assert "HttpOnly" in sso_headers[0]
+            assert "Secure" in sso_headers[0]
+
+            op_jar = SimpleCookie()
+            for raw in op_set_cookies:
+                op_jar.load(raw)
+            sso_tok = op_jar[PGADMIN_SSO_COOKIE_NAME].value
+            sess_tok = op_jar[SESSION_COOKIE_NAME].value
+
+            op_sso = await client.get(
+                "/api/auth/pgadmin-sso",
+                headers={
+                    "Host": "pgadmin-hackathon.naumann.cloud",
+                    "X-Forwarded-Proto": "https",
+                    "Cookie": f"{PGADMIN_SSO_COOKIE_NAME}={sso_tok}",
+                },
+            )
+            assert op_sso.status_code == 200
+            assert op_sso.headers["x-forwarded-user"] == "operator@naumann.cloud"
+            assert op_sso.headers["x-pgadmin-webserver-secret"] == expected_ws_secret
+
+            # 4. Existing dashboard session without hackathon_sso gets backfilled on GET /api/auth/me
+            me_res = await client.get(
+                "/api/auth/me",
+                headers={
+                    "Host": "hackathon.naumann.cloud",
+                    "X-Forwarded-Proto": "https",
+                    "Cookie": f"{SESSION_COOKIE_NAME}={sess_tok}",
+                },
+            )
+            assert me_res.status_code == 200
+            me_sso_headers = [
+                h for h in me_res.headers.get_list("set-cookie") if h.startswith(f"{PGADMIN_SSO_COOKIE_NAME}=")
+            ]
+            assert len(me_sso_headers) == 1
+            assert "Domain=naumann.cloud" in me_sso_headers[0]
+
+            # 5. Admin login -> maps to admin@naumann.cloud
+            adm_login = await client.post(
+                "/api/auth/login",
+                json={"username": "admin", "password": "demo-password"},
+                headers={"Host": "hackathon.naumann.cloud", "X-Forwarded-Proto": "https"},
+            )
+            assert adm_login.status_code == 200
+            adm_jar = SimpleCookie()
+            for raw in adm_login.headers.get_list("set-cookie"):
+                adm_jar.load(raw)
+            adm_sso = await client.get(
+                "/api/auth/pgadmin-sso",
+                headers={
+                    "Host": "pgadmin-hackathon.naumann.cloud",
+                    "X-Forwarded-Proto": "https",
+                    "Cookie": f"{PGADMIN_SSO_COOKIE_NAME}={adm_jar[PGADMIN_SSO_COOKIE_NAME].value}",
+                },
+            )
+            assert adm_sso.status_code == 200
+            assert adm_sso.headers["x-forwarded-user"] == "admin@naumann.cloud"
+            assert adm_sso.headers["x-pgadmin-webserver-secret"] == expected_ws_secret
+
+            # 6. Dashboard logout clears both hackathon_sso and pga4_session on Domain=naumann.cloud
+            out = await client.post(
+                "/api/auth/logout",
+                headers={"Host": "hackathon.naumann.cloud", "X-Forwarded-Proto": "https"},
+            )
+            assert out.status_code == 200
+            out_cookies = out.headers.get_list("set-cookie")
+            for cname in (PGADMIN_SSO_COOKIE_NAME, PGADMIN_SESSION_COOKIE_NAME):
+                matched = [h for h in out_cookies if h.startswith(f"{cname}=")]
+                assert any("Domain=naumann.cloud" in h and "Max-Age=0" in h for h in matched), (
+                    f"Expected {cname} deletion on Domain=naumann.cloud, got {out_cookies}"
+                )
+
+    asyncio.run(_run())
+
+
+def test_customer_db_endpoints_zero_orphans_snapshot_parity_and_ui_wiring(
+    tmp_path: Path,
+) -> None:
+    """Issue #19: /api/customers*, /api/accounts/{id}/customer, /api/ingest/customers & UI segment-to-customer drill-down."""
+    from hackathon.contract.loader import load_dataset
+    from hackathon.model.classifier import CustomerClassifier
+    from hackathon.report.dashboard import render_dashboard_html
+    from hackathon.synth.generate import generate_dataset
+
+    async def _run() -> None:
+        cfg = ServerConfig(
+            ingest_token="cust-ingest-secret",
+            admin_token="cust-admin-secret",
+            internal_bpmn_token="cust-bpmn-secret",
+            demo_generator_enabled=True,
+            demo_rate_per_sec=20.0,
+            demo_backfill_months=3,
+            demo_backfill_accounts=16,
+            scorer_debounce_s=0.0,
+            seed=2026,
+        )
+        rt = LiveRuntime(config=cfg)
+        app = create_app(rt)
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://testserver"
+            ) as client:
+                # Wait briefly for demo backfill + initial refit
+                for _ in range(40):
+                    snap_res = await client.get("/api/snapshot")
+                    assert snap_res.status_code == 200
+                    if snap_res.json().get("snapshot") is not None:
+                        break
+                    await asyncio.sleep(0.05)
+
+                snap_payload = (await client.get("/api/snapshot")).json()
+                snap = snap_payload["snapshot"]
+                assert snap is not None
+                seg_counts = snap["segment_counts"]
+                non_empty_segs = [s for s, cnt in seg_counts.items() if int(cnt) > 0]
+                assert len(non_empty_segs) >= 2
+
+                # Every non-empty segment in /api/snapshot must resolve to >=1 individual customer in /api/customers
+                for seg in non_empty_segs:
+                    cres = await client.get("/api/customers", params={"segment": seg, "limit": 50})
+                    assert cres.status_code == 200
+                    cdata = cres.json()
+                    assert cdata["total"] >= 1, f"Non-empty snapshot segment {seg} returned 0 customers"
+                    cid0 = cdata["customers"][0]["customer_id"]
+                    dres = await client.get(f"/api/customers/{cid0}")
+                    assert dres.status_code == 200
+                    assert dres.json()["customer"]["customer_id"] == cid0
+
+                # Every account_id in store events / live states must resolve via /api/accounts/{id}/customer (0 orphans)
+                states = rt.store.list_account_states(limit=500)
+                assert len(states) >= 16
+                for st in states:
+                    aid = st["account_id"]
+                    ares = await client.get(f"/api/accounts/{aid}/customer")
+                    assert ares.status_code == 200, f"Orphan account_id {aid} failed to resolve customer"
+                    assert ares.json()["focus_account_id"] == aid
+
+                # Fail-closed POST /api/ingest/customers + idempotent upsert
+                no_tok = await client.post("/api/ingest/customers", json={"customers": []})
+                assert no_tok.status_code == 401
+                bad_tok = await client.post(
+                    "/api/ingest/customers",
+                    headers={"X-Ingest-Token": "wrong"},
+                    json={"customers": []},
+                )
+                assert bad_tok.status_code == 403
+                ok_ing = await client.post(
+                    "/api/ingest/customers",
+                    headers={"X-Ingest-Token": "cust-ingest-secret"},
+                    json={
+                        "customers": [
+                            {
+                                "customer_id": "CUST-ING-77",
+                                "first_name": "Sophie",
+                                "family_name": "Brunner",
+                                "branch_code": "CHGE",
+                                "language_code": "FREN",
+                                "city": "Geneva",
+                                "email": "sophie.brunner@example.ch",
+                            }
+                        ],
+                        "accounts": [
+                            {
+                                "account_id": "ACC-ING-77",
+                                "customer_id": "CUST-ING-77",
+                                "credit_limit_chf": 15000.0,
+                            }
+                        ],
+                    },
+                )
+                assert ok_ing.status_code == 200
+                assert ok_ing.json()["customers_upserted"] == 1
+                got_ing = await client.get("/api/accounts/ACC-ING-77/customer")
+                assert got_ing.status_code == 200
+                assert got_ing.json()["customer"]["family_name"] == "Brunner"
+
+                # Validation & 404 contracts
+                assert (await client.get("/api/customers", params={"limit": 201})).status_code == 400
+                assert (await client.get("/api/customers", params={"segment": "NOPE"})).status_code == 400
+                assert (await client.get("/api/customers/UNKNOWN-CID-999")).status_code == 404
+                assert (await client.get("/api/accounts/UNKNOWN-AID-999/customer")).status_code == 404
+
+    asyncio.run(_run())
+
+    # UI wiring check: Live Segment chips, Customer DB panel & Individual Customer Profile Drawer
+    ds_dir = tmp_path / "ui_cust19"
+    generate_dataset(customers_n=15, months=3, end_ym="2026-11", seed=19, out_dir=ds_dir)
+    bundle = load_dataset(ds_dir)
+    res = CustomerClassifier(seed=19).fit_predict(bundle)
+    html = render_dashboard_html(datasets={"Seed": (bundle, res)})
+    for marker in (
+        "liveCustomerDbPanel",
+        "liveCustomerDrawerModal",
+        "openLiveCustomerSegment",
+        "openLiveAccountCustomer",
+        "Live Customer DB (PostgreSQL)",
+    ):
+        assert marker in html, f"Missing Issue #19 UI marker {marker}"
+
+
+
+
 
 
 
