@@ -949,6 +949,10 @@ class CustomerAccountRecord:
     recommended_action: str = ""
     top_drivers: str = ""
     updated_ts_ms: int = 0
+    upgrade_target_product: str = ""
+    risk_or_opportunity: str = ""
+    campaign_offer: str = ""
+    retention_upsell_strategy: str = ""
 
     def __post_init__(self) -> None:
         _require_non_empty_str(self.account_id, "account_id")
@@ -996,6 +1000,10 @@ class CustomerAccountRecord:
             "recommended_action": self.recommended_action,
             "top_drivers": self.top_drivers,
             "updated_ts_ms": self.updated_ts_ms,
+            "upgrade_target_product": self.upgrade_target_product,
+            "risk_or_opportunity": self.risk_or_opportunity,
+            "campaign_offer": self.campaign_offer,
+            "retention_upsell_strategy": self.retention_upsell_strategy,
         }
 
     @classmethod
@@ -1021,6 +1029,10 @@ class CustomerAccountRecord:
             recommended_action=str(data.get("recommended_action") or ""),
             top_drivers=str(data.get("top_drivers") or ""),
             updated_ts_ms=data.get("updated_ts_ms", 0),
+            upgrade_target_product=str(data.get("upgrade_target_product") or ""),
+            risk_or_opportunity=str(data.get("risk_or_opportunity") or ""),
+            campaign_offer=str(data.get("campaign_offer") or ""),
+            retention_upsell_strategy=str(data.get("retention_upsell_strategy") or ""),
         )
 
 
@@ -1050,6 +1062,11 @@ class CustomerSegmentView:
     recommended_action: str = ""
     top_drivers: str = ""
     updated_ts_ms: int = 0
+    primary_product: str = "CLASSIC"
+    upgrade_target_product: str = ""
+    risk_or_opportunity: str = ""
+    campaign_offer: str = ""
+    retention_upsell_strategy: str = ""
 
     def __post_init__(self) -> None:
         _require_non_empty_str(self.customer_id, "customer_id")
@@ -1100,6 +1117,11 @@ class CustomerSegmentView:
             "recommended_action": self.recommended_action,
             "top_drivers": self.top_drivers,
             "updated_ts_ms": self.updated_ts_ms,
+            "primary_product": self.primary_product,
+            "upgrade_target_product": self.upgrade_target_product,
+            "risk_or_opportunity": self.risk_or_opportunity,
+            "campaign_offer": self.campaign_offer,
+            "retention_upsell_strategy": self.retention_upsell_strategy,
         }
 
     @classmethod
@@ -1127,6 +1149,11 @@ class CustomerSegmentView:
             recommended_action=str(data.get("recommended_action") or ""),
             top_drivers=str(data.get("top_drivers") or ""),
             updated_ts_ms=data.get("updated_ts_ms", 0),
+            primary_product=str(data.get("primary_product") or "CLASSIC"),
+            upgrade_target_product=str(data.get("upgrade_target_product") or ""),
+            risk_or_opportunity=str(data.get("risk_or_opportunity") or ""),
+            campaign_offer=str(data.get("campaign_offer") or ""),
+            retention_upsell_strategy=str(data.get("retention_upsell_strategy") or ""),
         )
 
 
@@ -1147,6 +1174,11 @@ class CustomerDetailResponse:
     recent_alerts: tuple[dict[str, Any], ...] = ()
     focus_account_id: str = ""
     server_ts_ms: int = 0
+    primary_product: str = "CLASSIC"
+    upgrade_target_product: str = ""
+    risk_or_opportunity: str = ""
+    campaign_offer: str = ""
+    retention_upsell_strategy: str = ""
 
     def __post_init__(self) -> None:
         if not isinstance(self.customer, CustomerRecord):
@@ -1176,6 +1208,11 @@ class CustomerDetailResponse:
             "recent_alerts": [copy.deepcopy(al) for al in self.recent_alerts],
             "focus_account_id": self.focus_account_id,
             "server_ts_ms": self.server_ts_ms,
+            "primary_product": self.primary_product,
+            "upgrade_target_product": self.upgrade_target_product,
+            "risk_or_opportunity": self.risk_or_opportunity,
+            "campaign_offer": self.campaign_offer,
+            "retention_upsell_strategy": self.retention_upsell_strategy,
         }
 
     @classmethod
@@ -1194,6 +1231,11 @@ class CustomerDetailResponse:
             recent_alerts=tuple(copy.deepcopy(al) for al in data.get("recent_alerts", ())),
             focus_account_id=str(data.get("focus_account_id") or ""),
             server_ts_ms=data.get("server_ts_ms", 0),
+            primary_product=str(data.get("primary_product") or "CLASSIC"),
+            upgrade_target_product=str(data.get("upgrade_target_product") or ""),
+            risk_or_opportunity=str(data.get("risk_or_opportunity") or ""),
+            campaign_offer=str(data.get("campaign_offer") or ""),
+            retention_upsell_strategy=str(data.get("retention_upsell_strategy") or ""),
         )
 
 
@@ -1348,6 +1390,10 @@ GOLDEN_FIXTURES: dict[str, dict[str, Any]] = {
         "recommended_action": "Travel lounge, insurance & zero-FX perks",
         "top_drivers": "fx_txn_share(+2.1σ)",
         "updated_ts_ms": 1_781_524_810_000,
+        "upgrade_target_product": "Diamond",
+        "risk_or_opportunity": "Card Tier Upgrade Opportunity (Gold → Diamond) — strong full-pay activity outgrowing Gold tier",
+        "campaign_offer": "Upgrade Gold to Diamond Card — Zero-FX Travel Lounge & Increasing Bonus Points (2x Miles)",
+        "retention_upsell_strategy": "Upsell Gold holder to Diamond (priority order: Diamond > Gold > Silver > Classic) with first-year membership fee reduction",
     },
     "CustomerSegmentView": {
         "customer_id": "CUST-CH-0001",
@@ -1372,6 +1418,11 @@ GOLDEN_FIXTURES: dict[str, dict[str, Any]] = {
         "recommended_action": "Travel lounge, insurance & zero-FX perks",
         "top_drivers": "fx_txn_share(+2.1σ)",
         "updated_ts_ms": 1_781_524_810_000,
+        "primary_product": "Gold",
+        "upgrade_target_product": "Diamond",
+        "risk_or_opportunity": "Card Tier Upgrade Opportunity (Gold → Diamond) — strong full-pay activity outgrowing Gold tier",
+        "campaign_offer": "Upgrade Gold to Diamond Card — Zero-FX Travel Lounge & Increasing Bonus Points (2x Miles)",
+        "retention_upsell_strategy": "Upsell Gold holder to Diamond (priority order: Diamond > Gold > Silver > Classic) with first-year membership fee reduction",
     },
     "CustomerDetailResponse": {
         "customer": {
@@ -1417,6 +1468,10 @@ GOLDEN_FIXTURES: dict[str, dict[str, Any]] = {
                 "recommended_action": "Travel lounge, insurance & zero-FX perks",
                 "top_drivers": "fx_txn_share(+2.1σ)",
                 "updated_ts_ms": 1_781_524_810_000,
+                "upgrade_target_product": "Diamond",
+                "risk_or_opportunity": "Card Tier Upgrade Opportunity (Gold → Diamond) — strong full-pay activity outgrowing Gold tier",
+                "campaign_offer": "Upgrade Gold to Diamond Card — Zero-FX Travel Lounge & Increasing Bonus Points (2x Miles)",
+                "retention_upsell_strategy": "Upsell Gold holder to Diamond (priority order: Diamond > Gold > Silver > Classic) with first-year membership fee reduction",
             }
         ],
         "cards": [],
@@ -1424,5 +1479,10 @@ GOLDEN_FIXTURES: dict[str, dict[str, Any]] = {
         "recent_alerts": [],
         "focus_account_id": "ACC-000001",
         "server_ts_ms": 1_781_524_810_000,
+        "primary_product": "Gold",
+        "upgrade_target_product": "Diamond",
+        "risk_or_opportunity": "Card Tier Upgrade Opportunity (Gold → Diamond) — strong full-pay activity outgrowing Gold tier",
+        "campaign_offer": "Upgrade Gold to Diamond Card — Zero-FX Travel Lounge & Increasing Bonus Points (2x Miles)",
+        "retention_upsell_strategy": "Upsell Gold holder to Diamond (priority order: Diamond > Gold > Silver > Classic) with first-year membership fee reduction",
     },
 }

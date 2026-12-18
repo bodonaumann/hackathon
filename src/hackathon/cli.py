@@ -14,9 +14,15 @@ import pandas as pd
 
 from hackathon.contract import DataContractError, load_dataset
 from hackathon.contract.loader import resolve_wallet_ids
+from hackathon.features.extract import extract_features
 from hackathon.model import CustomerClassifier
 from hackathon.report import render_dashboard_html
-from hackathon.store.protocol import CARD_USED_LABEL, TOKEN_USED_LABEL
+from hackathon.store.protocol import (
+    CARD_USED_LABEL,
+    TOKEN_USED_LABEL,
+    derive_card_product_strategy,
+    resolve_primary_card_product,
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -187,6 +193,60 @@ def main(argv: list[str] | None = None) -> int:
         cls_df["token_status"] = cls_df["Token_used"].map(
             lambda used: TOKEN_USED_LABEL if used else CARD_USED_LABEL
         )
+
+        feat_df = result.feature_matrix
+        ctx_raw = getattr(result, "profile_context", None)
+        ctx_df = ctx_raw if ctx_raw is not None else extract_features(bundle).profile_context
+        cards_by_aid: dict[str, list[dict[str, object]]] = {}
+        if not bundle.cards.empty and "account_id" in bundle.cards.columns:
+            for crow in bundle.cards.to_dict(orient="records"):
+                aid_k = str(crow.get("account_id") or "").strip()
+                if aid_k:
+                    cards_by_aid.setdefault(aid_k, []).append(crow)
+        man_st_by_aid: dict[str, str] = {}
+        if not bundle.accounts.empty and {"account_id", "manual_status_code"} <= set(bundle.accounts.columns):
+            man_st_by_aid = {
+                str(a): str(st or "").strip().upper()
+                for a, st in zip(
+                    bundle.accounts["account_id"],
+                    bundle.accounts["manual_status_code"],
+                    strict=False,
+                )
+            }
+
+        c_prods: list[str] = []
+        upg_prods: list[str] = []
+        risk_opps: list[str] = []
+        offers: list[str] = []
+        strategies: list[str] = []
+        for r_dict in cls_df.to_dict(orient="records"):
+            aid_s = str(r_dict.get("account_id") or "").strip()
+            fb_prod = str(ctx_df.loc[aid_s, "product"]) if aid_s in ctx_df.index else "Classic"
+            p_curr, _ = resolve_primary_card_product(cards_by_aid.get(aid_s, []), fallback=fb_prod)
+            util_v = float(feat_df.loc[aid_s, "median_utilization"]) if aid_s in feat_df.index else 0.0
+            late_v = float(feat_df.loc[aid_s, "missed_or_late_rate"]) if aid_s in feat_df.index else 0.0
+            fp_v = str(ctx_df.loc[aid_s, "fixed_payment_code"]) if aid_s in ctx_df.index else "FULL"
+            strat = derive_card_product_strategy(
+                product=p_curr,
+                customer_segment=str(r_dict.get("customer_segment") or "DINING_EVERYDAY"),
+                payment_class=str(r_dict.get("payment_class") or "TRANSACTOR"),
+                spend_persona=str(r_dict.get("spend_persona") or "EVERYDAY_DOMESTIC"),
+                trajectory_class=str(r_dict.get("trajectory_class") or "STABLE"),
+                utilization=util_v,
+                missed_or_late_rate=late_v,
+                fixed_payment_code=fp_v,
+                is_closed=(man_st_by_aid.get(aid_s, "") == "CLOS"),
+            )
+            c_prods.append(strat["current_product"])
+            upg_prods.append(strat["upgrade_target_product"])
+            risk_opps.append(strat["risk_or_opportunity"])
+            offers.append(strat["campaign_offer"])
+            strategies.append(strat["retention_upsell_strategy"])
+        cls_df["card_product"] = c_prods
+        cls_df["upgrade_target_product"] = upg_prods
+        cls_df["risk_or_opportunity"] = risk_opps
+        cls_df["campaign_offer"] = offers
+        cls_df["retention_upsell_strategy"] = strategies
         cls_df.to_csv(stage / "classifications.csv", index=False)
         result.segment_profiles.to_csv(stage / "segment_profiles.csv", index=False)
         (stage / "diagnostics.json").write_text(
