@@ -2958,6 +2958,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
 }
 [data-theme="light"] {
   --brand-red: #E60000;
+  --control-height: 32px;
   --radius: 2px;
   --bg: #FFFFFF;
   --surface: #FFFFFF;
@@ -3680,9 +3681,33 @@ __LIVE_CSS__
   border-radius: 0; padding-left: 12px; width: auto; height: 24px; font-size: 18px;
 }
 [data-theme="light"] .brand h1 { font-size: 19px; font-weight: 500; }
-[data-theme="light"] :is(.global-search-input, .ds-selector select, .btn-outline, .csearch-field input) {
-  border-radius: 2px; background: var(--surface); border-color: var(--muted);
-  min-height: 38px; font-size: 14px; font-weight: 400;
+[data-theme="light"] .header-right { gap: 12px; max-width: 100%; }
+[data-theme="light"] :is(.global-search-input, .ds-selector select, .csearch-field input, .btn-outline, .preset-btn, .tbtn) {
+  min-height: var(--control-height);
+  padding: 6px 12px;
+  font-size: 13px; line-height: 18px; font-weight: 400;
+  border-radius: 1px;
+}
+[data-theme="light"] :is(.btn-outline, .preset-btn, .tbtn):not([hidden]) {
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  text-align: center; max-width: 100%; overflow-wrap: anywhere;
+}
+[data-theme="light"] :is(.global-search-input, .ds-selector select, .csearch-field input, .header-right .btn-outline) {
+  background: var(--surface); border: 1px solid var(--text);
+}
+[data-theme="light"] .header-right #authUserBtn {
+  color: white; background: var(--brand-red); border-color: var(--brand-red);
+  border-radius: 2px; font-weight: 700;
+}
+[data-theme="light"] .header-right #authUserBtn:hover { background: #B00000; border-color: #B00000; }
+[data-theme="light"] .toggle-group {
+  padding: 0; gap: 0; border: 0; border-radius: 1px; background: transparent; flex-wrap: wrap;
+}
+[data-theme="light"] .tbtn { border: 1px solid var(--border); }
+[data-theme="light"] :is(.tbtn, .preset-btn).active { border-color: var(--accent); font-weight: 600; }
+@media (max-width: 768px) {
+  [data-theme="light"] .header-right { gap: 8px; }
+  [data-theme="light"] .header-right .btn-outline { padding-inline: 9px; }
 }
 [data-theme="light"] .tab-btn {
   background: transparent; border: 0; border-bottom: 3px solid transparent;
@@ -3739,9 +3764,9 @@ __LIVE_CSS__
     <div class="global-search-dropdown" id="globalCustomerSearchResults" role="listbox" hidden></div>
   </div>
   <div class="header-right">
-    <button class="btn-outline" id="authUserBtn" type="button" hidden>Sign In</button>
     <button class="btn-outline" id="themeBtn" title="Switch light / dark theme">Dark Mode</button>
     <button class="btn-outline" id="printBtn">Print / PDF Report</button>
+    <button class="btn-outline" id="authUserBtn" type="button" hidden>Sign In</button>
   </div>
 </header>
 

@@ -223,7 +223,7 @@ Every model revision is scored blind (ground truth withheld from training/fittin
 
 ## [DASHBOARD-UI] Dashboard appearance
 
-The dashboard opens in the UCC prototype light theme from docs/design-system, with a white background, red active-tab underline, neutral tables and tabular numerals. Dark mode remains selectable. Theme selection affects presentation only.
+The dashboard opens in the UCC prototype light theme from docs/design-system, with a white background, red active-tab underline, neutral tables and tabular numerals. Light-theme toolbar buttons and search fields share a 32px minimum height, centered 18px line boxes and compact square corners. Sign In is the primary header action. Dark mode remains selectable. Theme selection affects presentation only.
 
 ## [LIVE-UI-1] Real-Time Multi-Resolution Live Operations Dashboard
 
