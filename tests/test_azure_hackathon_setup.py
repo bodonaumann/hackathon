@@ -724,6 +724,7 @@ def test_foundry_vlm_gate_managed_identity_workspace_and_operator_flow(tmp_path:
     (state_dir / "hackathon_ed25519.pub").write_text("ssh-ed25519 AAAAC3Nza test\n", encoding="utf-8")
 
     foundry_secret = "foundry-secret-key-ucc-team2-xyz"
+    vlm_cluster_secret = "vlm-cluster-gw-secret-key-789"
     env_file = state_dir / "azure.env"
     env_file.write_text(
         "AZURE_TENANT_ID=b1666179-c59c-4cb0-9368-0d5a0edc5484\n"
@@ -738,6 +739,8 @@ def test_foundry_vlm_gate_managed_identity_workspace_and_operator_flow(tmp_path:
         f"AZURE_FOUNDRY_API_KEY={foundry_secret}\n"
         "AZURE_FOUNDRY_MODEL=gpt-4.1\n"
         "AZURE_FOUNDRY_MODELS=gpt-4.1,gpt-5-mini\n"
+        "VLM_CLUSTER_URL=https://vlm-hackathon.naumann.cloud\n"
+        f"VLM_CLUSTER_API_KEY={vlm_cluster_secret}\n"
         "HACKATHON_LLM_API_KEY=hk-ucc-team2-secret-123456\n"
         "WORKSPACE_AGENT_TOKEN=wsa-ucc-team2-secret-654321\n"
         f"SSH_KEY_PATH={ssh_key}\n",
@@ -841,11 +844,14 @@ def test_foundry_vlm_gate_managed_identity_workspace_and_operator_flow(tmp_path:
     gate_env_txt = gate_env.read_text(encoding="utf-8")
     assert "AZURE_FOUNDRY_ENDPOINT=https://ucc-team2-foundry.cognitiveservices.azure.com/" in gate_env_txt
     assert "AZURE_FOUNDRY_MODELS=gpt-4.1,gpt-5-mini" in gate_env_txt
+    assert "VLM_CLUSTER_URL=https://vlm-hackathon.naumann.cloud" in gate_env_txt
+    assert f"VLM_CLUSTER_API_KEY={vlm_cluster_secret}" in gate_env_txt
     assert "server 127.0.0.1:8788" in nginx_conf.read_text(encoding="utf-8")
     assert "location /_foundry/" in nginx_conf.read_text(encoding="utf-8")
+    assert "location /_vlm_cluster/" in nginx_conf.read_text(encoding="utf-8")
     assert "default: gpt-4.1" in (hermes_home / "config.yaml").read_text(encoding="utf-8")
 
-    # 3. operator.sh status shows Azure AI Foundry VLM Gate status cleanly with zero leaked keys
+    # 3. operator.sh status shows Azure AI Foundry + VLM machines status cleanly with zero leaked keys
     r_st = subprocess.run(
         ["bash", str(OPERATOR_SH), "status", "--state-dir", str(state_dir)],
         env=env,
@@ -855,5 +861,7 @@ def test_foundry_vlm_gate_managed_identity_workspace_and_operator_flow(tmp_path:
     )
     assert r_st.returncode == 0, r_st.stdout + r_st.stderr
     assert "ucc-team2-foundry" in r_st.stdout
+    assert "vlm-hackathon.naumann.cloud" in r_st.stdout
     assert foundry_secret not in (r_st.stdout + r_st.stderr)
+    assert vlm_cluster_secret not in (r_st.stdout + r_st.stderr)
 

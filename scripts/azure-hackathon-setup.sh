@@ -51,6 +51,8 @@ AZURE_FOUNDRY_ENDPOINT="${AZURE_FOUNDRY_ENDPOINT:-}"
 AZURE_FOUNDRY_API_KEY="${AZURE_FOUNDRY_API_KEY:-}"
 AZURE_FOUNDRY_MODEL="${AZURE_FOUNDRY_MODEL:-}"
 AZURE_FOUNDRY_MODELS="${AZURE_FOUNDRY_MODELS:-}"
+VLM_CLUSTER_URL="${VLM_CLUSTER_URL:-}"
+VLM_CLUSTER_API_KEY="${VLM_CLUSTER_API_KEY:-}"
 
 VM_IMAGE="${VM_IMAGE:-Canonical:ubuntu-24_04-lts:server:latest}"
 VNET_NAME="${VNET_NAME:-vnet-hackathon}"
@@ -332,9 +334,9 @@ EOF
 
 render_nginx_upstream() {
   # Args: 0 or more VLM machine private IPs (each serving vlm-gate node-bridge on :8787).
-  # When AZURE_FOUNDRY_ENDPOINT is configured, Workspace-1's local Foundry VLM Gate bridge (:8788) joins the pool.
+  # When AZURE_FOUNDRY_ENDPOINT or VLM_CLUSTER_URL is configured, Workspace-1's local hybrid VLM Gate bridge (:8788) joins the pool.
   local servers=() ip
-  if [ -n "${AZURE_FOUNDRY_ENDPOINT:-}" ]; then
+  if [ -n "${AZURE_FOUNDRY_ENDPOINT:-}" ] || [ -n "${VLM_CLUSTER_URL:-}" ]; then
     servers+=("127.0.0.1:${VLM_FOUNDRY_BRIDGE_PORT}")
   fi
   for ip in "$@"; do
@@ -368,6 +370,10 @@ server {
     client_max_body_size 32m;
 
     location /_foundry/ {
+        return 403;
+    }
+
+    location /_vlm_cluster/ {
         return 403;
     }
 
@@ -626,13 +632,13 @@ chown '${ADMIN_USER}:${ADMIN_USER}' "/home/${ADMIN_USER}/.hermes/config.yaml" "/
 chmod 600 "/home/${ADMIN_USER}/.hermes/config.yaml" "/home/${ADMIN_USER}/.hermes/.env"
 EOF
 
-  if [ "$ws_idx" = "1" ] && [ -n "${AZURE_FOUNDRY_ENDPOINT:-}" ]; then
+  if [ "$ws_idx" = "1" ] && { [ -n "${AZURE_FOUNDRY_ENDPOINT:-}" ] || [ -n "${VLM_CLUSTER_URL:-}" ]; }; then
     local fg_unit fb_unit
     fg_unit="$(render_foundry_gate_unit)"
     fb_unit="$(render_foundry_bridge_unit)"
     cat >>"$out_file" <<EOF
 
-# Workspace-1 Azure AI Foundry VLM Gate (scripts/vlm_gate.py :${VLM_RAW_GATE_PORT} -> node-bridge :${VLM_FOUNDRY_BRIDGE_PORT} -> nginx :${VLM_GATE_PORT})
+# Workspace-1 Hybrid Azure AI Foundry + VLM Cluster Gate (scripts/vlm_gate.py :${VLM_RAW_GATE_PORT} -> node-bridge :${VLM_FOUNDRY_BRIDGE_PORT} -> nginx :${VLM_GATE_PORT})
 umask 077
 cat >/etc/hackathon/vlm-gate.env <<'FOUNDRY_ENV_EOF'
 VLM_GATE_TOKEN=${HACKATHON_LLM_API_KEY}
@@ -641,9 +647,10 @@ AZURE_AUTH_MODE=${AZURE_AUTH_MODE:-managed-identity}
 AZURE_MANAGED_IDENTITY_CLIENT_ID=${AZURE_MANAGED_IDENTITY_CLIENT_ID:-}
 AZURE_LOCATION=${AZURE_LOCATION}
 AZURE_FOUNDRY_NAME=${AZURE_FOUNDRY_NAME:-azure-ai-foundry}
-AZURE_FOUNDRY_ENDPOINT=${AZURE_FOUNDRY_ENDPOINT}
+AZURE_FOUNDRY_ENDPOINT=${AZURE_FOUNDRY_ENDPOINT:-}
 AZURE_FOUNDRY_MODEL=${MODEL_ID}
 AZURE_FOUNDRY_MODELS=${AZURE_FOUNDRY_MODELS:-${MODEL_ID}}
+VLM_CLUSTER_URL=${VLM_CLUSTER_URL:-}
 FOUNDRY_ENV_EOF
 chown '${ADMIN_USER}:${ADMIN_USER}' /etc/hackathon/vlm-gate.env
 chmod 600 /etc/hackathon/vlm-gate.env

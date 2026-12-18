@@ -270,6 +270,9 @@ PY
       printf '  %-26s %s (models: %s)  NOT READY\n' "$f_name" "$AZURE_FOUNDRY_ENDPOINT" "$f_models"
     fi
   fi
+  if [ -n "${VLM_CLUSTER_URL:-}" ]; then
+    printf '  %-26s %s  LINKED\n' "vlm-machines-cluster" "$VLM_CLUSTER_URL"
+  fi
   local name ip state
   while IFS=$'\t' read -r name ip state; do
     [ -n "$name" ] || continue
@@ -327,12 +330,14 @@ _write_root_or_local_file() {
 
 op_cmd_foundry_up() {
   op_load_sp
-  [ -n "${AZURE_FOUNDRY_ENDPOINT:-}" ] || die "AZURE_FOUNDRY_ENDPOINT missing in $STATE_DIR/azure.env"
+  if [ -z "${AZURE_FOUNDRY_ENDPOINT:-}" ] && [ -z "${VLM_CLUSTER_URL:-}" ]; then
+    die "Set AZURE_FOUNDRY_ENDPOINT and/or VLM_CLUSTER_URL in $STATE_DIR/azure.env"
+  fi
   local f_name="${AZURE_FOUNDRY_NAME:-azure-ai-foundry}"
   local f_models="${AZURE_FOUNDRY_MODELS:-$MODEL_ID}"
 
   if [ "$DRY_RUN" = "true" ]; then
-    op_log "[dry-run] Would write $VLM_ETC_DIR/vlm-gate.env (0600), $VLM_SYSTEMD_DIR/hackathon-vlm-{gate,bridge}.service for $f_name ($AZURE_FOUNDRY_ENDPOINT, models=$f_models), and reload nginx"
+    op_log "[dry-run] Would write $VLM_ETC_DIR/vlm-gate.env (0600), $VLM_SYSTEMD_DIR/hackathon-vlm-{gate,bridge}.service for $f_name ($AZURE_FOUNDRY_ENDPOINT + ${VLM_CLUSTER_URL:-no-cluster}, models=$f_models), and reload nginx"
   else
     local tmp_env tmp_gate tmp_bridge
     tmp_env="$(make_tmp_file)"
@@ -345,10 +350,12 @@ AZURE_AUTH_MODE=${AZURE_AUTH_MODE:-managed-identity}
 AZURE_MANAGED_IDENTITY_CLIENT_ID=${AZURE_MANAGED_IDENTITY_CLIENT_ID:-}
 AZURE_LOCATION=${AZURE_LOCATION}
 AZURE_FOUNDRY_NAME=${f_name}
-AZURE_FOUNDRY_ENDPOINT=${AZURE_FOUNDRY_ENDPOINT}
+AZURE_FOUNDRY_ENDPOINT=${AZURE_FOUNDRY_ENDPOINT:-}
 AZURE_FOUNDRY_API_KEY=${AZURE_FOUNDRY_API_KEY:-}
 AZURE_FOUNDRY_MODEL=${MODEL_ID}
 AZURE_FOUNDRY_MODELS=${f_models}
+VLM_CLUSTER_URL=${VLM_CLUSTER_URL:-}
+VLM_CLUSTER_API_KEY=${VLM_CLUSTER_API_KEY:-}
 EOF
     render_foundry_gate_unit | sed "s|/etc/hackathon/vlm-gate.env|${VLM_ETC_DIR}/vlm-gate.env|g" >"$tmp_gate"
     render_foundry_bridge_unit | sed "s|/etc/hackathon/vlm-gate.env|${VLM_ETC_DIR}/vlm-gate.env|g" >"$tmp_bridge"
@@ -549,7 +556,7 @@ shift
 
 case "$OP_CMD" in
   -h|--help) op_usage; exit 0 ;;
-  status|foundry-up|h100-up|h100-stop|h100-start|demo-up|web-up|demo-deploy|web-deploy|team-bundle|teardown) ;;
+  status|foundry-up|gate-up|h100-up|h100-stop|h100-start|demo-up|web-up|demo-deploy|web-deploy|team-bundle|teardown) ;;
   *) op_usage >&2; die "Unknown operator command: $OP_CMD" ;;
 esac
 
@@ -585,7 +592,7 @@ done
 
 case "$OP_CMD" in
   status) op_cmd_status ;;
-  foundry-up) op_cmd_foundry_up ;;
+  foundry-up|gate-up) op_cmd_foundry_up ;;
   h100-up) op_cmd_h100_up ;;
   h100-stop) op_cmd_h100_stop ;;
   h100-start) op_cmd_h100_start ;;

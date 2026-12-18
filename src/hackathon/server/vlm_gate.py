@@ -621,13 +621,31 @@ def build_workspace_agent_app(
 # ---------------------------------------------------------------------------
 
 
-def build_vlm_relay_app(*, vlm_upstream_url: str, workspace_agent_url: str) -> Starlette:
-    """Hardened fixed-target internal proxy so `api` stays strictly on `hackathon_internal`."""
+def build_vlm_relay_app(
+    *,
+    vlm_upstream_url: str,
+    workspace_agent_url: str,
+    gateway_token: str = "",
+    upstream_api_key: str = "",
+) -> Starlette:
+    """Hardened fixed-target proxy for internal Docker relay AND authenticated TLS VLM cluster gateway."""
     vlm_base = vlm_upstream_url.rstrip("/")
     ws_base = workspace_agent_url.rstrip("/")
+    gw_tok = gateway_token.strip()
+    up_key = upstream_api_key.strip()
     hop_by_hop = {"host", "connection", "keep-alive", "transfer-encoding", "upgrade"}
 
-    async def _forward(req: Request, target_base: str, subpath: str) -> Response:
+    async def _forward(
+        req: Request,
+        target_base: str,
+        subpath: str,
+        *,
+        require_gw_auth: bool = False,
+    ) -> Response:
+        if require_gw_auth:
+            ok, code = _verify_bearer(req.headers.get("authorization"), gw_tok)
+            if not ok:
+                return JSONResponse({"error": "unauthorized"}, status_code=code)
         if not target_base:
             return JSONResponse({"error": "upstream not configured"}, status_code=503)
         clean_sub = subpath.lstrip("/")
@@ -635,6 +653,9 @@ def build_vlm_relay_app(*, vlm_upstream_url: str, workspace_agent_url: str) -> S
         if req.url.query:
             url = f"{url}?{req.url.query}"
         fwd_headers = {k: v for k, v in req.headers.items() if k.lower() not in hop_by_hop}
+        if require_gw_auth and up_key:
+            fwd_headers = {k: v for k, v in fwd_headers.items() if k.lower() != "authorization"}
+            fwd_headers["Authorization"] = f"Bearer {up_key}"
         body = await req.body()
         try:
             async with httpx.AsyncClient(timeout=httpx.Timeout(180.0)) as client:
@@ -654,13 +675,22 @@ def build_vlm_relay_app(*, vlm_upstream_url: str, workspace_agent_url: str) -> S
     async def relay_ws(req: Request) -> Response:
         return await _forward(req, ws_base, str(req.path_params.get("subpath", "")))
 
-    return Starlette(
-        routes=[
-            Route("/healthz", lambda _r: PlainTextResponse("ok"), methods=["GET"]),
-            Route("/vlm/{subpath:path}", relay_vlm, methods=["GET", "POST", "DELETE"]),
-            Route("/workspace/{subpath:path}", relay_ws, methods=["GET", "POST"]),
-        ]
-    )
+    async def gateway_api(req: Request) -> Response:
+        return await _forward(
+            req,
+            vlm_base,
+            f"api/{req.path_params.get('subpath', '')}",
+            require_gw_auth=True,
+        )
+
+    routes = [
+        Route("/healthz", lambda _r: PlainTextResponse("ok"), methods=["GET"]),
+        Route("/vlm/{subpath:path}", relay_vlm, methods=["GET", "POST", "DELETE"]),
+        Route("/workspace/{subpath:path}", relay_ws, methods=["GET", "POST"]),
+    ]
+    if gw_tok:
+        routes.append(Route("/api/{subpath:path}", gateway_api, methods=["GET", "POST", "DELETE"]))
+    return Starlette(routes=routes)
 
 
 # ---------------------------------------------------------------------------
@@ -910,14 +940,20 @@ def build_vlm_node_bridge_app(
     foundry_region: str = "",
     imds_token_url: str = DEFAULT_IMDS_TOKEN_URL,
     foundry_transport: httpx.AsyncBaseTransport | None = None,
+    vlm_cluster_url: str = "",
+    vlm_cluster_api_key: str = "",
+    vlm_cluster_transport: httpx.AsyncBaseTransport | None = None,
 ) -> Starlette:
-    """Wraps local `scripts/vlm_gate.py` (:11435) + loopback vLLM (:8000) OR Azure AI Foundry into /api/vlm/* & /api/gpu*."""
+    """Wraps local `scripts/vlm_gate.py` (:11435) + Azure AI Foundry AND/OR our VLM GPU machines into /api/vlm/* & /api/gpu*."""
     g_base = gate_url.rstrip("/")
     u_base = upstream_url.rstrip("/")
     f_endpoint = foundry_endpoint.strip().rstrip("/")
     is_foundry = bool(f_endpoint)
     f_chat_url = _foundry_chat_url(f_endpoint) if is_foundry else ""
     f_host = (urlparse(f_endpoint).hostname or node_name) if is_foundry else ""
+    vc_base = vlm_cluster_url.strip().rstrip("/")
+    has_vlm_cluster = bool(vc_base)
+    vc_key = (vlm_cluster_api_key or gate_token).strip()
     deployed_models: list[str] = [
         m.strip() for m in (foundry_models or []) if isinstance(m, str) and m.strip()
     ]
@@ -953,6 +989,38 @@ def build_vlm_node_bridge_app(
                     return r.json()
         return {}
 
+    async def _cluster_get(path: str) -> dict[str, Any]:
+        if not has_vlm_cluster:
+            return {}
+        hd = {"Accept": "application/json"}
+        if vc_key:
+            hd["Authorization"] = f"Bearer {vc_key}"
+        with suppress(httpx.HTTPError, ValueError, OSError):
+            async with httpx.AsyncClient(
+                transport=vlm_cluster_transport,
+                timeout=httpx.Timeout(4.5),
+            ) as client:
+                r = await client.get(f"{vc_base}{path}", headers=hd)
+                if r.status_code == 200 and isinstance(r.json(), dict):
+                    return r.json()
+        return {}
+
+    def _should_route_vlm_cluster(req_host: str, req_model: str) -> bool:
+        if not has_vlm_cluster:
+            return False
+        if not is_foundry:
+            return True
+        clean_host = req_host.strip()
+        if clean_host and clean_host != "auto":
+            return clean_host.lower() not in {node_name.lower(), "foundry", "azure-ai-foundry"}
+        clean_model = req_model.strip()
+        if not clean_model or clean_model == "auto":
+            return default_model not in deployed_models
+        return not (
+            clean_model in deployed_models
+            or clean_model.lower().startswith(("gpt-", "o1", "o3", "o4", "foundry/"))
+        )
+
     def _resident_label(q: dict[str, Any]) -> str:
         if is_foundry:
             return f"foundry/{last_tps['active_model']}"
@@ -962,19 +1030,57 @@ def build_vlm_node_bridge_app(
         err = _auth(req)
         if err is not None:
             return err
-        q = await _gate_queue()
+        q_holder: dict[str, Any] = {}
+        vc_holder: dict[str, Any] = {}
+
+        async def _g_q() -> None:
+            q_holder["q"] = await _gate_queue()
+
+        async def _c_st() -> None:
+            vc_holder["st"] = await _cluster_get("/api/vlm/status")
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(_g_q)
+            if has_vlm_cluster:
+                tg.start_soon(_c_st)
+
+        q = q_holder.get("q") or {}
+        vc_st = vc_holder.get("st") or {}
         in_flight = q.get("inFlight")
+        mode_name = (
+            "vlm-gate-hybrid"
+            if (is_foundry and has_vlm_cluster)
+            else ("vlm-gate-foundry" if is_foundry else "vlm-gate-priority")
+        )
         router_info: dict[str, Any] = (
             {
-                "mode": "vlm-gate-foundry",
-                "provider": "azure-ai-foundry",
+                "mode": mode_name,
+                "provider": "azure-ai-foundry+vlm-cluster" if has_vlm_cluster else "azure-ai-foundry",
                 "endpoint": f_host,
                 "region": foundry_region or None,
                 "models": deployed_models,
             }
             if is_foundry
-            else {"mode": "vlm-gate-priority"}
+            else {"mode": mode_name}
         )
+        if has_vlm_cluster:
+            router_info["vlm_cluster"] = urlparse(vc_base).hostname or vc_base
+        local_host = {
+            "host": node_name,
+            "label": gpu_label,
+            "provider": "azure-ai-foundry" if is_foundry else "vllm",
+            "gate_configured": True,
+            "online": bool(q),
+            "gate_online": bool(q),
+            "resident": _resident_label(q) if is_foundry else (q.get("resident") or "llama/S2"),
+            "consuming": in_flight is not None,
+            "in_flight_lane": (in_flight or {}).get("lane"),
+            "leased_by": "lease" if q.get("lease") else None,
+            "gen_tok_s": last_tps["gen_tok_s"] or None,
+        }
+        vc_hosts = [
+            h for h in (vc_st.get("hosts") or []) if isinstance(h, dict) and h.get("host") != node_name
+        ]
         return JSONResponse(
             {
                 "lane": "operator",
@@ -983,21 +1089,7 @@ def build_vlm_node_bridge_app(
                 "agent_priority": 0.5,
                 "openai_base_path": "/api/vlm/v1",
                 "router": router_info,
-                "hosts": [
-                    {
-                        "host": node_name,
-                        "label": gpu_label,
-                        "provider": "azure-ai-foundry" if is_foundry else "vllm",
-                        "gate_configured": True,
-                        "online": bool(q),
-                        "gate_online": bool(q),
-                        "resident": _resident_label(q) if is_foundry else (q.get("resident") or "llama/S2"),
-                        "consuming": in_flight is not None,
-                        "in_flight_lane": (in_flight or {}).get("lane"),
-                        "leased_by": "lease" if q.get("lease") else None,
-                        "gen_tok_s": last_tps["gen_tok_s"] or None,
-                    }
-                ],
+                "hosts": [local_host, *vc_hosts],
             }
         )
 
@@ -1005,56 +1097,59 @@ def build_vlm_node_bridge_app(
         err = _auth(req)
         if err is not None:
             return err
+        vc_gpu = await _cluster_get("/api/gpu") if has_vlm_cluster else {}
+        vc_hosts = [
+            h for h in (vc_gpu.get("hosts") or []) if isinstance(h, dict) and h.get("host") != node_name
+        ]
         if is_foundry:
             tps_val = f"{last_tps['gen_tok_s']} tok/s" if last_tps["gen_tok_s"] else "ready"
-            return JSONResponse(
-                {
-                    "generated": int(time.time()),
-                    "totals": {"online": 1, "hosts": 1, "gpu_w": 0.0, "system_w": 0.0},
-                    "hosts": [
-                        {
-                            "host": node_name,
-                            "label": gpu_label,
-                            "provider": "azure-ai-foundry",
-                            "online": True,
-                            "age_s": 1,
-                            "power_w": 0.0,
-                            "system_w": 0.0,
-                            "tiles": [
-                                {"id": "provider", "label": "Provider", "value": "Azure AI Foundry", "band": "good"},
-                                {"id": "endpoint", "label": "Foundry Account", "value": f_host, "band": "good"},
-                                {"id": "region", "label": "Region", "value": foundry_region or "azure", "band": "good"},
-                                {"id": "models", "label": "Deployments", "value": ", ".join(deployed_models), "band": "good"},
-                                {"id": "throughput", "label": "Throughput", "value": tps_val, "band": "good"},
-                            ],
-                        }
-                    ],
-                }
-            )
-        smi = await anyio.to_thread.run_sync(_sample_nvidia_smi)
-        sys_w = round(smi["power_w"] + 115.0, 1)
-        temp_band = "bad" if smi["temp_c"] >= 83 else ("warn" if smi["temp_c"] >= 75 else "good")
+            local_gpu = {
+                "host": node_name,
+                "label": gpu_label,
+                "provider": "azure-ai-foundry",
+                "online": True,
+                "age_s": 1,
+                "power_w": 0.0,
+                "system_w": 0.0,
+                "tiles": [
+                    {"id": "provider", "label": "Provider", "value": "Azure AI Foundry", "band": "good"},
+                    {"id": "endpoint", "label": "Foundry Account", "value": f_host, "band": "good"},
+                    {"id": "region", "label": "Region", "value": foundry_region or "azure", "band": "good"},
+                    {"id": "models", "label": "Deployments", "value": ", ".join(deployed_models), "band": "good"},
+                    {"id": "throughput", "label": "Throughput", "value": tps_val, "band": "good"},
+                ],
+            }
+        else:
+            smi = await anyio.to_thread.run_sync(_sample_nvidia_smi)
+            sys_w = round(smi["power_w"] + 115.0, 1)
+            temp_band = "bad" if smi["temp_c"] >= 83 else ("warn" if smi["temp_c"] >= 75 else "good")
+            local_gpu = {
+                "host": node_name,
+                "label": gpu_label,
+                "online": True,
+                "age_s": 1,
+                **smi,
+                "system_w": sys_w,
+                "tiles": [
+                    {"id": "gpu_temp", "label": "GPU temp (target 83 C)", "value": f"{smi['temp_c']} C", "band": temp_band},
+                    {"id": "gpu_util", "label": "GPU util gpu / mem", "value": f"{smi['util_gpu']}% / {smi['util_mem']}%", "band": "good"},
+                    {"id": "vram", "label": "VRAM", "value": f"{smi['mem_used_mib']} / {smi['mem_total_mib']} MiB", "band": "good"},
+                    {"id": "gpu_power", "label": "GPU power / limit", "value": f"{smi['power_w']} W / {smi['power_limit_w']} W", "band": "good"},
+                    {"id": "system_w", "label": "system power (est.)", "value": f"{sys_w} W", "band": "good"},
+                ],
+            }
+        all_hosts = [*vc_hosts, local_gpu]
+        online_hosts = [h for h in all_hosts if h.get("online")]
         return JSONResponse(
             {
                 "generated": int(time.time()),
-                "totals": {"online": 1, "hosts": 1, "gpu_w": smi["power_w"], "system_w": sys_w},
-                "hosts": [
-                    {
-                        "host": node_name,
-                        "label": gpu_label,
-                        "online": True,
-                        "age_s": 1,
-                        **smi,
-                        "system_w": sys_w,
-                        "tiles": [
-                            {"id": "gpu_temp", "label": "GPU temp (target 83 C)", "value": f"{smi['temp_c']} C", "band": temp_band},
-                            {"id": "gpu_util", "label": "GPU util gpu / mem", "value": f"{smi['util_gpu']}% / {smi['util_mem']}%", "band": "good"},
-                            {"id": "vram", "label": "VRAM", "value": f"{smi['mem_used_mib']} / {smi['mem_total_mib']} MiB", "band": "good"},
-                            {"id": "gpu_power", "label": "GPU power / limit", "value": f"{smi['power_w']} W / {smi['power_limit_w']} W", "band": "good"},
-                            {"id": "system_w", "label": "system power (est.)", "value": f"{sys_w} W", "band": "good"},
-                        ],
-                    }
-                ],
+                "totals": {
+                    "online": len(online_hosts),
+                    "hosts": len(all_hosts),
+                    "gpu_w": round(sum(float(h.get("power_w") or 0.0) for h in online_hosts), 1),
+                    "system_w": round(sum(float(h.get("system_w") or 0.0) for h in online_hosts), 1),
+                },
+                "hosts": all_hosts,
             }
         )
 
@@ -1062,7 +1157,22 @@ def build_vlm_node_bridge_app(
         err = _auth(req)
         if err is not None:
             return err
-        q = await _gate_queue()
+        q_holder: dict[str, Any] = {}
+        vc_holder: dict[str, Any] = {}
+
+        async def _g_q() -> None:
+            q_holder["q"] = await _gate_queue()
+
+        async def _c_cl() -> None:
+            vc_holder["cl"] = await _cluster_get("/api/gpu/cluster")
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(_g_q)
+            if has_vlm_cluster:
+                tg.start_soon(_c_cl)
+
+        q = q_holder.get("q") or {}
+        vc_cl = vc_holder.get("cl") or {}
         smi = (
             {"util_gpu": None, "mem_used_mib": None, "mem_total_mib": None, "temp_c": None, "power_w": 0.0}
             if is_foundry
@@ -1072,58 +1182,78 @@ def build_vlm_node_bridge_app(
         pending = sum(int(v or 0) for v in depth.values())
         inf = q.get("inFlight")
         consuming = inf is not None
+        local_node = {
+            "host": node_name,
+            "label": gpu_label,
+            "provider": "azure-ai-foundry" if is_foundry else "vllm",
+            "online": bool(q),
+            "resident": _resident_label(q),
+            "depth": depth,
+            "in_flight_lane": (inf or {}).get("lane"),
+            "leased_by": "CI lease" if q.get("lease") else None,
+            "consuming": consuming,
+            "gate_configured": True,
+            "gate_online": bool(q),
+            "util_gpu": smi["util_gpu"],
+            "mem_used_mib": smi["mem_used_mib"],
+            "mem_total_mib": smi["mem_total_mib"],
+            "temp_c": smi["temp_c"],
+            "power_w": smi["power_w"],
+            "gen_tok_s": last_tps["gen_tok_s"] or None,
+        }
+        vc_nodes = [
+            n for n in (vc_cl.get("nodes") or []) if isinstance(n, dict) and n.get("host") != node_name
+        ]
+        all_nodes = [local_node, *vc_nodes]
+        vc_tot = vc_cl.get("totals") if isinstance(vc_cl.get("totals"), dict) else {}
+        vc_cq = ((vc_cl.get("flap") or {}).get("cluster_queue") or {}) if isinstance(vc_cl.get("flap"), dict) else {}
+        vc_by_lane = vc_cq.get("queuedByLane") if isinstance(vc_cq.get("queuedByLane"), dict) else {}
+        merged_by_lane = {
+            k.upper(): int(v or 0) + int(vc_by_lane.get(k.upper()) or 0)
+            for k, v in depth.items()
+        }
+        measured_nodes = [n for n in all_nodes if n.get("gen_tok_s")]
+        total_tps = round(sum(float(n["gen_tok_s"]) for n in measured_nodes), 1) if measured_nodes else None
+        online_nodes_n = sum(1 for n in all_nodes if n.get("online"))
+        consuming_n = sum(1 for n in all_nodes if n.get("consuming"))
+        drain_waiting = int(vc_tot.get("drain_waiting") or 0)
+        cluster_queued = pending + int(vc_tot.get("cluster_queued") or 0)
+        gate_pending = pending + int(vc_tot.get("gate_pending") or 0)
+        waiting_total = pending + int(vc_tot.get("waiting") or 0)
         return JSONResponse(
             {
                 "generated": int(time.time()),
                 "flap": {
                     "configured": True,
-                    "online": bool(q),
+                    "online": bool(q) or bool(vc_nodes),
                     "armed": True,
                     "cluster_queue": {
-                        "queued": pending,
-                        "claimed": 1 if consuming else 0,
-                        "done": int(last_tps["samples"]),
-                        "queuedByLane": {k.upper(): int(v or 0) for k, v in depth.items()},
+                        "queued": pending + int(vc_cq.get("queued") or 0),
+                        "claimed": (1 if consuming else 0) + int(vc_cq.get("claimed") or 0),
+                        "done": int(last_tps["samples"]) + int(vc_cq.get("done") or 0),
+                        "queuedByLane": merged_by_lane,
                     },
                 },
-                "drain": {"connected": True, "phase": "running" if consuming else "idle", "staged_waiting": 0, "library_waiting": 0},
+                "drain": vc_cl.get("drain")
+                if isinstance(vc_cl.get("drain"), dict)
+                else {"connected": True, "phase": "running" if consuming_n else "idle", "staged_waiting": 0, "library_waiting": 0},
                 "totals": {
-                    "drain_waiting": 0,
-                    "cluster_queued": pending,
-                    "gate_pending": pending,
-                    "waiting": pending,
-                    "in_flight": 1 if consuming else 0,
-                    "nodes_consuming": 1 if consuming else 0,
-                    "nodes_online": 1 if q else 0,
-                    "nodes_total": 1,
+                    "drain_waiting": drain_waiting,
+                    "cluster_queued": cluster_queued,
+                    "gate_pending": gate_pending,
+                    "waiting": waiting_total,
+                    "in_flight": consuming_n,
+                    "nodes_consuming": consuming_n,
+                    "nodes_online": online_nodes_n,
+                    "nodes_total": len(all_nodes),
                 },
                 "throughput": {
-                    "gen_tok_s": last_tps["gen_tok_s"] or None,
-                    "source": "azure-ai-foundry" if is_foundry else "nodes",
-                    "nodes_measured": 1 if last_tps["gen_tok_s"] else 0,
-                    "nodes_online": 1 if q else 0,
+                    "gen_tok_s": total_tps,
+                    "source": "hybrid" if (is_foundry and has_vlm_cluster) else ("azure-ai-foundry" if is_foundry else "nodes"),
+                    "nodes_measured": len(measured_nodes),
+                    "nodes_online": online_nodes_n,
                 },
-                "nodes": [
-                    {
-                        "host": node_name,
-                        "label": gpu_label,
-                        "provider": "azure-ai-foundry" if is_foundry else "vllm",
-                        "online": bool(q),
-                        "resident": _resident_label(q),
-                        "depth": depth,
-                        "in_flight_lane": (inf or {}).get("lane"),
-                        "leased_by": "CI lease" if q.get("lease") else None,
-                        "consuming": consuming,
-                        "gate_configured": True,
-                        "gate_online": bool(q),
-                        "util_gpu": smi["util_gpu"],
-                        "mem_used_mib": smi["mem_used_mib"],
-                        "mem_total_mib": smi["mem_total_mib"],
-                        "temp_c": smi["temp_c"],
-                        "power_w": smi["power_w"],
-                        "gen_tok_s": last_tps["gen_tok_s"] or None,
-                    }
-                ],
+                "nodes": all_nodes,
             }
         )
 
@@ -1131,16 +1261,22 @@ def build_vlm_node_bridge_app(
         err = _auth(req)
         if err is not None:
             return err
+        seen: set[str] = set()
+        items: list[dict[str, Any]] = []
         if is_foundry:
-            return JSONResponse(
-                {
-                    "object": "list",
-                    "data": [
-                        {"id": m, "object": "model", "owned_by": "azure-ai-foundry", "context_length": 128000}
-                        for m in deployed_models
-                    ],
-                }
-            )
+            for m in deployed_models:
+                seen.add(m)
+                items.append(
+                    {"id": m, "object": "model", "owned_by": "azure-ai-foundry", "context_length": 128000}
+                )
+        if has_vlm_cluster:
+            vc_mod = await _cluster_get("/api/vlm/v1/models")
+            for m in vc_mod.get("data") or []:
+                if isinstance(m, dict) and m.get("id") and m["id"] not in seen and m["id"] != "auto":
+                    seen.add(str(m["id"]))
+                    items.append(m)
+        if items:
+            return JSONResponse({"object": "list", "data": items})
         with suppress(httpx.HTTPError, ValueError, OSError):
             async with httpx.AsyncClient(timeout=httpx.Timeout(4.0)) as client:
                 r = await client.get(
@@ -1157,16 +1293,18 @@ def build_vlm_node_bridge_app(
             return err
         return JSONResponse({"model_info": {"general.context_length": 128000}})
 
-    async def foundry_internal_ep(req: Request) -> Response:
+    def _valid_internal_call(req: Request) -> bool:
         nonce = str(req.path_params.get("nonce") or "")
         client_host = (req.client.host if req.client else "") or ""
-        if (
-            not is_foundry
-            or client_host not in {"127.0.0.1", "::1", "testclient"}
-            or not hmac.compare_digest(nonce.encode("utf-8"), internal_nonce.encode("utf-8"))
-        ):
+        return client_host in {"127.0.0.1", "::1", "testclient"} and hmac.compare_digest(
+            nonce.encode("utf-8"), internal_nonce.encode("utf-8")
+        )
+
+    async def foundry_internal_ep(req: Request) -> Response:
+        if not is_foundry or not _valid_internal_call(req):
             return JSONResponse({"error": "forbidden"}, status_code=403)
         raw_body = await req.json()
+        raw_body.pop("_x_vlm_host", None)
         norm_body = _normalize_foundry_payload(raw_body, default_model=default_model)
         try:
             f_headers = {
@@ -1187,10 +1325,37 @@ def build_vlm_node_bridge_app(
                     }
                     resp = await client.post(f_chat_url, headers=mi_hd, json=norm_body)
         except (httpx.HTTPError, ValueError, OSError, RuntimeError) as exc:
-            msg = _redact(str(exc), foundry_api_key, gate_token)
+            msg = _redact(str(exc), foundry_api_key, gate_token, vc_key)
             return JSONResponse({"error": f"Azure AI Foundry unreachable: {msg}"}, status_code=502)
         return Response(
-            content=_redact(resp.text, foundry_api_key, gate_token).encode("utf-8"),
+            content=_redact(resp.text, foundry_api_key, gate_token, vc_key).encode("utf-8"),
+            status_code=resp.status_code,
+            media_type="application/json",
+        )
+
+    async def vlm_cluster_internal_ep(req: Request) -> Response:
+        if not has_vlm_cluster or not _valid_internal_call(req):
+            return JSONResponse({"error": "forbidden"}, status_code=403)
+        raw_body = await req.json()
+        pinned_host = str(raw_body.pop("_x_vlm_host", "") or "").strip()
+        raw_body["stream"] = False
+        raw_body.pop("stream_options", None)
+        hd: dict[str, str] = {"Content-Type": "application/json", "Accept": "application/json"}
+        if vc_key:
+            hd["Authorization"] = f"Bearer {vc_key}"
+        if pinned_host and pinned_host != "auto":
+            hd["X-Vlm-Host"] = pinned_host
+        try:
+            async with httpx.AsyncClient(
+                transport=vlm_cluster_transport,
+                timeout=httpx.Timeout(170.0),
+            ) as client:
+                resp = await client.post(f"{vc_base}/api/vlm/v1/chat/completions", headers=hd, json=raw_body)
+        except (httpx.HTTPError, ValueError, OSError) as exc:
+            msg = _redact(str(exc), foundry_api_key, gate_token, vc_key)
+            return JSONResponse({"error": f"VLM cluster unreachable: {msg}"}, status_code=502)
+        return Response(
+            content=_redact(resp.text, foundry_api_key, gate_token, vc_key).encode("utf-8"),
             status_code=resp.status_code,
             media_type="application/json",
         )
@@ -1203,17 +1368,25 @@ def build_vlm_node_bridge_app(
         wants_stream = bool(body.get("stream"))
         stream_opts = body.get("stream_options") if isinstance(body.get("stream_options"), dict) else {}
         include_usage = bool((stream_opts or {}).get("include_usage"))
-        if not body.get("model") or body.get("model") == "auto":
-            body["model"] = default_model
-        resolved_model = str(body["model"])
+        req_host = (req.headers.get("x-vlm-host") or "").strip()
+        raw_model = str(body.get("model") or "").strip()
+        use_cluster = _should_route_vlm_cluster(req_host, raw_model)
+        if use_cluster:
+            resolved_model = raw_model or "auto"
+            upstream_path = f"/_vlm_cluster/{internal_nonce}/v1/chat/completions"
+        else:
+            resolved_model = default_model if (not raw_model or raw_model == "auto") else raw_model
+            upstream_path = (
+                f"/_foundry/{internal_nonce}/v1/chat/completions"
+                if is_foundry
+                else "/v1/chat/completions"
+            )
         gate_body = dict(body)
+        gate_body["model"] = resolved_model
         gate_body["stream"] = False
         gate_body.pop("stream_options", None)
-        upstream_path = (
-            f"/_foundry/{internal_nonce}/v1/chat/completions"
-            if is_foundry
-            else "/v1/chat/completions"
-        )
+        if use_cluster and req_host and req_host != "auto":
+            gate_body["_x_vlm_host"] = req_host
         t0 = time.monotonic()
         # Submit job through real scripts/vlm_gate.py priority-0.5 `agent` lane!
         async with httpx.AsyncClient(timeout=httpx.Timeout(180.0)) as client:
@@ -1237,22 +1410,25 @@ def build_vlm_node_bridge_app(
                     comp = ans.get("result") if isinstance(ans, dict) and isinstance(ans.get("result"), dict) else ans
                     ct = int(((comp or {}).get("usage") or {}).get("completion_tokens") or 0)
                     tps = round(ct / dt, 1) if ct > 0 else last_tps["gen_tok_s"]
-                    if tps > 0:
-                        last_tps["gen_tok_s"] = tps
-                    last_tps["samples"] += 1
-                    last_tps["active_model"] = str(comp.get("model") or resolved_model)
-                    res_prefix = "foundry" if is_foundry else "vllm"
-                    gate_meta: dict[str, Any] = {
-                        "host": node_name,
-                        "resident": f"{res_prefix}/{resolved_model}",
-                        "lane": "agent",
-                        "priority": 0.5,
-                        "duration_ms": int(dt * 1000),
-                        "gen_tok_s": tps or None,
-                    }
-                    if is_foundry:
-                        gate_meta["provider"] = "azure-ai-foundry"
-                    comp["x_vlm_gate"] = gate_meta
+                    if use_cluster and isinstance(comp.get("x_vlm_gate"), dict):
+                        comp["x_vlm_gate"] = {**comp["x_vlm_gate"], "via_gate": node_name}
+                    else:
+                        if tps > 0:
+                            last_tps["gen_tok_s"] = tps
+                        last_tps["samples"] += 1
+                        last_tps["active_model"] = str(comp.get("model") or resolved_model)
+                        res_prefix = "foundry" if (is_foundry and not use_cluster) else "vllm"
+                        gate_meta: dict[str, Any] = {
+                            "host": req_host if (use_cluster and req_host and req_host != "auto") else node_name,
+                            "resident": f"{res_prefix}/{resolved_model}",
+                            "lane": "agent",
+                            "priority": 0.5,
+                            "duration_ms": int(dt * 1000),
+                            "gen_tok_s": tps or None,
+                        }
+                        if is_foundry and not use_cluster:
+                            gate_meta["provider"] = "azure-ai-foundry"
+                        comp["x_vlm_gate"] = gate_meta
                     if wants_stream:
                         return Response(
                             content=_completion_to_sse(comp, include_usage=include_usage),
@@ -1262,7 +1438,7 @@ def build_vlm_node_bridge_app(
                         )
                     return JSONResponse(comp)
                 if jr.status_code != 202:
-                    detail = _redact(jr.text[:400], foundry_api_key, gate_token)
+                    detail = _redact(jr.text[:400], foundry_api_key, gate_token, vc_key)
                     return JSONResponse({"error": detail}, status_code=502)
                 await anyio.sleep(0.08)
         return JSONResponse({"error": "vlm-gate job timed out"}, status_code=504)
@@ -1279,6 +1455,7 @@ def build_vlm_node_bridge_app(
             Route("/api/show", show_ep, methods=["POST"]),
             Route("/api/vlm/v1/chat/completions", chat_ep, methods=["POST"]),
             Route("/_foundry/{nonce}/v1/chat/completions", foundry_internal_ep, methods=["POST"]),
+            Route("/_vlm_cluster/{nonce}/v1/chat/completions", vlm_cluster_internal_ep, methods=["POST"]),
         ]
     )
 
@@ -1317,10 +1494,16 @@ def main(argv: list[str] | None = None) -> None:
         default=os.environ.get("AZURE_MANAGED_IDENTITY_CLIENT_ID", ""),
     )
     p_nb.add_argument("--foundry-region", default=os.environ.get("AZURE_LOCATION", ""))
+    p_nb.add_argument("--vlm-cluster-url", default=os.environ.get("VLM_CLUSTER_URL", ""))
 
     args = parser.parse_args(argv)
     if args.cmd == "relay":
-        app = build_vlm_relay_app(vlm_upstream_url=args.vlm_url, workspace_agent_url=args.workspace_url)
+        app = build_vlm_relay_app(
+            vlm_upstream_url=args.vlm_url,
+            workspace_agent_url=args.workspace_url,
+            gateway_token=os.environ.get("VLM_GATEWAY_TOKEN", ""),
+            upstream_api_key=os.environ.get("VLM_UPSTREAM_API_KEY", ""),
+        )
         uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
     elif args.cmd == "workspace-agent":
         tok = os.environ.get("WORKSPACE_AGENT_TOKEN", "").strip()
@@ -1359,6 +1542,8 @@ def main(argv: list[str] | None = None) -> None:
             foundry_auth_mode=args.foundry_auth_mode,
             managed_identity_client_id=args.managed_identity_client_id,
             foundry_region=args.foundry_region,
+            vlm_cluster_url=str(args.vlm_cluster_url or "").strip(),
+            vlm_cluster_api_key=os.environ.get("VLM_CLUSTER_API_KEY", "").strip(),
         )
         uvicorn.run(app, host=args.host, port=args.port, log_level="info")
 

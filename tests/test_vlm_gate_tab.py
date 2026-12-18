@@ -857,3 +857,200 @@ async def test_vlm_node_bridge_with_real_vlm_gate_and_azure_ai_foundry(tmp_path:
         f_srv.should_exit = True
         await asyncio.gather(b_task, f_task, return_exceptions=True)
 
+
+@pytest.mark.anyio
+async def test_hybrid_vlm_gate_combines_azure_foundry_and_vlm_machines_plus_authenticated_gateway(
+    tmp_path: Path,
+) -> None:
+    """Azure VLM Gate aggregates BOTH Azure AI Foundry (`gpt-4.1`, `gpt-5-mini`) AND our VLM machines (`mag02`, `chia01`, `hp02` via authenticated gateway)."""
+    import asyncio
+    import socket
+    import sys
+
+    import uvicorn
+
+    from hackathon.server.vlm_gate import build_vlm_node_bridge_app, build_vlm_relay_app
+
+    def _free_port() -> int:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            return int(s.getsockname()[1])
+
+    gate_port = _free_port()
+    bridge_port = _free_port()
+    foundry_port = _free_port()
+    cluster_port = _free_port()
+    gateway_port = _free_port()
+
+    gate_token = "hk-azure-gate-secret-1111"
+    foundry_key = "foundry-secret-key-2222"
+    gw_token = "gw-scoped-azure-bridge-token-3333"
+    lan_vlm_key = "lan-internal-hp02-action-token-4444"
+
+    vlm_cluster_app, vlm_cluster_calls = _make_fake_vlm_cluster_app(lan_vlm_key)
+    gateway_app = build_vlm_relay_app(
+        vlm_upstream_url=f"http://127.0.0.1:{cluster_port}",
+        workspace_agent_url="",
+        gateway_token=gw_token,
+        upstream_api_key=lan_vlm_key,
+    )
+
+    async def fake_foundry_chat(req: Request) -> JSONResponse:
+        if req.headers.get("api-key") != foundry_key:
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        body = await req.json()
+        model = str(body.get("model") or "gpt-4.1")
+        last_msg = (body.get("messages") or [{}])[-1].get("content", "")
+        return JSONResponse(
+            {
+                "id": "chatcmpl-f1",
+                "object": "chat.completion",
+                "model": model,
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": f"FOUNDRY:{model}:{last_msg}"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 6, "total_tokens": 16},
+            }
+        )
+
+    foundry_app = Starlette(routes=[Route("/openai/v1/chat/completions", fake_foundry_chat, methods=["POST"])])
+
+    bridge_app = build_vlm_node_bridge_app(
+        gate_url=f"http://127.0.0.1:{gate_port}",
+        upstream_url=f"http://127.0.0.1:{bridge_port}",
+        gate_token=gate_token,
+        node_name="ucc-team2-foundry",
+        gpu_label="Azure AI Foundry (switzerlandnorth)",
+        default_model="gpt-4.1",
+        foundry_endpoint=f"http://127.0.0.1:{foundry_port}",
+        foundry_api_key=foundry_key,
+        foundry_models=["gpt-4.1", "gpt-5-mini"],
+        foundry_region="switzerlandnorth",
+        vlm_cluster_url=f"http://127.0.0.1:{gateway_port}",
+        vlm_cluster_api_key=gw_token,
+    )
+
+    c_srv = uvicorn.Server(uvicorn.Config(vlm_cluster_app, host="127.0.0.1", port=cluster_port, log_level="error"))
+    gw_srv = uvicorn.Server(uvicorn.Config(gateway_app, host="127.0.0.1", port=gateway_port, log_level="error"))
+    f_srv = uvicorn.Server(uvicorn.Config(foundry_app, host="127.0.0.1", port=foundry_port, log_level="error"))
+    b_srv = uvicorn.Server(uvicorn.Config(bridge_app, host="127.0.0.1", port=bridge_port, log_level="error"))
+    tasks = [
+        asyncio.create_task(c_srv.serve()),
+        asyncio.create_task(gw_srv.serve()),
+        asyncio.create_task(f_srv.serve()),
+        asyncio.create_task(b_srv.serve()),
+    ]
+    gate_proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-I",
+        str(REPO_ROOT / "scripts" / "vlm_gate.py"),
+        "--listen-host",
+        "127.0.0.1",
+        "--listen-port",
+        str(gate_port),
+        "--llama-upstream-host",
+        "127.0.0.1",
+        "--llama-upstream-port",
+        str(bridge_port),
+        "--state-file",
+        str(tmp_path / "hybrid-gate" / "state.json"),
+        "--rung-timeout",
+        "30",
+        env={"VLM_GATE_TOKEN": gate_token, "PATH": "/usr/bin:/bin"},
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+
+    try:
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{bridge_port}", timeout=15.0) as client:
+            for _ in range(50):
+                try:
+                    r1 = await client.get("/healthz")
+                    r2 = await client.get(f"http://127.0.0.1:{gateway_port}/healthz")
+                    r3 = await client.get(f"http://127.0.0.1:{gate_port}/{gate_token}/queue")
+                    if r1.status_code == 200 and r2.status_code == 200 and r3.status_code == 200:
+                        break
+                except httpx.HTTPError:
+                    pass
+                await asyncio.sleep(0.05)
+
+            # 1. Gateway fail-closed auth: blocks anonymous/wrong-token, swaps gw_token -> lan_vlm_key upstream
+            assert (await client.get(f"http://127.0.0.1:{gateway_port}/api/vlm/status")).status_code == 401
+            assert (
+                await client.get(
+                    f"http://127.0.0.1:{gateway_port}/api/vlm/status",
+                    headers={"Authorization": "Bearer wrong-tok"},
+                )
+            ).status_code == 403
+            assert (
+                await client.get(
+                    f"http://127.0.0.1:{gateway_port}/api/vlm/status",
+                    headers={"Authorization": f"Bearer {gw_token}"},
+                )
+            ).status_code == 200
+            assert (await client.post("/_vlm_cluster/wrong/v1/chat/completions", json={})).status_code in (403, 404)
+
+            auth_hd = {"Authorization": f"Bearer {gate_token}"}
+
+            # 2. Combined models list: Azure AI Foundry (`gpt-4.1`, `gpt-5-mini`) + our VLM machines (`Qwen4-35B-A3B-UD-IQ4_XS`)
+            r_mod = await client.get("/api/vlm/v1/models", headers=auth_hd)
+            assert r_mod.status_code == 200
+            m_ids = [m["id"] for m in r_mod.json()["data"]]
+            assert "gpt-4.1" in m_ids
+            assert "gpt-5-mini" in m_ids
+            assert "Qwen4-35B-A3B-UD-IQ4_XS" in m_ids
+
+            # 3. Combined telemetry: both `ucc-team2-foundry` AND `mag02` (`RTX 4060 Ti`) appear in status, gpu, cluster
+            st = (await client.get("/api/vlm/status", headers=auth_hd)).json()
+            gpu = (await client.get("/api/gpu", headers=auth_hd)).json()
+            cl = (await client.get("/api/gpu/cluster", headers=auth_hd)).json()
+            assert st["router"]["mode"] == "vlm-gate-hybrid"
+            assert {h["host"] for h in st["hosts"]} == {"ucc-team2-foundry", "mag02"}
+            assert {h["host"] for h in gpu["hosts"]} == {"ucc-team2-foundry", "mag02"}
+            assert gpu["totals"]["online"] == 2
+            assert gpu["totals"]["gpu_w"] == 7.0
+            assert {n["host"] for n in cl["nodes"]} == {"ucc-team2-foundry", "mag02"}
+            assert cl["totals"]["nodes_online"] == 2
+            raw_tel = json.dumps([st, gpu, cl])
+            for secret_val in (gate_token, foundry_key, gw_token, lan_vlm_key):
+                assert secret_val not in raw_tel
+
+            # 4. Route to Azure AI Foundry (`gpt-4.1`) through scripts/vlm_gate.py
+            r_f = await client.post(
+                "/api/vlm/v1/chat/completions",
+                headers=auth_hd,
+                json={"model": "gpt-4.1", "messages": [{"role": "user", "content": "ping foundry"}]},
+            )
+            assert r_f.status_code == 200
+            assert r_f.json()["choices"][0]["message"]["content"] == "FOUNDRY:gpt-4.1:ping foundry"
+            assert r_f.json()["x_vlm_gate"]["host"] == "ucc-team2-foundry"
+
+            # 5. Route to our VLM machine (`Qwen4-35B-A3B-UD-IQ4_XS` on `mag02`) through scripts/vlm_gate.py -> authenticated gateway
+            r_v = await client.post(
+                "/api/vlm/v1/chat/completions",
+                headers={**auth_hd, "X-Vlm-Host": "mag02"},
+                json={"model": "Qwen4-35B-A3B-UD-IQ4_XS", "messages": [{"role": "user", "content": "ping mag02"}]},
+            )
+            assert r_v.status_code == 200, r_v.text
+            assert r_v.json()["choices"][0]["message"]["content"] == "VLM-REPLY: ping mag02"
+            assert r_v.json()["x_vlm_gate"]["host"] == "mag02"
+            assert len(vlm_cluster_calls) == 1
+            assert vlm_cluster_calls[0]["headers"].get("x-vlm-host") == "mag02"
+            assert vlm_cluster_calls[0]["headers"].get("authorization") == f"Bearer {lan_vlm_key}"
+
+            # 6. Streaming SSE (`stream=True`) against our VLM machine (`Qwen4-35B-A3B-UD-IQ4_XS`) for Hermes CLI
+            r_vsse = await client.post(
+                "/api/vlm/v1/chat/completions",
+                headers=auth_hd,
+                json={"model": "Qwen4-35B-A3B-UD-IQ4_XS", "stream": True, "messages": [{"role": "user", "content": "stream vlm"}]},
+            )
+            assert r_vsse.status_code == 200
+            assert "text/event-stream" in r_vsse.headers.get("content-type", "")
+            assert "VLM-REPLY: stream vlm" in r_vsse.text
+            assert "data: [DONE]" in r_vsse.text
+    finally:
+        gate_proc.terminate()
+        await asyncio.wait_for(gate_proc.wait(), timeout=5.0)
+        for s in (b_srv, f_srv, gw_srv, c_srv):
+            s.should_exit = True
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
