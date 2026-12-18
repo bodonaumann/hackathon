@@ -7,12 +7,14 @@ import hmac
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import time
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import anyio
 import httpx
@@ -716,6 +718,176 @@ def _sample_nvidia_smi() -> dict[str, Any]:
         }
 
 
+# ---------------------------------------------------------------------------
+# 3b. Azure AI Foundry Auth & Payload Adapter (behind scripts/vlm_gate.py)
+# ---------------------------------------------------------------------------
+
+DEFAULT_IMDS_TOKEN_URL = "http://169.254.169.254/metadata/identity/oauth2/token"
+FOUNDRY_COGNITIVE_RESOURCE = "https://cognitiveservices.azure.com/"
+_REASONING_PREFIXES = ("gpt-5", "o1", "o3", "o4")
+
+
+def _is_reasoning_model(model: str) -> bool:
+    m = model.strip().lower().rsplit("/", 1)[-1]
+    return any(m == p or m.startswith(f"{p}-") for p in _REASONING_PREFIXES)
+
+
+def _foundry_chat_url(endpoint: str) -> str:
+    ep = endpoint.strip().rstrip("/")
+    if "/chat/completions" in ep:
+        return ep
+    if ep.endswith("/openai/v1"):
+        return f"{ep}/chat/completions"
+    return f"{ep}/openai/v1/chat/completions"
+
+
+def _normalize_foundry_payload(body: dict[str, Any], *, default_model: str) -> dict[str, Any]:
+    out = dict(body)
+    raw_model = str(out.get("model") or "").strip()
+    chosen = default_model if (not raw_model or raw_model in {"auto", "llama/S2", "llama-s2"}) else raw_model
+    out["model"] = chosen
+    # scripts/vlm_gate.py buffers one full upstream response per job; node-bridge re-streams SSE when requested.
+    out["stream"] = False
+    out.pop("stream_options", None)
+    if _is_reasoning_model(chosen):
+        popped_max = out.pop("max_tokens", None)
+        cur_max = out.get("max_completion_tokens", popped_max)
+        if cur_max is not None:
+            with suppress(TypeError, ValueError):
+                # ponytail: 512 floor prevents reasoning tokens from starving short max_tokens budgets
+                out["max_completion_tokens"] = max(512, int(cur_max))
+        if "temperature" in out:
+            with suppress(TypeError, ValueError):
+                if float(out["temperature"]) != 1.0:
+                    out.pop("temperature", None)
+        if chosen.lower().startswith(("gpt-5", "o3", "o4")):
+            out.setdefault("reasoning_effort", "low")
+    return out
+
+
+def _completion_to_sse(comp: dict[str, Any], *, include_usage: bool = False) -> bytes:
+    cid = str(comp.get("id") or f"chatcmpl-{secrets.token_hex(6)}")
+    created = int(comp.get("created") or time.time())
+    model = str(comp.get("model") or "gpt-4.1")
+    choice = ((comp.get("choices") or [{}])[0]) if isinstance(comp, dict) else {}
+    msg = (choice.get("message") or {}) if isinstance(choice, dict) else {}
+    finish = str((choice.get("finish_reason") if isinstance(choice, dict) else None) or "stop")
+
+    delta: dict[str, Any] = {"role": str(msg.get("role") or "assistant")}
+    if msg.get("content") is not None:
+        delta["content"] = msg.get("content")
+    raw_tools = msg.get("tool_calls")
+    if isinstance(raw_tools, list) and raw_tools:
+        delta["tool_calls"] = [
+            {"index": idx, **tc} if isinstance(tc, dict) and "index" not in tc else tc
+            for idx, tc in enumerate(raw_tools)
+        ]
+
+    frames = [
+        {
+            "id": cid,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model,
+            "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
+        },
+        {
+            "id": cid,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model,
+            "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
+        },
+    ]
+    if include_usage and isinstance(comp.get("usage"), dict):
+        frames.append(
+            {
+                "id": cid,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model,
+                "choices": [],
+                "usage": comp["usage"],
+            }
+        )
+    buf = "".join(f"data: {json.dumps(f, separators=(',', ':'))}\n\n" for f in frames)
+    return (buf + "data: [DONE]\n\n").encode("utf-8")
+
+
+class FoundryTokenProvider:
+    """Provides `api-key` or cached Azure IMDS Managed Identity bearer headers for Azure AI Foundry."""
+
+    def __init__(
+        self,
+        *,
+        api_key: str = "",
+        auth_mode: str = "auto",
+        managed_identity_client_id: str = "",
+        imds_token_url: str = DEFAULT_IMDS_TOKEN_URL,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self.api_key = api_key.strip()
+        self.auth_mode = (auth_mode or "auto").strip().lower()
+        self.managed_identity_client_id = managed_identity_client_id.strip()
+        self.imds_token_url = imds_token_url
+        self._transport = transport
+        self._cached_token: str = ""
+        self._expires_at: float = 0.0
+        self._lock = anyio.Lock()
+
+    async def auth_headers(self, *, force_managed_identity: bool = False) -> dict[str, str]:
+        use_key = (
+            bool(self.api_key)
+            and not force_managed_identity
+            and self.auth_mode != "managed-identity"
+        )
+        if use_key:
+            return {"api-key": self.api_key}
+        if self.api_key and self.auth_mode == "managed-identity" and not self.managed_identity_client_id and self.imds_token_url == DEFAULT_IMDS_TOKEN_URL:
+            # Fallback if managed-identity requested without client_id on non-Azure host with key present
+            pass
+
+        now = time.time()
+        if self._cached_token and now < self._expires_at - 300:
+            return {"Authorization": f"Bearer {self._cached_token}"}
+
+        async with self._lock:
+            now = time.time()
+            if self._cached_token and now < self._expires_at - 300:
+                return {"Authorization": f"Bearer {self._cached_token}"}
+            params: dict[str, str] = {
+                "api-version": "2018-02-01",
+                "resource": FOUNDRY_COGNITIVE_RESOURCE,
+            }
+            if self.managed_identity_client_id:
+                params["client_id"] = self.managed_identity_client_id
+            try:
+                async with httpx.AsyncClient(
+                    transport=self._transport,
+                    timeout=httpx.Timeout(5.0),
+                ) as client:
+                    resp = await client.get(
+                        self.imds_token_url,
+                        params=params,
+                        headers={"Metadata": "true"},
+                    )
+                if resp.status_code == 200:
+                    data = resp.json()
+                    tok = str(data.get("access_token") or "").strip()
+                    exp = float(data.get("expires_on") or (now + 3600))
+                    if tok:
+                        self._cached_token = tok
+                        self._expires_at = exp
+                        return {"Authorization": f"Bearer {tok}"}
+            except (httpx.HTTPError, ValueError, OSError):
+                if self.api_key:
+                    return {"api-key": self.api_key}
+                raise
+            if self.api_key:
+                return {"api-key": self.api_key}
+            raise RuntimeError(f"Azure IMDS token request failed (HTTP {resp.status_code})")
+
+
 def build_vlm_node_bridge_app(
     *,
     gate_url: str,
@@ -724,11 +896,42 @@ def build_vlm_node_bridge_app(
     node_name: str = "vm-hackathon-h100-1",
     gpu_label: str = "H100 80GB",
     default_model: str = "Qwen/Qwen3-32B-FP8",
+    foundry_endpoint: str = "",
+    foundry_api_key: str = "",
+    foundry_models: list[str] | None = None,
+    foundry_auth_mode: str = "auto",
+    managed_identity_client_id: str = "",
+    foundry_region: str = "",
+    imds_token_url: str = DEFAULT_IMDS_TOKEN_URL,
+    foundry_transport: httpx.AsyncBaseTransport | None = None,
 ) -> Starlette:
-    """Wraps local `scripts/vlm_gate.py` (:11435) + loopback vLLM (:8000) into /api/vlm/* & /api/gpu*."""
+    """Wraps local `scripts/vlm_gate.py` (:11435) + loopback vLLM (:8000) OR Azure AI Foundry into /api/vlm/* & /api/gpu*."""
     g_base = gate_url.rstrip("/")
     u_base = upstream_url.rstrip("/")
-    last_tps: dict[str, float] = {"gen_tok_s": 0.0, "samples": 0}
+    f_endpoint = foundry_endpoint.strip().rstrip("/")
+    is_foundry = bool(f_endpoint)
+    f_chat_url = _foundry_chat_url(f_endpoint) if is_foundry else ""
+    f_host = (urlparse(f_endpoint).hostname or node_name) if is_foundry else ""
+    deployed_models: list[str] = [
+        m.strip() for m in (foundry_models or []) if isinstance(m, str) and m.strip()
+    ]
+    if is_foundry and default_model and default_model not in deployed_models:
+        deployed_models.insert(0, default_model)
+    internal_nonce = secrets.token_urlsafe(24)
+    # Prefer API key when present unless pure managed-identity without key is configured
+    eff_auth_mode = (
+        "api-key"
+        if (foundry_api_key.strip() and foundry_auth_mode != "managed-identity")
+        else foundry_auth_mode
+    )
+    token_provider = FoundryTokenProvider(
+        api_key=foundry_api_key,
+        auth_mode=eff_auth_mode,
+        managed_identity_client_id=managed_identity_client_id,
+        imds_token_url=imds_token_url,
+        transport=foundry_transport,
+    )
+    last_tps: dict[str, Any] = {"gen_tok_s": 0.0, "samples": 0, "active_model": default_model}
 
     def _auth(req: Request) -> JSONResponse | None:
         ok, code = _verify_bearer(req.headers.get("authorization"), gate_token)
@@ -744,12 +947,28 @@ def build_vlm_node_bridge_app(
                     return r.json()
         return {}
 
+    def _resident_label(q: dict[str, Any]) -> str:
+        if is_foundry:
+            return f"foundry/{last_tps['active_model']}"
+        return str(q.get("resident") or f"vllm/{default_model}")
+
     async def status_ep(req: Request) -> JSONResponse:
         err = _auth(req)
         if err is not None:
             return err
         q = await _gate_queue()
         in_flight = q.get("inFlight")
+        router_info: dict[str, Any] = (
+            {
+                "mode": "vlm-gate-foundry",
+                "provider": "azure-ai-foundry",
+                "endpoint": f_host,
+                "region": foundry_region or None,
+                "models": deployed_models,
+            }
+            if is_foundry
+            else {"mode": "vlm-gate-priority"}
+        )
         return JSONResponse(
             {
                 "lane": "operator",
@@ -757,15 +976,16 @@ def build_vlm_node_bridge_app(
                 "agent_lane": "agent",
                 "agent_priority": 0.5,
                 "openai_base_path": "/api/vlm/v1",
-                "router": {"mode": "vlm-gate-priority"},
+                "router": router_info,
                 "hosts": [
                     {
                         "host": node_name,
                         "label": gpu_label,
+                        "provider": "azure-ai-foundry" if is_foundry else "vllm",
                         "gate_configured": True,
                         "online": bool(q),
                         "gate_online": bool(q),
-                        "resident": q.get("resident") or "llama/S2",
+                        "resident": _resident_label(q) if is_foundry else (q.get("resident") or "llama/S2"),
                         "consuming": in_flight is not None,
                         "in_flight_lane": (in_flight or {}).get("lane"),
                         "leased_by": "lease" if q.get("lease") else None,
@@ -779,6 +999,32 @@ def build_vlm_node_bridge_app(
         err = _auth(req)
         if err is not None:
             return err
+        if is_foundry:
+            tps_val = f"{last_tps['gen_tok_s']} tok/s" if last_tps["gen_tok_s"] else "ready"
+            return JSONResponse(
+                {
+                    "generated": int(time.time()),
+                    "totals": {"online": 1, "hosts": 1, "gpu_w": 0.0, "system_w": 0.0},
+                    "hosts": [
+                        {
+                            "host": node_name,
+                            "label": gpu_label,
+                            "provider": "azure-ai-foundry",
+                            "online": True,
+                            "age_s": 1,
+                            "power_w": 0.0,
+                            "system_w": 0.0,
+                            "tiles": [
+                                {"id": "provider", "label": "Provider", "value": "Azure AI Foundry", "band": "good"},
+                                {"id": "endpoint", "label": "Foundry Account", "value": f_host, "band": "good"},
+                                {"id": "region", "label": "Region", "value": foundry_region or "azure", "band": "good"},
+                                {"id": "models", "label": "Deployments", "value": ", ".join(deployed_models), "band": "good"},
+                                {"id": "throughput", "label": "Throughput", "value": tps_val, "band": "good"},
+                            ],
+                        }
+                    ],
+                }
+            )
         smi = await anyio.to_thread.run_sync(_sample_nvidia_smi)
         sys_w = round(smi["power_w"] + 115.0, 1)
         temp_band = "bad" if smi["temp_c"] >= 83 else ("warn" if smi["temp_c"] >= 75 else "good")
@@ -811,7 +1057,11 @@ def build_vlm_node_bridge_app(
         if err is not None:
             return err
         q = await _gate_queue()
-        smi = await anyio.to_thread.run_sync(_sample_nvidia_smi)
+        smi = (
+            {"util_gpu": None, "mem_used_mib": None, "mem_total_mib": None, "temp_c": None, "power_w": 0.0}
+            if is_foundry
+            else await anyio.to_thread.run_sync(_sample_nvidia_smi)
+        )
         depth = q.get("depth") or {"prod": 0, "operator": 0, "agent": 0, "study": 0, "batch": 0}
         pending = sum(int(v or 0) for v in depth.values())
         inf = q.get("inFlight")
@@ -843,7 +1093,7 @@ def build_vlm_node_bridge_app(
                 },
                 "throughput": {
                     "gen_tok_s": last_tps["gen_tok_s"] or None,
-                    "source": "nodes",
+                    "source": "azure-ai-foundry" if is_foundry else "nodes",
                     "nodes_measured": 1 if last_tps["gen_tok_s"] else 0,
                     "nodes_online": 1 if q else 0,
                 },
@@ -851,8 +1101,9 @@ def build_vlm_node_bridge_app(
                     {
                         "host": node_name,
                         "label": gpu_label,
+                        "provider": "azure-ai-foundry" if is_foundry else "vllm",
                         "online": bool(q),
-                        "resident": q.get("resident") or f"vllm/{default_model}",
+                        "resident": _resident_label(q),
                         "depth": depth,
                         "in_flight_lane": (inf or {}).get("lane"),
                         "leased_by": "CI lease" if q.get("lease") else None,
@@ -874,6 +1125,16 @@ def build_vlm_node_bridge_app(
         err = _auth(req)
         if err is not None:
             return err
+        if is_foundry:
+            return JSONResponse(
+                {
+                    "object": "list",
+                    "data": [
+                        {"id": m, "object": "model", "owned_by": "azure-ai-foundry", "context_length": 128000}
+                        for m in deployed_models
+                    ],
+                }
+            )
         with suppress(httpx.HTTPError, ValueError, OSError):
             async with httpx.AsyncClient(timeout=httpx.Timeout(4.0)) as client:
                 r = await client.get(
@@ -884,14 +1145,69 @@ def build_vlm_node_bridge_app(
                     return JSONResponse(r.json())
         return JSONResponse({"object": "list", "data": [{"id": default_model, "object": "model"}]})
 
-    async def chat_ep(req: Request) -> JSONResponse:
+    async def show_ep(req: Request) -> JSONResponse:
+        err = _auth(req)
+        if err is not None:
+            return err
+        return JSONResponse({"model_info": {"general.context_length": 128000}})
+
+    async def foundry_internal_ep(req: Request) -> Response:
+        nonce = str(req.path_params.get("nonce") or "")
+        client_host = (req.client.host if req.client else "") or ""
+        if (
+            not is_foundry
+            or client_host not in {"127.0.0.1", "::1", "testclient"}
+            or not hmac.compare_digest(nonce.encode("utf-8"), internal_nonce.encode("utf-8"))
+        ):
+            return JSONResponse({"error": "forbidden"}, status_code=403)
+        raw_body = await req.json()
+        norm_body = _normalize_foundry_payload(raw_body, default_model=default_model)
+        try:
+            f_headers = {
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                **(await token_provider.auth_headers()),
+            }
+            async with httpx.AsyncClient(
+                transport=foundry_transport,
+                timeout=httpx.Timeout(170.0),
+            ) as client:
+                resp = await client.post(f_chat_url, headers=f_headers, json=norm_body)
+                if resp.status_code in (401, 403) and foundry_api_key and managed_identity_client_id:
+                    mi_hd = {
+                        "Content-Type": "application/json",
+                        "Accept": "application/json",
+                        **(await token_provider.auth_headers(force_managed_identity=True)),
+                    }
+                    resp = await client.post(f_chat_url, headers=mi_hd, json=norm_body)
+        except (httpx.HTTPError, ValueError, OSError, RuntimeError) as exc:
+            msg = _redact(str(exc), foundry_api_key, gate_token)
+            return JSONResponse({"error": f"Azure AI Foundry unreachable: {msg}"}, status_code=502)
+        return Response(
+            content=_redact(resp.text, foundry_api_key, gate_token).encode("utf-8"),
+            status_code=resp.status_code,
+            media_type="application/json",
+        )
+
+    async def chat_ep(req: Request) -> Response:
         err = _auth(req)
         if err is not None:
             return err
         body = await req.json()
+        wants_stream = bool(body.get("stream"))
+        stream_opts = body.get("stream_options") if isinstance(body.get("stream_options"), dict) else {}
+        include_usage = bool((stream_opts or {}).get("include_usage"))
         if not body.get("model") or body.get("model") == "auto":
             body["model"] = default_model
-        body["stream"] = False
+        resolved_model = str(body["model"])
+        gate_body = dict(body)
+        gate_body["stream"] = False
+        gate_body.pop("stream_options", None)
+        upstream_path = (
+            f"/_foundry/{internal_nonce}/v1/chat/completions"
+            if is_foundry
+            else "/v1/chat/completions"
+        )
         t0 = time.monotonic()
         # Submit job through real scripts/vlm_gate.py priority-0.5 `agent` lane!
         async with httpx.AsyncClient(timeout=httpx.Timeout(180.0)) as client:
@@ -900,9 +1216,9 @@ def build_vlm_node_bridge_app(
                 headers={
                     "Content-Type": "application/json",
                     "Authorization": f"Bearer {gate_token}",
-                    "X-Upstream-Path": "/v1/chat/completions",
+                    "X-Upstream-Path": upstream_path,
                 },
-                content=json.dumps(body).encode("utf-8"),
+                content=json.dumps(gate_body).encode("utf-8"),
             )
             if sub.status_code != 202:
                 return JSONResponse({"error": f"vlm-gate rejected job ({sub.status_code})"}, status_code=sub.status_code)
@@ -918,28 +1234,45 @@ def build_vlm_node_bridge_app(
                     if tps > 0:
                         last_tps["gen_tok_s"] = tps
                     last_tps["samples"] += 1
-                    comp["x_vlm_gate"] = {
+                    last_tps["active_model"] = str(comp.get("model") or resolved_model)
+                    res_prefix = "foundry" if is_foundry else "vllm"
+                    gate_meta: dict[str, Any] = {
                         "host": node_name,
-                        "resident": f"vllm/{body['model']}",
+                        "resident": f"{res_prefix}/{resolved_model}",
                         "lane": "agent",
                         "priority": 0.5,
                         "duration_ms": int(dt * 1000),
                         "gen_tok_s": tps or None,
                     }
+                    if is_foundry:
+                        gate_meta["provider"] = "azure-ai-foundry"
+                    comp["x_vlm_gate"] = gate_meta
+                    if wants_stream:
+                        return Response(
+                            content=_completion_to_sse(comp, include_usage=include_usage),
+                            status_code=200,
+                            media_type="text/event-stream",
+                            headers={"Cache-Control": "no-cache"},
+                        )
                     return JSONResponse(comp)
                 if jr.status_code != 202:
-                    return JSONResponse({"error": jr.text[:300]}, status_code=502)
-                await anyio.sleep(0.2)
+                    detail = _redact(jr.text[:400], foundry_api_key, gate_token)
+                    return JSONResponse({"error": detail}, status_code=502)
+                await anyio.sleep(0.08)
         return JSONResponse({"error": "vlm-gate job timed out"}, status_code=504)
 
     return Starlette(
         routes=[
             Route("/healthz", lambda _r: PlainTextResponse("ok"), methods=["GET"]),
+            Route("/health", lambda _r: JSONResponse({"status": "ok"}), methods=["GET"]),
             Route("/api/vlm/status", status_ep, methods=["GET"]),
             Route("/api/gpu", gpu_ep, methods=["GET"]),
             Route("/api/gpu/cluster", gpu_cluster_ep, methods=["GET"]),
             Route("/api/vlm/v1/models", models_ep, methods=["GET"]),
+            Route("/api/vlm/api/show", show_ep, methods=["POST"]),
+            Route("/api/show", show_ep, methods=["POST"]),
             Route("/api/vlm/v1/chat/completions", chat_ep, methods=["POST"]),
+            Route("/_foundry/{nonce}/v1/chat/completions", foundry_internal_ep, methods=["POST"]),
         ]
     )
 
@@ -967,9 +1300,17 @@ def main(argv: list[str] | None = None) -> None:
     p_nb.add_argument("--port", type=int, default=8787)
     p_nb.add_argument("--gate-url", default="http://127.0.0.1:11435")
     p_nb.add_argument("--upstream-url", default="http://127.0.0.1:8000")
-    p_nb.add_argument("--node-name", default="vm-hackathon-h100-1")
-    p_nb.add_argument("--gpu-label", default="H100 80GB")
-    p_nb.add_argument("--model", default="Qwen/Qwen3-32B-FP8")
+    p_nb.add_argument("--node-name", default=os.environ.get("AZURE_FOUNDRY_NAME") or "vm-hackathon-h100-1")
+    p_nb.add_argument("--gpu-label", default="")
+    p_nb.add_argument("--model", default=os.environ.get("AZURE_FOUNDRY_MODEL") or "Qwen/Qwen3-32B-FP8")
+    p_nb.add_argument("--foundry-endpoint", default=os.environ.get("AZURE_FOUNDRY_ENDPOINT", ""))
+    p_nb.add_argument("--foundry-models", default=os.environ.get("AZURE_FOUNDRY_MODELS", ""))
+    p_nb.add_argument("--foundry-auth-mode", default=os.environ.get("AZURE_AUTH_MODE", "auto"))
+    p_nb.add_argument(
+        "--managed-identity-client-id",
+        default=os.environ.get("AZURE_MANAGED_IDENTITY_CLIENT_ID", ""),
+    )
+    p_nb.add_argument("--foundry-region", default=os.environ.get("AZURE_LOCATION", ""))
 
     args = parser.parse_args(argv)
     if args.cmd == "relay":
@@ -993,13 +1334,25 @@ def main(argv: list[str] | None = None) -> None:
         uvicorn.run(app, host=args.host, port=args.port, log_level="info")
     elif args.cmd == "node-bridge":
         tok = (os.environ.get("VLM_GATE_TOKEN") or os.environ.get("HACKATHON_LLM_API_KEY") or "").strip()
+        f_key = os.environ.get("AZURE_FOUNDRY_API_KEY", "").strip()
+        f_models = [m.strip() for m in str(args.foundry_models or "").split(",") if m.strip()]
+        f_ep = str(args.foundry_endpoint or "").strip()
+        label = args.gpu_label or (
+            f"Azure AI Foundry ({args.foundry_region or 'cloud'})" if f_ep else "H100 80GB"
+        )
         app = build_vlm_node_bridge_app(
             gate_url=args.gate_url,
             upstream_url=args.upstream_url,
             gate_token=tok,
             node_name=args.node_name,
-            gpu_label=args.gpu_label,
+            gpu_label=label,
             default_model=args.model,
+            foundry_endpoint=f_ep,
+            foundry_api_key=f_key,
+            foundry_models=f_models,
+            foundry_auth_mode=args.foundry_auth_mode,
+            managed_identity_client_id=args.managed_identity_client_id,
+            foundry_region=args.foundry_region,
         )
         uvicorn.run(app, host=args.host, port=args.port, log_level="info")
 

@@ -37,16 +37,27 @@ DEMO_DOMAINS="${DEMO_DOMAINS:-${WEB_DOMAIN:-}}"
 MODEL_DOMAIN="${MODEL_DOMAIN:-}"
 
 MODEL_ID="${MODEL_ID:-Qwen/Qwen3-32B-FP8}"
+MODEL_ID_EXPLICIT="${MODEL_ID_EXPLICIT:-false}"
 VLLM_IMAGE="${VLLM_IMAGE:-vllm/vllm-openai:latest}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-32768}"
 HF_TOKEN="${HF_TOKEN:-}"
 ALLOWED_CIDR="${ALLOWED_CIDR:-}"
+
+AZURE_AUTH_MODE="${AZURE_AUTH_MODE:-service-principal}"
+AZURE_MANAGED_IDENTITY_ID="${AZURE_MANAGED_IDENTITY_ID:-}"
+AZURE_MANAGED_IDENTITY_CLIENT_ID="${AZURE_MANAGED_IDENTITY_CLIENT_ID:-}"
+AZURE_FOUNDRY_NAME="${AZURE_FOUNDRY_NAME:-}"
+AZURE_FOUNDRY_ENDPOINT="${AZURE_FOUNDRY_ENDPOINT:-}"
+AZURE_FOUNDRY_API_KEY="${AZURE_FOUNDRY_API_KEY:-}"
+AZURE_FOUNDRY_MODEL="${AZURE_FOUNDRY_MODEL:-}"
+AZURE_FOUNDRY_MODELS="${AZURE_FOUNDRY_MODELS:-}"
 
 VM_IMAGE="${VM_IMAGE:-Canonical:ubuntu-24_04-lts:server:latest}"
 VNET_NAME="${VNET_NAME:-vnet-hackathon}"
 SUBNET_NAME="${SUBNET_NAME:-snet-main}"
 
 VLM_GATE_PORT=8787
+VLM_FOUNDRY_BRIDGE_PORT="${VLM_FOUNDRY_BRIDGE_PORT:-8788}"
 VLM_RAW_GATE_PORT=11435
 WORKSPACE_AGENT_PORT=8790
 
@@ -207,10 +218,18 @@ load_env_file() {
   set -a && source "$env_file" && set +a
   [ -n "${AZURE_TENANT_ID:-}" ] || die "AZURE_TENANT_ID missing in $env_file"
   [ -n "${AZURE_SUBSCRIPTION_ID:-}" ] || die "AZURE_SUBSCRIPTION_ID missing in $env_file"
-  [ -n "${AZURE_CLIENT_ID:-}" ] || die "AZURE_CLIENT_ID missing in $env_file"
-  [ -n "${AZURE_CLIENT_SECRET:-}" ] || die "AZURE_CLIENT_SECRET missing in $env_file"
+  if [ "${AZURE_AUTH_MODE:-service-principal}" != "managed-identity" ]; then
+    [ -n "${AZURE_CLIENT_ID:-}" ] || die "AZURE_CLIENT_ID missing in $env_file"
+    [ -n "${AZURE_CLIENT_SECRET:-}" ] || die "AZURE_CLIENT_SECRET missing in $env_file"
+  fi
   [ -n "${HACKATHON_LLM_API_KEY:-}" ] || die "HACKATHON_LLM_API_KEY missing in $env_file"
   [ -n "${SSH_KEY_PATH:-}" ] || die "SSH_KEY_PATH missing in $env_file"
+  if [ -n "${AZURE_FOUNDRY_MODEL:-}" ] && [ "${MODEL_ID_EXPLICIT:-false}" != "true" ]; then
+    MODEL_ID="$AZURE_FOUNDRY_MODEL"
+  fi
+  if [ -n "${AZURE_FOUNDRY_ENDPOINT:-}" ] && [ -z "${AZURE_FOUNDRY_MODELS:-}" ]; then
+    AZURE_FOUNDRY_MODELS="$MODEL_ID"
+  fi
   if [ -z "${WORKSPACE_AGENT_TOKEN:-}" ]; then
     WORKSPACE_AGENT_TOKEN="wsa-$(python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest()[:40])' "$HACKATHON_LLM_API_KEY")"
     export WORKSPACE_AGENT_TOKEN
@@ -218,6 +237,33 @@ load_env_file() {
 }
 
 sp_login() {
+  if [ "${AZURE_AUTH_MODE:-service-principal}" = "managed-identity" ]; then
+    if [ "$DRY_RUN" = "true" ]; then
+      log "[dry-run] az login --identity ${AZURE_MANAGED_IDENTITY_CLIENT_ID:+--client-id $AZURE_MANAGED_IDENTITY_CLIENT_ID}"
+      return 0
+    fi
+    local az cur_sub=""
+    az="$(resolve_az)"
+    cur_sub="$("$az" account show --query id -o tsv 2>/dev/null || true)"
+    if [ "$cur_sub" = "$AZURE_SUBSCRIPTION_ID" ]; then
+      log "Using active Azure session for subscription $AZURE_SUBSCRIPTION_ID."
+      return 0
+    fi
+    local cfg_dir
+    cfg_dir="$(make_tmp_dir)"
+    export AZURE_CONFIG_DIR="$cfg_dir"
+    local id_args=()
+    if [ -n "${AZURE_MANAGED_IDENTITY_CLIENT_ID:-}" ]; then
+      id_args+=(--client-id "$AZURE_MANAGED_IDENTITY_CLIENT_ID")
+    elif [ -n "${AZURE_MANAGED_IDENTITY_ID:-}" ]; then
+      id_args+=(--username "$AZURE_MANAGED_IDENTITY_ID")
+    fi
+    "$az" login --identity ${id_args[@]+"${id_args[@]}"} --output none
+    "$az" account set --subscription "$AZURE_SUBSCRIPTION_ID"
+    log "Authenticated to Azure via Managed Identity (${AZURE_MANAGED_IDENTITY_CLIENT_ID:-system}) in isolated AZURE_CONFIG_DIR."
+    return 0
+  fi
+
   local cfg_dir
   cfg_dir="$(make_tmp_dir)"
   export AZURE_CONFIG_DIR="$cfg_dir"
@@ -285,8 +331,16 @@ EOF
 }
 
 render_nginx_upstream() {
-  # Args: 0 or more VLM machine private IPs (each serving vlm-gate node-bridge on :8787)
-  if [ "$#" -eq 0 ]; then
+  # Args: 0 or more VLM machine private IPs (each serving vlm-gate node-bridge on :8787).
+  # When AZURE_FOUNDRY_ENDPOINT is configured, Workspace-1's local Foundry VLM Gate bridge (:8788) joins the pool.
+  local servers=() ip
+  if [ -n "${AZURE_FOUNDRY_ENDPOINT:-}" ]; then
+    servers+=("127.0.0.1:${VLM_FOUNDRY_BRIDGE_PORT}")
+  fi
+  for ip in "$@"; do
+    [ -n "$ip" ] && servers+=("${ip}:${VLM_GATE_PORT}")
+  done
+  if [ "${#servers[@]}" -eq 0 ]; then
     cat <<EOF
 server {
     listen 0.0.0.0:${VLM_GATE_PORT};
@@ -294,17 +348,17 @@ server {
 
     location / {
         default_type application/json;
-        return 503 '{"error":"no VLM machines provisioned yet - run scripts/operator.sh h100-up"}\n';
+        return 503 '{"error":"no VLM machines provisioned yet - run scripts/operator.sh h100-up or foundry-up"}\n';
     }
 }
 EOF
     return
   fi
-  local ip
+  local srv
   printf 'upstream hackathon_vlm_gate_pool {\n'
   printf '    least_conn;\n'
-  for ip in "$@"; do
-    printf '    server %s:%d max_fails=2 fail_timeout=15s;\n' "$ip" "$VLM_GATE_PORT"
+  for srv in "${servers[@]}"; do
+    printf '    server %s max_fails=2 fail_timeout=15s;\n' "$srv"
   done
   printf '}\n\n'
   cat <<EOF
@@ -312,6 +366,10 @@ server {
     listen 0.0.0.0:${VLM_GATE_PORT};
     server_name _;
     client_max_body_size 32m;
+
+    location /_foundry/ {
+        return 403;
+    }
 
     location / {
         proxy_pass http://hackathon_vlm_gate_pool;
@@ -323,6 +381,45 @@ server {
         proxy_next_upstream error timeout http_502 http_503 http_504;
     }
 }
+EOF
+}
+
+render_foundry_gate_unit() {
+  cat <<EOF
+[Unit]
+Description=Hackathon VLM Priority Gate for Azure AI Foundry (scripts/vlm_gate.py)
+After=network-online.target
+
+[Service]
+User=${ADMIN_USER}
+EnvironmentFile=/etc/hackathon/vlm-gate.env
+ExecStart=/usr/bin/python3 -I /srv/hackathon/scripts/vlm_gate.py --listen-host 127.0.0.1 --listen-port ${VLM_RAW_GATE_PORT} --llama-upstream-host 127.0.0.1 --llama-upstream-port ${VLM_FOUNDRY_BRIDGE_PORT} --nvidia-smi "" --rung-timeout 90
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+render_foundry_bridge_unit() {
+  local f_name="${AZURE_FOUNDRY_NAME:-azure-ai-foundry}"
+  cat <<EOF
+[Unit]
+Description=Hackathon VLM Gate Telemetry & Azure AI Foundry Bridge (${f_name})
+After=hackathon-vlm-gate.service
+
+[Service]
+User=${ADMIN_USER}
+WorkingDirectory=/srv/hackathon
+EnvironmentFile=/etc/hackathon/vlm-gate.env
+Environment=PATH=/home/${ADMIN_USER}/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/home/${ADMIN_USER}/.local/bin/uv run python -m hackathon.server.vlm_gate node-bridge --host 127.0.0.1 --port ${VLM_FOUNDRY_BRIDGE_PORT} --gate-url http://127.0.0.1:${VLM_RAW_GATE_PORT} --upstream-url http://127.0.0.1:${VLM_FOUNDRY_BRIDGE_PORT} --node-name ${f_name} --model ${MODEL_ID}
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
 EOF
 }
 
@@ -528,6 +625,41 @@ ENV_EOF
 chown '${ADMIN_USER}:${ADMIN_USER}' "/home/${ADMIN_USER}/.hermes/config.yaml" "/home/${ADMIN_USER}/.hermes/.env"
 chmod 600 "/home/${ADMIN_USER}/.hermes/config.yaml" "/home/${ADMIN_USER}/.hermes/.env"
 EOF
+
+  if [ "$ws_idx" = "1" ] && [ -n "${AZURE_FOUNDRY_ENDPOINT:-}" ]; then
+    local fg_unit fb_unit
+    fg_unit="$(render_foundry_gate_unit)"
+    fb_unit="$(render_foundry_bridge_unit)"
+    cat >>"$out_file" <<EOF
+
+# Workspace-1 Azure AI Foundry VLM Gate (scripts/vlm_gate.py :${VLM_RAW_GATE_PORT} -> node-bridge :${VLM_FOUNDRY_BRIDGE_PORT} -> nginx :${VLM_GATE_PORT})
+umask 077
+cat >/etc/hackathon/vlm-gate.env <<'FOUNDRY_ENV_EOF'
+VLM_GATE_TOKEN=${HACKATHON_LLM_API_KEY}
+HACKATHON_LLM_API_KEY=${HACKATHON_LLM_API_KEY}
+AZURE_AUTH_MODE=${AZURE_AUTH_MODE:-managed-identity}
+AZURE_MANAGED_IDENTITY_CLIENT_ID=${AZURE_MANAGED_IDENTITY_CLIENT_ID:-}
+AZURE_LOCATION=${AZURE_LOCATION}
+AZURE_FOUNDRY_NAME=${AZURE_FOUNDRY_NAME:-azure-ai-foundry}
+AZURE_FOUNDRY_ENDPOINT=${AZURE_FOUNDRY_ENDPOINT}
+AZURE_FOUNDRY_MODEL=${MODEL_ID}
+AZURE_FOUNDRY_MODELS=${AZURE_FOUNDRY_MODELS:-${MODEL_ID}}
+FOUNDRY_ENV_EOF
+chown '${ADMIN_USER}:${ADMIN_USER}' /etc/hackathon/vlm-gate.env
+chmod 600 /etc/hackathon/vlm-gate.env
+
+cat >/etc/systemd/system/hackathon-vlm-gate.service <<'FOUNDRY_GATE_EOF'
+${fg_unit}
+FOUNDRY_GATE_EOF
+
+cat >/etc/systemd/system/hackathon-vlm-bridge.service <<'FOUNDRY_BRIDGE_EOF'
+${fb_unit}
+FOUNDRY_BRIDGE_EOF
+
+systemctl daemon-reload
+systemctl enable --now hackathon-vlm-gate.service hackathon-vlm-bridge.service
+EOF
+  fi
 
   if [ "$enable_agent_service" = "true" ]; then
     cat >>"$out_file" <<EOF
@@ -772,6 +904,11 @@ create_workspace_vm_indexed() {
   ci_file="$(make_tmp_file)"
   render_workspace_cloud_init "$ci_file" "$idx" "$ws1_priv_ip" "$enable_agent" ${h100_ips[@]+"${h100_ips[@]}"}
 
+  local id_args=()
+  if [ "$idx" = "1" ] && [ -n "${AZURE_MANAGED_IDENTITY_ID:-}" ]; then
+    id_args+=(--assign-identity "$AZURE_MANAGED_IDENTITY_ID")
+  fi
+
   log "Creating Workspace VM $vm_name ($WORKSPACE_SKU, role=$role_tag)..."
   az_cmd vm create \
     --resource-group "$AZURE_RESOURCE_GROUP" \
@@ -788,6 +925,7 @@ create_workspace_vm_indexed() {
     --os-disk-size-gb 128 \
     --custom-data "${ci_file}" \
     --tags "role=${role_tag}" "workspace_index=${idx}" project=hackathon \
+    ${id_args[@]+"${id_args[@]}"} \
     --output none
 
   if [ "$DRY_RUN" = "true" ]; then
@@ -1384,7 +1522,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
       --h100-sku) H100_SKU="$2"; shift 2 ;;
       --h100-count) H100_COUNT="$2"; shift 2 ;;
       --spot) H100_SPOT="true"; shift ;;
-      --model) MODEL_ID="$2"; shift 2 ;;
+      --model) MODEL_ID="$2"; MODEL_ID_EXPLICIT="true"; shift 2 ;;
       --vllm-image) VLLM_IMAGE="$2"; shift 2 ;;
       --max-model-len) MAX_MODEL_LEN="$2"; shift 2 ;;
       --hf-token) HF_TOKEN="$2"; shift 2 ;;

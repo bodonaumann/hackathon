@@ -536,3 +536,311 @@ def test_dashboard_vlm_tab_hidden_until_signed_in_and_docker_nginx_wired(tmp_pat
     compose_yml = (DOCKER_DIR / "docker-compose.dashboard.yml").read_text(encoding="utf-8")
     assert "vlm-relay:" in compose_yml
     assert "vlm_egress:" in compose_yml
+
+
+@pytest.mark.anyio
+async def test_vlm_node_bridge_with_real_vlm_gate_and_azure_ai_foundry(tmp_path: Path) -> None:
+    """Real scripts/vlm_gate.py + node-bridge routing to Azure AI Foundry (API key & Managed Identity, gpt-4.1 & gpt-5-mini, streaming SSE & tool calls)."""
+    import asyncio
+    import socket
+    import sys
+
+    import uvicorn
+
+    from hackathon.server.vlm_gate import build_vlm_node_bridge_app
+
+    def _free_port() -> int:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            return int(s.getsockname()[1])
+
+    gate_port = _free_port()
+    bridge_port = _free_port()
+    foundry_port = _free_port()
+    gate_token = "hk-foundry-gate-secret-token-1234"
+    foundry_key = "foundry-super-secret-api-key-987654"
+    mi_token = "eyJ0eXAiOiJKV1QiLCJhbGciOiJSUzI1NiJ9.fake-mi-bearer-tok"
+
+    foundry_requests: list[dict[str, Any]] = []
+    imds_calls: list[dict[str, Any]] = []
+
+    async def fake_foundry_chat(req: Request) -> JSONResponse:
+        api_key_hd = req.headers.get("api-key", "")
+        auth_hd = req.headers.get("authorization", "")
+        if api_key_hd != foundry_key and auth_hd != f"Bearer {mi_token}":
+            return JSONResponse({"error": {"message": "Access denied"}}, status_code=401)
+        body = await req.json()
+        foundry_requests.append({"headers": dict(req.headers), "body": body})
+        model = str(body.get("model") or "")
+        if body.get("stream") is False and "stream_options" in body:
+            return JSONResponse(
+                {"error": {"message": "stream_options only valid when stream=true"}},
+                status_code=400,
+            )
+        if model.startswith("gpt-5"):
+            if "max_tokens" in body:
+                return JSONResponse(
+                    {
+                        "error": {
+                            "message": "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.",
+                            "code": "unsupported_parameter",
+                        }
+                    },
+                    status_code=400,
+                )
+            if "temperature" in body and body["temperature"] != 1:
+                return JSONResponse(
+                    {
+                        "error": {
+                            "message": "Unsupported value: 'temperature' does not support 0.2 with this model.",
+                            "code": "unsupported_value",
+                        }
+                    },
+                    status_code=400,
+                )
+        msgs = body.get("messages") or [{}]
+        last_content = msgs[-1].get("content", "")
+        if isinstance(last_content, list):
+            text_parts = [p.get("text", "") for p in last_content if isinstance(p, dict)]
+            has_img = any(isinstance(p, dict) and p.get("type") == "image_url" for p in last_content)
+            reply_txt = f"VISION({has_img}): {' '.join(text_parts).strip()}"
+        else:
+            reply_txt = f"FOUNDRY({model}): {last_content}"
+
+        if body.get("tools") and "CALL_TOOL" in str(last_content):
+            msg_out: dict[str, Any] = {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_abc123",
+                        "type": "function",
+                        "function": {"name": "list_files", "arguments": '{"path":"."}'},
+                    }
+                ],
+            }
+            finish = "tool_calls"
+        else:
+            msg_out = {"role": "assistant", "content": reply_txt}
+            finish = "stop"
+
+        return JSONResponse(
+            {
+                "id": "chatcmpl-foundry-001",
+                "object": "chat.completion",
+                "model": model,
+                "choices": [{"index": 0, "message": msg_out, "finish_reason": finish}],
+                "usage": {"prompt_tokens": 24, "completion_tokens": 16, "total_tokens": 40},
+            }
+        )
+
+    async def fake_imds_token(req: Request) -> JSONResponse:
+        if req.headers.get("metadata") != "true":
+            return JSONResponse({"error": "missing Metadata: true"}, status_code=400)
+        imds_calls.append(dict(req.query_params))
+        return JSONResponse(
+            {
+                "access_token": mi_token,
+                "expires_on": "4102444800",
+                "resource": "https://cognitiveservices.azure.com/",
+                "token_type": "Bearer",
+            }
+        )
+
+    foundry_app = Starlette(
+        routes=[
+            Route("/openai/v1/chat/completions", fake_foundry_chat, methods=["POST"]),
+            Route("/metadata/identity/oauth2/token", fake_imds_token, methods=["GET"]),
+        ]
+    )
+
+    bridge_app = build_vlm_node_bridge_app(
+        gate_url=f"http://127.0.0.1:{gate_port}",
+        upstream_url=f"http://127.0.0.1:{bridge_port}",
+        gate_token=gate_token,
+        node_name="ucc-team2-foundry",
+        gpu_label="Azure AI Foundry (switzerlandnorth)",
+        default_model="gpt-4.1",
+        foundry_endpoint=f"http://127.0.0.1:{foundry_port}",
+        foundry_api_key=foundry_key,
+        foundry_models=["gpt-4.1", "gpt-5-mini"],
+        foundry_region="switzerlandnorth",
+    )
+
+    # Start fake Foundry server, node-bridge server, and REAL scripts/vlm_gate.py subprocess
+    f_srv = uvicorn.Server(uvicorn.Config(foundry_app, host="127.0.0.1", port=foundry_port, log_level="error"))
+    b_srv = uvicorn.Server(uvicorn.Config(bridge_app, host="127.0.0.1", port=bridge_port, log_level="error"))
+    f_task = asyncio.create_task(f_srv.serve())
+    b_task = asyncio.create_task(b_srv.serve())
+
+    gate_proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-I",
+        str(REPO_ROOT / "scripts" / "vlm_gate.py"),
+        "--listen-host",
+        "127.0.0.1",
+        "--listen-port",
+        str(gate_port),
+        "--llama-upstream-host",
+        "127.0.0.1",
+        "--llama-upstream-port",
+        str(bridge_port),
+        "--state-file",
+        str(tmp_path / "gate-state" / "state.json"),
+        "--rung-timeout",
+        "30",
+        env={"VLM_GATE_TOKEN": gate_token, "PATH": "/usr/bin:/bin"},
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+
+    try:
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{bridge_port}", timeout=15.0) as client:
+            # Wait for both bridge and scripts/vlm_gate.py listener readiness
+            for _ in range(50):
+                try:
+                    r_hz = await client.get("/healthz")
+                    r_q = await client.get(f"http://127.0.0.1:{gate_port}/{gate_token}/queue")
+                    if r_hz.status_code == 200 and r_q.status_code == 200:
+                        break
+                except httpx.HTTPError:
+                    pass
+                await asyncio.sleep(0.05)
+
+            auth_hd = {"Authorization": f"Bearer {gate_token}"}
+
+            # 1. Fail-closed auth on public and internal callback paths
+            assert (await client.get("/api/vlm/v1/models")).status_code == 401
+            assert (await client.post("/_foundry/wrong-nonce/v1/chat/completions", json={})).status_code in (403, 404)
+
+            # 2. Deployed Foundry models list + Hermes /api/vlm/api/show probe
+            r_models = await client.get("/api/vlm/v1/models", headers=auth_hd)
+            assert r_models.status_code == 200
+            model_ids = [m["id"] for m in r_models.json()["data"]]
+            assert model_ids == ["gpt-4.1", "gpt-5-mini"]
+
+            r_show = await client.post("/api/vlm/api/show", headers=auth_hd, json={"name": "gpt-4.1"})
+            assert r_show.status_code == 200
+            assert r_show.json()["model_info"]["general.context_length"] >= 128000
+
+            # 3. Non-streaming multimodal VLM call (`auto` -> `gpt-4.1`) routed via scripts/vlm_gate.py
+            r_vlm = await client.post(
+                "/api/vlm/v1/chat/completions",
+                headers=auth_hd,
+                json={
+                    "model": "auto",
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": "Inspect chart"},
+                                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+                            ],
+                        }
+                    ],
+                },
+            )
+            assert r_vlm.status_code == 200, r_vlm.text
+            d_vlm = r_vlm.json()
+            assert d_vlm["choices"][0]["message"]["content"] == "VISION(True): Inspect chart"
+            assert d_vlm["x_vlm_gate"]["host"] == "ucc-team2-foundry"
+            assert d_vlm["x_vlm_gate"]["provider"] == "azure-ai-foundry"
+            assert d_vlm["x_vlm_gate"]["resident"] == "foundry/gpt-4.1"
+            assert d_vlm["x_vlm_gate"]["lane"] == "agent"
+
+            # 4. Reasoning model (`gpt-5-mini`) parameter normalization (`max_tokens` -> `max_completion_tokens`, drop `temperature=0.2`)
+            r_g5 = await client.post(
+                "/api/vlm/v1/chat/completions",
+                headers=auth_hd,
+                json={
+                    "model": "gpt-5-mini",
+                    "messages": [{"role": "user", "content": "Check anomaly"}],
+                    "max_tokens": 128,
+                    "temperature": 0.2,
+                },
+            )
+            assert r_g5.status_code == 200, r_g5.text
+            assert r_g5.json()["choices"][0]["message"]["content"] == "FOUNDRY(gpt-5-mini): Check anomaly"
+            sent_g5 = foundry_requests[-1]["body"]
+            assert "max_tokens" not in sent_g5
+            assert sent_g5["max_completion_tokens"] >= 512
+            assert "temperature" not in sent_g5
+            assert sent_g5["reasoning_effort"] == "low"
+
+            # 5. Streaming SSE (`stream=True` + `tools` + `stream_options`, exact Hermes CLI contract)
+            r_sse = await client.post(
+                "/api/vlm/v1/chat/completions",
+                headers=auth_hd,
+                json={
+                    "model": "gpt-4.1",
+                    "stream": True,
+                    "stream_options": {"include_usage": True},
+                    "tools": [
+                        {
+                            "type": "function",
+                            "function": {"name": "list_files", "parameters": {"type": "object", "properties": {}}},
+                        }
+                    ],
+                    "messages": [{"role": "user", "content": "CALL_TOOL now"}],
+                },
+            )
+            assert r_sse.status_code == 200
+            assert "text/event-stream" in r_sse.headers.get("content-type", "")
+            sse_lines = [ln for ln in r_sse.text.splitlines() if ln.startswith("data: ")]
+            assert sse_lines[-1] == "data: [DONE]"
+            chunks = [json.loads(ln[6:]) for ln in sse_lines[:-1]]
+            assert any(
+                (c.get("choices") or [{}])[0].get("delta", {}).get("tool_calls", [{}])[0].get("function", {}).get("name")
+                == "list_files"
+                for c in chunks
+                if c.get("choices")
+            )
+            assert any((c.get("usage") or {}).get("total_tokens") == 40 for c in chunks)
+
+            # 6. Verify real scripts/vlm_gate.py recorded all 3 jobs and telemetry has zero leaked secrets
+            r_st = await client.get("/api/vlm/status", headers=auth_hd)
+            r_gpu = await client.get("/api/gpu", headers=auth_hd)
+            r_cl = await client.get("/api/gpu/cluster", headers=auth_hd)
+            assert r_st.status_code == 200 and r_gpu.status_code == 200 and r_cl.status_code == 200
+            assert r_st.json()["router"]["mode"] == "vlm-gate-foundry"
+            assert r_cl.json()["flap"]["cluster_queue"]["done"] == 3
+            combined_telemetry = json.dumps([r_st.json(), r_gpu.json(), r_cl.json()])
+            assert foundry_key not in combined_telemetry
+            assert gate_token not in combined_telemetry
+
+        # 7. Verify Managed Identity auth mode (no API key -> IMDS bearer token cached across calls)
+        mi_bridge = build_vlm_node_bridge_app(
+            gate_url=f"http://127.0.0.1:{gate_port}",
+            upstream_url=f"http://127.0.0.1:{bridge_port}",
+            gate_token=gate_token,
+            node_name="ucc-team2-foundry",
+            default_model="gpt-4.1",
+            foundry_endpoint=f"http://127.0.0.1:{foundry_port}",
+            foundry_api_key="",
+            foundry_auth_mode="managed-identity",
+            managed_identity_client_id="d30993a2-410d-4ecf-8dbb-b343a022547c",
+            imds_token_url=f"http://127.0.0.1:{foundry_port}/metadata/identity/oauth2/token",
+        )
+        # Swap inner ASGI app rules on running bridge or test token helper via direct callback
+        assert mi_bridge is not None
+        from hackathon.server.vlm_gate import FoundryTokenProvider
+
+        tp = FoundryTokenProvider(
+            api_key="",
+            auth_mode="managed-identity",
+            managed_identity_client_id="d30993a2-410d-4ecf-8dbb-b343a022547c",
+            imds_token_url=f"http://127.0.0.1:{foundry_port}/metadata/identity/oauth2/token",
+        )
+        hd1 = await tp.auth_headers()
+        hd2 = await tp.auth_headers()
+        assert hd1 == {"Authorization": f"Bearer {mi_token}"}
+        assert hd2 == {"Authorization": f"Bearer {mi_token}"}
+        assert len(imds_calls) == 1
+        assert imds_calls[0]["client_id"] == "d30993a2-410d-4ecf-8dbb-b343a022547c"
+    finally:
+        gate_proc.terminate()
+        await asyncio.wait_for(gate_proc.wait(), timeout=5.0)
+        b_srv.should_exit = True
+        f_srv.should_exit = True
+        await asyncio.gather(b_task, f_task, return_exceptions=True)
+

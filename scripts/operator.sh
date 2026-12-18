@@ -12,6 +12,9 @@ source "$OP_SCRIPT_DIR/azure-hackathon-setup.sh"
 NGINX_CONF_PATH="${NGINX_CONF_PATH:-/etc/nginx/conf.d/hackathon-vllm.conf}"
 NGINX_RELOAD_CMD="${NGINX_RELOAD_CMD:-sudo /usr/sbin/nginx -t && sudo /usr/bin/systemctl reload nginx}"
 HERMES_HOME_DIR="${HERMES_HOME_DIR:-$HOME/.hermes}"
+VLM_ETC_DIR="${VLM_ETC_DIR:-/etc/hackathon}"
+VLM_SYSTEMD_DIR="${VLM_SYSTEMD_DIR:-/etc/systemd/system}"
+SYSTEMCTL_CMD="${SYSTEMCTL_CMD:-sudo systemctl}"
 NO_WAIT="false"
 KEEP_WORKSPACE="false"
 LOCAL_ONLY="false"
@@ -24,7 +27,9 @@ Run from inside vm-hackathon-workspace-1 (created via azure-hackathon-setup.sh b
 
 Commands:
   status        Show live Azure VM states (3 workspaces, VLM GPU nodes, 3 demo machines), vlm-gate health,
-                nginx pool, Hermes CLI, and Demo VM health. Pass --local on hp04 for local verification.
+                Azure AI Foundry upstream, nginx pool, Hermes CLI, and Demo VM health. Pass --local on hp04 for local verification.
+  foundry-up    Install/update Workspace-1 local vlm-gate + Azure AI Foundry bridge (:11435 -> :8788 -> nginx :8787),
+                update Hermes config, and refresh the Windows team handoff bundle.
   h100-up       Provision/scale VLM H100 GPU VM(s) behind vlm-gate, wait for readiness, reload Workspace-1 nginx pool,
                 update Hermes config, and refresh the Windows team handoff bundle.
   h100-stop     Deallocate all VLM H100 GPU VMs to stop GPU billing (keeps disks & cached HuggingFace model weights).
@@ -257,6 +262,16 @@ for vm in sorted(vms, key=lambda x: x.get("name", "")):
 PY
 
   printf '\n=== VLM Gate Endpoints (private VNet) ===\n'
+  if [ -n "${AZURE_FOUNDRY_ENDPOINT:-}" ]; then
+    local f_name="${AZURE_FOUNDRY_NAME:-azure-ai-foundry}"
+    local f_models="${AZURE_FOUNDRY_MODELS:-$MODEL_ID}"
+    if "$curl_bin" -fsS --max-time 3 -H "Authorization: Bearer ${HACKATHON_LLM_API_KEY}" \
+      "http://127.0.0.1:${VLM_GATE_PORT}/api/vlm/v1/models" >/dev/null 2>&1; then
+      printf '  %-26s %s (models: %s)  HEALTHY\n' "$f_name" "$AZURE_FOUNDRY_ENDPOINT" "$f_models"
+    else
+      printf '  %-26s %s (models: %s)  NOT READY\n' "$f_name" "$AZURE_FOUNDRY_ENDPOINT" "$f_models"
+    fi
+  fi
   local name ip state
   while IFS=$'\t' read -r name ip state; do
     [ -n "$name" ] || continue
@@ -296,6 +311,69 @@ PY
       printf '  %-26s %-32s /healthz: NOT READY\n' "$dname" "${durl:-none}"
     fi
   done < <(discover_demo_rows)
+}
+
+_write_root_or_local_file() {
+  local dst="$1"
+  local mode="$2"
+  local src="$3"
+  local dir
+  dir="$(dirname "$dst")"
+  if mkdir -p "$dir" 2>/dev/null && [ -w "$dir" ]; then
+    install -m "$mode" "$src" "$dst"
+  else
+    sudo mkdir -p "$dir"
+    sudo install -m "$mode" "$src" "$dst"
+  fi
+}
+
+op_cmd_foundry_up() {
+  op_load_sp
+  [ -n "${AZURE_FOUNDRY_ENDPOINT:-}" ] || die "AZURE_FOUNDRY_ENDPOINT missing in $STATE_DIR/azure.env"
+  local f_name="${AZURE_FOUNDRY_NAME:-azure-ai-foundry}"
+  local f_models="${AZURE_FOUNDRY_MODELS:-$MODEL_ID}"
+
+  if [ "$DRY_RUN" = "true" ]; then
+    op_log "[dry-run] Would write $VLM_ETC_DIR/vlm-gate.env (0600), $VLM_SYSTEMD_DIR/hackathon-vlm-{gate,bridge}.service for $f_name ($AZURE_FOUNDRY_ENDPOINT, models=$f_models), and reload nginx"
+  else
+    local tmp_env tmp_gate tmp_bridge
+    tmp_env="$(make_tmp_file)"
+    tmp_gate="$(make_tmp_file)"
+    tmp_bridge="$(make_tmp_file)"
+    cat >"$tmp_env" <<EOF
+VLM_GATE_TOKEN=${HACKATHON_LLM_API_KEY}
+HACKATHON_LLM_API_KEY=${HACKATHON_LLM_API_KEY}
+AZURE_AUTH_MODE=${AZURE_AUTH_MODE:-managed-identity}
+AZURE_MANAGED_IDENTITY_CLIENT_ID=${AZURE_MANAGED_IDENTITY_CLIENT_ID:-}
+AZURE_LOCATION=${AZURE_LOCATION}
+AZURE_FOUNDRY_NAME=${f_name}
+AZURE_FOUNDRY_ENDPOINT=${AZURE_FOUNDRY_ENDPOINT}
+AZURE_FOUNDRY_API_KEY=${AZURE_FOUNDRY_API_KEY:-}
+AZURE_FOUNDRY_MODEL=${MODEL_ID}
+AZURE_FOUNDRY_MODELS=${f_models}
+EOF
+    render_foundry_gate_unit | sed "s|/etc/hackathon/vlm-gate.env|${VLM_ETC_DIR}/vlm-gate.env|g" >"$tmp_gate"
+    render_foundry_bridge_unit | sed "s|/etc/hackathon/vlm-gate.env|${VLM_ETC_DIR}/vlm-gate.env|g" >"$tmp_bridge"
+
+    _write_root_or_local_file "$VLM_ETC_DIR/vlm-gate.env" 600 "$tmp_env"
+    _write_root_or_local_file "$VLM_SYSTEMD_DIR/hackathon-vlm-gate.service" 644 "$tmp_gate"
+    _write_root_or_local_file "$VLM_SYSTEMD_DIR/hackathon-vlm-bridge.service" 644 "$tmp_bridge"
+
+    if [ "$SYSTEMCTL_CMD" != "true" ]; then
+      bash -c "$SYSTEMCTL_CMD daemon-reload && $SYSTEMCTL_CMD enable --now hackathon-vlm-gate.service hackathon-vlm-bridge.service && $SYSTEMCTL_CMD restart hackathon-vlm-gate.service hackathon-vlm-bridge.service"
+    fi
+    op_log "Configured Azure AI Foundry VLM Gate ($f_name -> $AZURE_FOUNDRY_ENDPOINT, models=$f_models)."
+  fi
+
+  local h100_ips=() name ip state
+  while IFS=$'\t' read -r name ip state; do
+    [ -n "$ip" ] && [ "$state" = "VM running" ] && h100_ips+=("$ip")
+  done < <(discover_h100_names_and_ips)
+
+  reload_local_nginx_pool ${h100_ips[@]+"${h100_ips[@]}"}
+  sync_local_hermes_config
+  wait_for_vlm_gate_ready "127.0.0.1"
+  refresh_bundle ${h100_ips[@]+"${h100_ips[@]}"}
 }
 
 op_cmd_h100_up() {
@@ -473,7 +551,7 @@ shift
 
 case "$OP_CMD" in
   -h|--help) op_usage; exit 0 ;;
-  status|h100-up|h100-stop|h100-start|demo-up|web-up|demo-deploy|web-deploy|team-bundle|teardown) ;;
+  status|foundry-up|h100-up|h100-stop|h100-start|demo-up|web-up|demo-deploy|web-deploy|team-bundle|teardown) ;;
   *) op_usage >&2; die "Unknown operator command: $OP_CMD" ;;
 esac
 
@@ -488,7 +566,7 @@ while [ $# -gt 0 ]; do
       if [ "$OP_CMD" = "demo-up" ] || [ "$OP_CMD" = "web-up" ]; then DEMO_SKU="$2"; else H100_SKU="$2"; fi
       shift 2
       ;;
-    --model) MODEL_ID="$2"; shift 2 ;;
+    --model) MODEL_ID="$2"; MODEL_ID_EXPLICIT="true"; shift 2 ;;
     --spot) H100_SPOT="true"; shift ;;
     --max-model-len) MAX_MODEL_LEN="$2"; shift 2 ;;
     --hf-token) HF_TOKEN="$2"; shift 2 ;;
@@ -509,6 +587,7 @@ done
 
 case "$OP_CMD" in
   status) op_cmd_status ;;
+  foundry-up) op_cmd_foundry_up ;;
   h100-up) op_cmd_h100_up ;;
   h100-stop) op_cmd_h100_stop ;;
   h100-start) op_cmd_h100_start ;;

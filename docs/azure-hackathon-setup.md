@@ -8,7 +8,7 @@ This guide walks you step by step through setting up a brand-new Azure cloud acc
 
 Three scripts in this repository automate the entire lifecycle:
 - `scripts/azure-hackathon-setup.sh` — laptop bootstrap (`init-key`, `bootstrap-workspace`, plus one-shot `provision` fallback).
-- `scripts/operator.sh` — Workspace-1 operator CLI (`status`, `h100-up`, `h100-stop`, `h100-start`, `demo-up`, `demo-deploy`, `team-bundle`, `teardown`).
+- `scripts/operator.sh` — Workspace-1 operator CLI (`status`, `foundry-up`, `h100-up`, `h100-stop`, `h100-start`, `demo-up`, `demo-deploy`, `team-bundle`, `teardown`).
 - `scripts/setup-windows-hermes.ps1` — Windows laptop installer for the Hermes app + CLI connected to `vlm-gate`.
 
 ---

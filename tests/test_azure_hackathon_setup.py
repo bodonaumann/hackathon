@@ -712,3 +712,148 @@ for a in args:
         if r[r.index("--name") + 1] == "allow-ssh":
             src_prefix = r[r.index("--source-address-prefixes") + 1]
             assert src_prefix == "203.0.113.5/32", f"allow-ssh clobbered with {src_prefix}"
+
+
+def test_foundry_vlm_gate_managed_identity_workspace_and_operator_flow(tmp_path: Path) -> None:
+    """Pin Managed-Identity + Azure AI Foundry (`ucc-team2-foundry`) wiring into Workspace-1 VLM Gate and operator.sh."""
+    state_dir = tmp_path / "foundry-state"
+    state_dir.mkdir(mode=0o700)
+    ssh_key = state_dir / "hackathon_ed25519"
+    ssh_key.write_text("PRIVATE\n", encoding="utf-8")
+    ssh_key.chmod(0o600)
+    (state_dir / "hackathon_ed25519.pub").write_text("ssh-ed25519 AAAAC3Nza test\n", encoding="utf-8")
+
+    foundry_secret = "foundry-secret-key-ucc-team2-xyz"
+    env_file = state_dir / "azure.env"
+    env_file.write_text(
+        "AZURE_TENANT_ID=b1666179-c59c-4cb0-9368-0d5a0edc5484\n"
+        "AZURE_SUBSCRIPTION_ID=6fa1296d-2ad1-4fda-9d6e-15ca24da249d\n"
+        "AZURE_RESOURCE_GROUP=rg-ucc-customer-segments-team2\n"
+        "AZURE_LOCATION=switzerlandnorth\n"
+        "AZURE_AUTH_MODE=managed-identity\n"
+        "AZURE_MANAGED_IDENTITY_ID=/subscriptions/6fa1296d-2ad1-4fda-9d6e-15ca24da249d/resourcegroups/rg-ucc-customer-segments-team2/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-hackathon-team2-ops\n"
+        "AZURE_MANAGED_IDENTITY_CLIENT_ID=d30993a2-410d-4ecf-8dbb-b343a022547c\n"
+        "AZURE_FOUNDRY_NAME=ucc-team2-foundry\n"
+        "AZURE_FOUNDRY_ENDPOINT=https://ucc-team2-foundry.cognitiveservices.azure.com/\n"
+        f"AZURE_FOUNDRY_API_KEY={foundry_secret}\n"
+        "AZURE_FOUNDRY_MODEL=gpt-4.1\n"
+        "AZURE_FOUNDRY_MODELS=gpt-4.1,gpt-5-mini\n"
+        "HACKATHON_LLM_API_KEY=hk-ucc-team2-secret-123456\n"
+        "WORKSPACE_AGENT_TOKEN=wsa-ucc-team2-secret-654321\n"
+        f"SSH_KEY_PATH={ssh_key}\n",
+        encoding="utf-8",
+    )
+    env_file.chmod(0o600)
+
+    mock_az, log_path, ci_dir = _make_mock_az(tmp_path)
+    mock_ssh = tmp_path / "mock-ssh"
+    mock_ssh.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    mock_ssh.chmod(0o755)
+    mock_scp = tmp_path / "mock-scp"
+    mock_scp.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    mock_scp.chmod(0o755)
+    mock_curl = tmp_path / "mock-curl"
+    mock_curl.write_text('#!/usr/bin/env bash\necho \'{"data":[{"id":"gpt-4.1"},{"id":"gpt-5-mini"}]}\'\n', encoding="utf-8")
+    mock_curl.chmod(0o755)
+
+    nginx_conf = tmp_path / "nginx" / "hackathon-vllm.conf"
+    reload_flag = tmp_path / "nginx-reloads.log"
+    hermes_home = tmp_path / "hermes-home"
+    systemd_dir = tmp_path / "systemd"
+    etc_hack_dir = tmp_path / "etc-hackathon"
+
+    env = {
+        **os.environ,
+        "AZ_BIN": str(mock_az),
+        "SSH_BIN": str(mock_ssh),
+        "SCP_BIN": str(mock_scp),
+        "CURL_BIN": str(mock_curl),
+        "SSH_WAIT_SLEEP": "0",
+        "NGINX_CONF_PATH": str(nginx_conf),
+        "NGINX_RELOAD_CMD": f"echo reloaded >> {reload_flag}",
+        "HERMES_HOME_DIR": str(hermes_home),
+        "VLM_SYSTEMD_DIR": str(systemd_dir),
+        "VLM_ETC_DIR": str(etc_hack_dir),
+        "SYSTEMCTL_CMD": "true",
+    }
+
+    # 1. bootstrap-workspace works in AZURE_AUTH_MODE=managed-identity without AZURE_CLIENT_SECRET
+    # and wires Workspace-1 local VLM Gate + Foundry node-bridge (:11435 -> :8788 -> :8787 nginx) + Hermes gpt-4.1
+    r_boot = subprocess.run(
+        [
+            "bash",
+            str(SETUP_SH),
+            "bootstrap-workspace",
+            "--state-dir",
+            str(state_dir),
+            "--allowed-cidr",
+            "203.0.113.5/32",
+        ],
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert r_boot.returncode == 0, r_boot.stdout + r_boot.stderr
+
+    ws1_ci = (ci_dir / "vm-hackathon-workspace-1.sh").read_text(encoding="utf-8")
+    assert subprocess.run(["bash", "-n", str(ci_dir / "vm-hackathon-workspace-1.sh")], check=False).returncode == 0
+    assert "hackathon-vlm-gate.service" in ws1_ci
+    assert "hackathon-vlm-bridge.service" in ws1_ci
+    assert "ucc-team2-foundry" in ws1_ci
+    assert "server 127.0.0.1:8788" in ws1_ci
+    assert "location /_foundry/" in ws1_ci
+    assert "default: gpt-4.1" in ws1_ci
+
+    ws3_ci = (ci_dir / "vm-hackathon-workspace-3.sh").read_text(encoding="utf-8")
+    assert "--model gpt-4.1" in ws3_ci
+
+    # Verify Workspace-1 VM create attached the User-Assigned Managed Identity id-hackathon-team2-ops
+    calls = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines()]
+    ws1_create = next(
+        c["args"] for c in calls if c["args"][:2] == ["vm", "create"] and "vm-hackathon-workspace-1" in c["args"]
+    )
+    assert "--assign-identity" in ws1_create
+    assert any("id-hackathon-team2-ops" in a for a in ws1_create)
+
+    # 2. operator.sh foundry-up installs/updates local VLM Gate + Foundry bridge units, reloads nginx :8787 -> 127.0.0.1:8788,
+    # updates Hermes config to gpt-4.1, and keeps vlm-gate.env at mode 0600
+    r_fup = subprocess.run(
+        [
+            "bash",
+            str(OPERATOR_SH),
+            "foundry-up",
+            "--state-dir",
+            str(state_dir),
+            "--no-wait",
+        ],
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert r_fup.returncode == 0, r_fup.stdout + r_fup.stderr
+    assert (systemd_dir / "hackathon-vlm-gate.service").is_file()
+    assert (systemd_dir / "hackathon-vlm-bridge.service").is_file()
+    gate_env = etc_hack_dir / "vlm-gate.env"
+    assert gate_env.is_file()
+    assert stat.S_IMODE(gate_env.stat().st_mode) == 0o600
+    gate_env_txt = gate_env.read_text(encoding="utf-8")
+    assert "AZURE_FOUNDRY_ENDPOINT=https://ucc-team2-foundry.cognitiveservices.azure.com/" in gate_env_txt
+    assert "AZURE_FOUNDRY_MODELS=gpt-4.1,gpt-5-mini" in gate_env_txt
+    assert "server 127.0.0.1:8788" in nginx_conf.read_text(encoding="utf-8")
+    assert "location /_foundry/" in nginx_conf.read_text(encoding="utf-8")
+    assert "default: gpt-4.1" in (hermes_home / "config.yaml").read_text(encoding="utf-8")
+
+    # 3. operator.sh status shows Azure AI Foundry VLM Gate status cleanly with zero leaked keys
+    r_st = subprocess.run(
+        ["bash", str(OPERATOR_SH), "status", "--state-dir", str(state_dir)],
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert r_st.returncode == 0, r_st.stdout + r_st.stderr
+    assert "ucc-team2-foundry" in r_st.stdout
+    assert foundry_secret not in (r_st.stdout + r_st.stderr)
+
