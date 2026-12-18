@@ -2735,6 +2735,27 @@ def test_issue34_individual_customer_and_account_card_product_recommendations(
         assert la["campaign_offer"].strip()
         assert la["retention_upsell_strategy"].strip()
 
+    # Rolling live cycle_spend_chf >> credit_limit_chf must NOT inflate credit-limit utilization >100%
+    live_acct = store_proto.build_customer_account_record(
+        {
+            "account_id": "ACC-LIVE-01",
+            "customer_id": "CUST-LIVE-01",
+            "credit_limit_chf": 10_000.0,
+            "current_balance_chf": 1_500.0,
+            "fixed_payment_code": "FULL",
+        },
+        {
+            "customer_segment": "TRAVEL_ORIENTED",
+            "payment_class": "TRANSACTOR",
+            "spend_persona": "AFFLUENT_TRAVEL_FX",
+            "trajectory_class": "GROWING",
+            "cycle_spend_chf": 62_400.0,
+        },
+        [{"product": "GOLD", "card_status": "READY"}],
+    )
+    assert "624%" not in live_acct.risk_or_opportunity
+    assert live_acct.upgrade_target_product == "Diamond"
+
     # 5. DOM verification: Customer View, Account View, Card Product filter (#fCardProd), and Customer 360° Drill-Down
     assert 'id="fCardProd"' in html
     assert 'id="cdAiStrategyPanel"' in html

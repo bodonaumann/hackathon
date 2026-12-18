@@ -536,7 +536,7 @@ def derive_card_product_strategy(
 ) -> dict[str, str]:
     """Derive product-aware `risk_or_opportunity`, `campaign_offer`, and `retention_upsell_strategy` (Issue #34)."""
     prod = normalize_card_product(product)
-    util_pct = round(max(0.0, float(utilization or 0.0)) * 100)
+    util_pct = round(min(150.0, max(0.0, float(utilization or 0.0)) * 100.0))
     late_r = max(0.0, float(missed_or_late_rate or 0.0))
     fp = str(fixed_payment_code or "FULL").strip().upper()
 
@@ -906,7 +906,7 @@ def build_customer_account_record(
     cyc_spend = max(0.0, float(st.get("cycle_spend_chf") or 0.0))
     fp_code = str(acct.get("fixed_payment_code") or "FULL")
     man_st = str(acct.get("manual_status_code") or "").strip().upper()
-    util_est = max(0.0, max(bal_chf, cyc_spend) / lim_chf) if lim_chf > 0 else 0.0
+    util_est = max(0.0, bal_chf / lim_chf) if lim_chf > 0 else 0.0
     strat = derive_card_product_strategy(
         product=primary_prod,
         customer_segment=seg,
@@ -999,7 +999,7 @@ def assemble_customer_list_and_counts(
         tot_lim = round(sum(a.credit_limit_chf for a in accts), 2)
         tot_bal = round(sum(a.current_balance_chf for a in accts), 2)
         tot_cyc = round(sum(a.cycle_spend_chf for a in accts), 2)
-        cust_util = max(0.0, max(tot_bal, tot_cyc) / tot_lim) if tot_lim > 0 else 0.0
+        cust_util = max(0.0, tot_bal / tot_lim) if tot_lim > 0 else 0.0
         cust_strat = derive_card_product_strategy(
             product=cust_primary_prod,
             customer_segment=lead.customer_segment,
@@ -1135,8 +1135,7 @@ def assemble_customer_detail_dict(
         )
         tot_lim = sum(a.credit_limit_chf for a in accounts)
         tot_bal = sum(a.current_balance_chf for a in accounts)
-        tot_cyc = sum(a.cycle_spend_chf for a in accounts)
-        cust_util = max(0.0, max(tot_bal, tot_cyc) / tot_lim) if tot_lim > 0 else 0.0
+        cust_util = max(0.0, tot_bal / tot_lim) if tot_lim > 0 else 0.0
         cust_fp = lead.fixed_payment_code
     else:
         p_seg = "DINING_EVERYDAY"
