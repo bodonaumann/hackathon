@@ -236,6 +236,8 @@ def main(argv: list[str] | None = None) -> int:
 
         c_prods: list[str] = []
         upg_prods: list[str] = []
+        risks: list[str] = []
+        opps: list[str] = []
         risk_opps: list[str] = []
         offers: list[str] = []
         strategies: list[str] = []
@@ -259,11 +261,15 @@ def main(argv: list[str] | None = None) -> int:
             )
             c_prods.append(strat["current_product"])
             upg_prods.append(strat["upgrade_target_product"])
+            risks.append(strat["risk"])
+            opps.append(strat["opportunity"])
             risk_opps.append(strat["risk_or_opportunity"])
             offers.append(strat["campaign_offer"])
             strategies.append(strat["retention_upsell_strategy"])
         cls_df["card_product"] = c_prods
         cls_df["upgrade_target_product"] = upg_prods
+        cls_df["risk"] = risks
+        cls_df["opportunity"] = opps
         cls_df["risk_or_opportunity"] = risk_opps
         cls_df["campaign_offer"] = offers
         cls_df["retention_upsell_strategy"] = strategies

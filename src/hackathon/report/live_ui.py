@@ -1206,11 +1206,15 @@ def render_live_panel_html() -> str:
           <tr>
             <th>Customer (Synthetic)</th>
             <th>IDs &amp; Branch</th>
+            <th>Card Product</th>
             <th>Primary Segment</th>
             <th>3-Axis Behavior</th>
             <th class="num">Cycle Spend</th>
             <th class="num">Credit Limit</th>
-            <th>Recommended Action</th>
+            <th>Risk</th>
+            <th>Opportunity</th>
+            <th>Suggested Campaign / Offer</th>
+            <th>Retention / Upsell Strategy</th>
           </tr>
         </thead>
         <tbody id="liveCustTableBody"></tbody>
@@ -4736,7 +4740,7 @@ def render_live_js() -> str:
         if (!data.customers.length) {
           const tr = document.createElement("tr");
           const td = document.createElement("td");
-          td.colSpan = 7;
+          td.colSpan = 11;
           td.className = "hint";
           td.textContent = "No matching customers in PostgreSQL Customer DB.";
           tr.appendChild(td);
@@ -4774,6 +4778,15 @@ def render_live_js() -> str:
           tdIds.appendChild(idLine);
           tdIds.appendChild(brLine);
 
+          const tdProd = document.createElement("td");
+          const prodTag = document.createElement("span");
+          prodTag.className = "synth-pill";
+          const cProd = String(c.primary_product || "Classic");
+          prodTag.textContent = c.upgrade_target_product
+            ? `${cProd} -> ${String(c.upgrade_target_product)}`
+            : cProd;
+          tdProd.appendChild(prodTag);
+
           const tdSeg = document.createElement("td");
           tdSeg.appendChild(makePillEl(String(c.customer_segment || "DINING_EVERYDAY")));
 
@@ -4792,26 +4805,30 @@ def render_live_js() -> str:
           tdLim.className = "num";
           tdLim.textContent = fmtChf(Number(c.total_credit_limit_chf || 0));
 
-          const tdAct = document.createElement("td");
-          const prodTag = document.createElement("span");
-          prodTag.className = "synth-pill";
-          prodTag.style.marginRight = "6px";
-          const cProd = String(c.primary_product || "Classic");
-          prodTag.textContent = c.upgrade_target_product
-            ? `${cProd} -> ${String(c.upgrade_target_product)}`
-            : cProd;
-          tdAct.appendChild(prodTag);
+          const tdRisk = document.createElement("td");
+          tdRisk.style.whiteSpace = "normal";
+          tdRisk.style.minWidth = "175px";
+          tdRisk.textContent = String(c.risk || c.risk_or_opportunity || "");
+
+          const tdOpp = document.createElement("td");
+          tdOpp.style.whiteSpace = "normal";
+          tdOpp.style.minWidth = "175px";
+          tdOpp.textContent = String(c.opportunity || "");
+
+          const tdOffer = document.createElement("td");
+          tdOffer.style.whiteSpace = "normal";
+          tdOffer.style.minWidth = "185px";
           const offSpan = document.createElement("strong");
           offSpan.textContent = String(c.campaign_offer || c.recommended_action || "");
-          tdAct.appendChild(offSpan);
-          if (c.risk_or_opportunity) {
-            const roDiv = document.createElement("div");
-            roDiv.className = "hint";
-            roDiv.textContent = String(c.risk_or_opportunity);
-            tdAct.appendChild(roDiv);
-          }
+          tdOffer.appendChild(offSpan);
 
-          [tdName, tdIds, tdSeg, tdAxes, tdSpend, tdLim, tdAct].forEach(cell => tr.appendChild(cell));
+          const tdStrat = document.createElement("td");
+          tdStrat.style.whiteSpace = "normal";
+          tdStrat.style.minWidth = "185px";
+          tdStrat.className = "hint";
+          tdStrat.textContent = String(c.retention_upsell_strategy || "");
+
+          [tdName, tdIds, tdProd, tdSeg, tdAxes, tdSpend, tdLim, tdRisk, tdOpp, tdOffer, tdStrat].forEach(cell => tr.appendChild(cell));
           tbody.appendChild(tr);
         }
       })
@@ -4859,21 +4876,28 @@ def render_live_js() -> str:
       badgesRow.appendChild(pBadge);
     }
     topBox.appendChild(badgesRow);
+    if (detail.risk || detail.risk_or_opportunity) {
+      const rDiv = document.createElement("div");
+      rDiv.style.fontSize = "12px";
+      rDiv.style.fontWeight = "600";
+      rDiv.style.marginTop = "6px";
+      rDiv.textContent = "Risk: " + String(detail.risk || detail.risk_or_opportunity);
+      topBox.appendChild(rDiv);
+    }
+    if (detail.opportunity) {
+      const oppDiv = document.createElement("div");
+      oppDiv.style.fontSize = "12px";
+      oppDiv.style.fontWeight = "600";
+      oppDiv.style.color = "var(--ok)";
+      oppDiv.textContent = "Opportunity: " + String(detail.opportunity);
+      topBox.appendChild(oppDiv);
+    }
     if (detail.campaign_offer || detail.recommended_action) {
       const actDiv = document.createElement("div");
       actDiv.style.fontWeight = "700";
       actDiv.style.color = "var(--accent)";
-      actDiv.style.marginTop = "6px";
       actDiv.textContent = "Suggested Campaign / Offer: " + String(detail.campaign_offer || detail.recommended_action);
       topBox.appendChild(actDiv);
-    }
-    if (detail.risk_or_opportunity) {
-      const roDiv = document.createElement("div");
-      roDiv.style.fontSize = "12px";
-      roDiv.style.fontWeight = "600";
-      roDiv.style.color = "var(--ok)";
-      roDiv.textContent = "Risk or Opportunity: " + String(detail.risk_or_opportunity);
-      topBox.appendChild(roDiv);
     }
     if (detail.retention_upsell_strategy) {
       const stDiv = document.createElement("div");
@@ -4917,25 +4941,32 @@ def render_live_js() -> str:
       tile.appendChild(k);
       tile.appendChild(v);
       tile.appendChild(s);
+      if (a.risk || a.risk_or_opportunity) {
+        const rEl = document.createElement("div");
+        rEl.className = "hint";
+        rEl.style.marginTop = "4px";
+        rEl.textContent = "Risk: " + String(a.risk || a.risk_or_opportunity);
+        tile.appendChild(rEl);
+      }
+      if (a.opportunity) {
+        const oppEl = document.createElement("div");
+        oppEl.className = "hint";
+        oppEl.style.color = "var(--ok)";
+        oppEl.textContent = "Opportunity: " + String(a.opportunity);
+        tile.appendChild(oppEl);
+      }
       if (a.campaign_offer) {
         const offEl = document.createElement("div");
         offEl.style.fontSize = "11.5px";
         offEl.style.fontWeight = "700";
         offEl.style.color = "var(--accent)";
-        offEl.style.marginTop = "4px";
-        offEl.textContent = "Offer: " + String(a.campaign_offer);
+        offEl.textContent = "Suggested Campaign / Offer: " + String(a.campaign_offer);
         tile.appendChild(offEl);
-      }
-      if (a.risk_or_opportunity) {
-        const roEl = document.createElement("div");
-        roEl.className = "hint";
-        roEl.textContent = String(a.risk_or_opportunity);
-        tile.appendChild(roEl);
       }
       if (a.retention_upsell_strategy) {
         const stEl = document.createElement("div");
         stEl.className = "hint";
-        stEl.textContent = "Strategy: " + String(a.retention_upsell_strategy);
+        stEl.textContent = "Retention / Upsell Strategy: " + String(a.retention_upsell_strategy);
         tile.appendChild(stEl);
       }
       metaGrid.appendChild(tile);

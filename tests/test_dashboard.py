@@ -2827,22 +2827,22 @@ if (!lastFiltered.length || !lastFiltered.every(c => c.card_product === "Diamond
 }}
 elements["fCardProd"].value = "";
 
-// Account View table renders account card product, Risk or Opportunity, Campaign/Offer, and Strategy
+// Account View table renders account card product and separate Risk, Opportunity, Campaign/Offer, Strategy columns
 explorerView = "accounts";
 renderExplorer();
 const acctHead = elements["explorerHead"].innerHTML;
 const acctBody = elements["explorerBody"].innerHTML;
-if (!acctHead.includes("Card Product") || !acctHead.includes("Suggested Campaign")) {{
-  throw new Error("Expected Card Product & Suggested Campaign columns in Account View header: " + acctHead);
+if (!acctHead.includes("Card Product") || !acctHead.includes("Suggested Campaign / Offer") || !acctHead.includes("Retention / Upsell Strategy")) {{
+  throw new Error("Expected Card Product, Suggested Campaign / Offer & Retention / Upsell Strategy columns in Account View header: " + acctHead);
 }}
-if (!acctBody.includes("Strategy:")) {{
-  throw new Error("Expected Retention / Upsell Strategy in Account View body");
+if (!acctBody.includes("Diamond") && !acctBody.includes("Classic")) {{
+  throw new Error("Expected card products in Account View body");
 }}
 
 // Customer 360° Drill-Down renders customer-level #cdAiStrategyPanel and per-account .acct-ai-strategy
 window.openCustomerDrilldown({json.dumps(c0_id)});
 const cdAiHtml = elements["cdAiStrategyPanel"].innerHTML;
-if (!cdAiHtml.includes("Risk or Opportunity") || !cdAiHtml.includes("Suggested Campaign") || !cdAiHtml.includes("Retention")) {{
+if ((!cdAiHtml.includes(">Risk<") && !cdAiHtml.includes("Risk or Opportunity")) || !cdAiHtml.includes("Suggested Campaign") || !cdAiHtml.includes("Retention")) {{
   throw new Error("Missing customer-level AI strategy sections in #cdAiStrategyPanel: " + cdAiHtml);
 }}
 const structsHtml = elements["customerStructuresList"].innerHTML;
@@ -3193,3 +3193,261 @@ def test_profile_migration_uses_recurring_categories_and_aligned_cycles(tmp_path
         missing = account_gmm.profile_migration(partial)
         assert missing.profile_change.eq("Insufficient data").all()
         assert missing.migration_p.isna().all()
+
+
+def test_issue39_separate_columns_risk_opportunity_campaign_strategy(tmp_path: Path) -> None:
+    """Issue #39: Separate columns & fields for Risk, Opportunity, Suggested Campaign / Offer, and Retention / Upsell Strategy."""
+    from hackathon.live_contracts import (
+        CustomerAccountRecord,
+        CustomerDetailResponse,
+        CustomerSegmentView,
+    )
+    from hackathon.store import InMemoryEventStore
+    from hackathon.store import protocol as store_proto
+
+    derive = store_proto.derive_card_product_strategy
+
+    # 1. Every behavioral x card-product branch emits distinct non-empty risk, opportunity, campaign_offer, retention_upsell_strategy
+    matrix_cases = [
+        {"product": "CLASSIC", "customer_segment": "HIGH_VALUE_HIGH_ENGAGEMENT", "payment_class": "TRANSACTOR", "trajectory_class": "GROWING", "utilization": 0.25},
+        {"product": "SILVER", "customer_segment": "DINING_EVERYDAY", "payment_class": "TRANSACTOR", "trajectory_class": "STABLE", "utilization": 0.58},
+        {"product": "SILVER", "customer_segment": "DINING_EVERYDAY", "payment_class": "TRANSACTOR", "trajectory_class": "STABLE", "utilization": 0.18},
+        {"product": "CLASSIC", "customer_segment": "DINING_EVERYDAY", "payment_class": "TRANSACTOR", "trajectory_class": "STABLE", "utilization": 0.15},
+        {"product": "GOLD", "customer_segment": "TRAVEL_ORIENTED", "payment_class": "TRANSACTOR", "spend_persona": "AFFLUENT_TRAVEL_FX", "utilization": 0.22},
+        {"product": "DIAMOND", "customer_segment": "HIGH_VALUE_HIGH_ENGAGEMENT", "payment_class": "TRANSACTOR", "utilization": 0.50},
+        {"product": "DIAMOND", "customer_segment": "DINING_EVERYDAY", "payment_class": "TRANSACTOR", "utilization": 0.12},
+        {"product": "GOLD", "customer_segment": "DECLINING_ACTIVITY", "payment_class": "TRANSACTOR", "trajectory_class": "SILENT_ATTRITION", "utilization": 0.10},
+        {"product": "CLASSIC", "customer_segment": "REVOLVER", "payment_class": "CHRONIC_REVOLVER", "fixed_payment_code": "FULL", "utilization": 0.76},
+        {"product": "GOLD", "customer_segment": "REVOLVER", "payment_class": "DELINQUENT_DISTRESSED", "missed_or_late_rate": 0.25, "utilization": 0.88},
+        {"product": "SILVER", "customer_segment": "HIGH_VALUE_HIGH_ENGAGEMENT", "payment_class": "TRANSACTOR", "is_closed": True},
+    ]
+    for kwargs in matrix_cases:
+        out = derive(**kwargs)
+        for col_key in ("risk", "opportunity", "campaign_offer", "retention_upsell_strategy"):
+            assert col_key in out, f"Missing {col_key} in derive_card_product_strategy({kwargs})"
+            assert str(out[col_key]).strip(), f"Empty {col_key} for {kwargs}"
+        assert out["risk"] != out["opportunity"]
+
+    # 1.8x CHF scale invariance holds across all 4 separate fields
+    s_1x = derive(
+        product="GOLD",
+        customer_segment="TRAVEL_ORIENTED",
+        payment_class="TRANSACTOR",
+        utilization=4800.0 / 10000.0,
+    )
+    s_18x = derive(
+        product="GOLD",
+        customer_segment="TRAVEL_ORIENTED",
+        payment_class="TRANSACTOR",
+        utilization=(4800.0 * 1.8) / (10000.0 * 1.8),
+    )
+    assert s_1x == s_18x
+
+    # 2. Dashboard payload, CLI classifications.csv, and Live Customer DB contracts expose all 4 separate fields
+    ds_dir = tmp_path / "issue39_ds"
+    generate_dataset(
+        customers_n=40, months=6, end_ym="2026-11", seed=2039, out_dir=ds_dir, scenario="recession-stress"
+    )
+    bundle = load_dataset(ds_dir)
+    res = CustomerClassifier(seed=2039).fit_predict(bundle)
+    html = render_dashboard_html(datasets={"Seed": (bundle, res)})
+    ds = _extract_embedded_data(html)["datasets"]["Seed"]
+
+    for a in ds["accounts"]:
+        assert a["risk"].strip()
+        assert a["opportunity"].strip()
+        assert a["campaign_offer"].strip()
+        assert a["retention_upsell_strategy"].strip()
+        assert a["risk"] != a["opportunity"]
+
+    for c in ds["customers"]:
+        assert c["risk"].strip()
+        assert c["opportunity"].strip()
+        assert c["campaign_offer"].strip()
+        assert c["retention_upsell_strategy"].strip()
+        assert c["risk"] != c["opportunity"]
+        for s in c["structures"]:
+            assert s["risk"].strip()
+            assert s["opportunity"].strip()
+            assert s["campaign_offer"].strip()
+            assert s["retention_upsell_strategy"].strip()
+
+    for details_key in ("segment_details", "rule_segment_details"):
+        for seg_code, seg_d in ds[details_key].items():
+            ins = seg_d["ai_insights"]
+            for k in ("risk", "opportunity", "campaign_offer", "retention_upsell_strategy"):
+                assert str(ins.get(k, "")).strip(), f"Missing {k} on {details_key}[{seg_code}]"
+            assert ins["risk"] != ins["opportunity"]
+
+    cli_out = tmp_path / "issue39_cli"
+    assert cli_main(["--in", str(ds_dir), "--out", str(cli_out), "--no-dashboard"]) == 0
+    cls_df = pd.read_csv(cli_out / "classifications.csv", keep_default_na=False)
+    for col in ("risk", "opportunity", "campaign_offer", "retention_upsell_strategy"):
+        assert col in cls_df.columns, f"Missing {col} in classifications.csv"
+        assert (cls_df[col].str.strip() != "").all()
+
+    mem_store = InMemoryEventStore()
+    mem_store.import_dataset_zip(ds_dir)
+    live_custs = mem_store.list_customers(limit=25)["customers"]
+    assert len(live_custs) > 0
+    for lc in live_custs:
+        view_obj = CustomerSegmentView.from_dict(lc)
+        assert view_obj.risk.strip()
+        assert view_obj.opportunity.strip()
+        assert view_obj.campaign_offer.strip()
+        assert view_obj.retention_upsell_strategy.strip()
+    detail_dict = mem_store.get_customer(live_custs[0]["customer_id"])
+    assert detail_dict is not None
+    detail_obj = CustomerDetailResponse.from_dict(detail_dict)
+    assert detail_obj.risk.strip()
+    assert detail_obj.opportunity.strip()
+    assert detail_obj.campaign_offer.strip()
+    assert detail_obj.retention_upsell_strategy.strip()
+    for la in detail_obj.accounts:
+        assert isinstance(la, CustomerAccountRecord)
+        assert la.risk.strip()
+        assert la.opportunity.strip()
+        assert la.campaign_offer.strip()
+        assert la.retention_upsell_strategy.strip()
+
+    # Live Customer DB HTML table headers include separate columns
+    for live_th in (
+        "<th>Risk</th>",
+        "<th>Opportunity</th>",
+        "<th>Suggested Campaign / Offer</th>",
+        "<th>Retention / Upsell Strategy</th>",
+    ):
+        assert live_th in html, f"Missing {live_th} in dashboard/live HTML"
+
+    # 3. JS DOM execution: Customer View, Account View, Segment Comparison matrices, Drill-Down, and CSV Export
+    node_bin = shutil.which("node")
+    if node_bin is not None:
+        m = re.search(r"<script>(.*)</script>", html, flags=re.DOTALL)
+        assert m is not None
+        first_cid = ds["customers"][0]["cid"]
+        js_harness = f"""
+const elements = {{}};
+let capturedCsvText = "";
+function makeEl(id) {{
+  return {{
+    id,
+    innerHTML: "",
+    textContent: "",
+    value: "",
+    checked: false,
+    hidden: false,
+    href: "",
+    download: "",
+    style: {{}},
+    dataset: {{}},
+    classList: {{ toggle() {{}}, add() {{}}, remove() {{}}, contains() {{ return false; }} }},
+    setAttribute() {{}},
+    getAttribute() {{ return null; }},
+    appendChild() {{}},
+    removeChild() {{}},
+    insertBefore() {{}},
+    click() {{}},
+    addEventListener() {{}},
+    removeEventListener() {{}},
+    getBoundingClientRect() {{ return {{ width: 640, height: 420, left: 0, top: 0 }}; }},
+    getContext() {{ return new Proxy({{}}, {{ get: () => () => ({{ width: 24 }}) }}); }},
+    scrollIntoView() {{}},
+    querySelector() {{ return null; }},
+    querySelectorAll() {{ return []; }},
+  }};
+}}
+global.Blob = class Blob {{
+  constructor(parts) {{
+    capturedCsvText = parts.join("");
+  }}
+}};
+global.URL = {{
+  createObjectURL() {{ return "blob:test"; }},
+  revokeObjectURL() {{}},
+}};
+global.window = {{
+  addEventListener() {{}},
+  location: {{ protocol: "file:", hash: "", search: "", pathname: "/dashboard.html" }},
+  history: {{ pushState() {{}}, replaceState() {{}} }},
+}};
+global.location = global.window.location;
+global.history = global.window.history;
+global.requestAnimationFrame = () => {{}};
+global.document = {{
+  hidden: false,
+  body: makeEl("body"),
+  documentElement: {{ getAttribute() {{ return "dark"; }}, setAttribute() {{}} }},
+  getElementById(id) {{
+    if (!elements[id]) elements[id] = makeEl(id);
+    return elements[id];
+  }},
+  querySelector() {{ return makeEl("qs"); }},
+  querySelectorAll() {{ return []; }},
+  createElement(tag) {{ return makeEl(tag); }},
+  addEventListener() {{}},
+}};
+{m.group(1)}
+
+function extractThTexts(theadHtml) {{
+  return [...theadHtml.matchAll(/<th[^>]*>([\\s\\S]*?)<\\/th>/g)].map(x => x[1].replace(/<[^>]+>/g, "").trim());
+}}
+function countFirstRowTds(tbodyHtml) {{
+  const trMatch = tbodyHtml.match(/<tr[^>]*>([\\s\\S]*?)<\\/tr>/);
+  if (!trMatch) return 0;
+  return [...trMatch[1].matchAll(/<td\\b/g)].length;
+}}
+
+for (const viewMode of ["customers", "accounts"]) {{
+  explorerView = viewMode;
+  renderExplorer();
+  const headHtml = elements["explorerHead"].innerHTML;
+  const bodyHtml = elements["explorerBody"].innerHTML;
+  if (headHtml.includes("Risk / Opportunity")) {{
+    throw new Error("Combined Risk / Opportunity header still present in " + viewMode + ": " + headHtml);
+  }}
+  const ths = extractThTexts(headHtml);
+  for (const reqCol of ["Risk", "Opportunity", "Suggested Campaign / Offer", "Retention / Upsell Strategy"]) {{
+    if (!ths.includes(reqCol)) {{
+      throw new Error("Missing separate column '" + reqCol + "' in " + viewMode + " headers: " + JSON.stringify(ths));
+    }}
+  }}
+  const tdCount = countFirstRowTds(bodyHtml);
+  if (tdCount !== ths.length) {{
+    throw new Error("Column/cell count mismatch in " + viewMode + ": " + ths.length + " headers vs " + tdCount + " cells");
+  }}
+
+  exportFilteredCsv();
+  const headerCols = capturedCsvText.split("\\n")[0].split(",");
+  for (const csvCol of ["risk", "opportunity", "campaign_offer", "retention_upsell_strategy"]) {{
+    if (!headerCols.includes(csvCol)) {{
+      throw new Error("Missing CSV column '" + csvCol + "' in " + viewMode + " export: " + headerCols.join(","));
+    }}
+  }}
+}}
+
+// Segment comparison matrices also separate Risk and Opportunity rows
+renderSegmentComparison(DATA.datasets[currentDs]);
+const segCmp = elements["segmentCompareTable"].innerHTML;
+if (!segCmp.includes(">Risk<") || !segCmp.includes(">Opportunity<") || segCmp.includes(">Risk or Opportunity<")) {{
+  throw new Error("segmentCompareTable did not separate Risk and Opportunity rows");
+}}
+renderRuleSegmentComparison(DATA.datasets[currentDs]);
+const ruleCmp = elements["ruleSegmentCompareTable"].innerHTML;
+if (!ruleCmp.includes(">Risk<") || !ruleCmp.includes(">Opportunity<") || ruleCmp.includes(">Risk or Opportunity<")) {{
+  throw new Error("ruleSegmentCompareTable did not separate Risk and Opportunity rows");
+}}
+
+// Customer 360 drill-down separates Risk and Opportunity
+window.openCustomerDrilldown({json.dumps(first_cid)});
+const cdAi = elements["cdAiStrategyPanel"].innerHTML;
+if (!cdAi.includes(">Risk<") || !cdAi.includes(">Opportunity<")) {{
+  throw new Error("cdAiStrategyPanel did not separate Risk and Opportunity cards: " + cdAi);
+}}
+"""
+        harness_p = tmp_path / "issue39_dom.js"
+        harness_p.write_text(js_harness, encoding="utf-8")
+        proc = subprocess.run(
+            [node_bin, str(harness_p)], capture_output=True, text=True, check=False
+        )
+        assert proc.returncode == 0, f"Issue #39 JS DOM verification failed:\n{proc.stderr}"
+

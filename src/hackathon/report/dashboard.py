@@ -1672,6 +1672,8 @@ def _build_customer_structures(
                 "card_products": s_card_prods,
                 "upgrade_target_product": s_strat["upgrade_target_product"],
                 "risk_level": s_strat["risk_level"],
+                "risk": s_strat["risk"],
+                "opportunity": s_strat["opportunity"],
                 "risk_or_opportunity": s_strat["risk_or_opportunity"],
                 "campaign_offer": s_strat["campaign_offer"],
                 "retention_upsell_strategy": s_strat["retention_upsell_strategy"],
@@ -1864,6 +1866,8 @@ def _build_customer_structures(
             "card_products": c_all_prods,
             "upgrade_target_product": c_strat["upgrade_target_product"],
             "risk_level": c_strat["risk_level"],
+            "risk": c_strat["risk"],
+            "opportunity": c_strat["opportunity"],
             "risk_or_opportunity": c_strat["risk_or_opportunity"],
             "campaign_offer": c_strat["campaign_offer"],
             "retention_upsell_strategy": c_strat["retention_upsell_strategy"],
@@ -2066,81 +2070,88 @@ def _compose_segment_narrative_and_insights(
 
     spend_share_pct = round(100.0 * total_spend_chf / max(1.0, portfolio_total_spend_chf))
     if seg == "HIGH_VALUE_HIGH_ENGAGEMENT":
+        opp_txt = f"High Premium Upsell Potential — drives {spend_share_pct}% of portfolio spend"
         insights = {
             "campaign_offer": f"VIP Platinum Concierge & 2x Points on {cat_lbl}",
             "retention_upsell_strategy": (
                 f"Upgrade eligible Classic/Silver/Gold holders to Platinum and bundle partner perks "
                 f"({round(full_pay_pct)}% full-pay)"
             ),
-            "risk_or_opportunity": (
-                f"High Premium Upsell Potential — drives {spend_share_pct}% of portfolio spend"
-            ),
+            "risk": "Low credit risk; premium competitor poaching or annual-fee sensitivity if VIP perks underdeliver",
+            "opportunity": opp_txt,
+            "risk_or_opportunity": opp_txt,
             "risk_level": "opportunity",
         }
     elif seg == "FREQUENT_SHOPPERS":
+        opp_txt = "High Cross-Sell & Basket-Expansion Potential — frequent repeat habit primed for tier upgrade"
         insights = {
             "campaign_offer": f"3% Retail & E-Commerce Cashback Booster on {cat_lbl}",
             "retention_upsell_strategy": (
                 f"Cross-sell Silver/Gold shopping tiers with purchase protection ({round(digital_engagement_pct)}% digital)"
             ),
-            "risk_or_opportunity": (
-                "High Cross-Sell & Basket-Expansion Potential — frequent repeat habit primed for tier upgrade"
-            ),
+            "risk": "Low credit risk; wallet fragmentation across rival retail cashback or BNPL cards",
+            "opportunity": opp_txt,
+            "risk_or_opportunity": opp_txt,
             "risk_level": "opportunity",
         }
     elif seg == "TRAVEL_ORIENTED":
+        opp_txt = "High Travel & Tier Upsell Potential — capture international wallet share ahead of peak travel"
         insights = {
             "campaign_offer": "Zero-FX Travel Pass, Airport Lounge & Bonus Miles Bundle",
             "retention_upsell_strategy": (
                 f"Upsell Gold/Platinum travel tier and annual travel insurance ({round(fx_channel_pct)}% FX share)"
             ),
-            "risk_or_opportunity": (
-                "High Travel & Tier Upsell Potential — capture international wallet share ahead of peak travel"
-            ),
+            "risk": "Low credit risk; FX-fee leakage to multi-currency fintech cards during abroad trips",
+            "opportunity": opp_txt,
+            "risk_or_opportunity": opp_txt,
             "risk_level": "opportunity",
         }
     elif seg == "DINING_EVERYDAY":
+        opp_txt = "High Everyday Loyalty & Cross-Sell Potential — expand daily cardholders into broader retail spend"
         insights = {
             "campaign_offer": "Everyday Spend & TWINT 2x Points Booster",
             "retention_upsell_strategy": (
                 "Lock in top-of-wallet mobile usage and graduate Classic cardholders to Silver rewards"
             ),
-            "risk_or_opportunity": (
-                "High Everyday Loyalty & Cross-Sell Potential — expand daily cardholders into broader retail spend"
-            ),
+            "risk": "Low credit risk; debit or cash substitution on small everyday domestic tickets",
+            "opportunity": opp_txt,
+            "risk_or_opportunity": opp_txt,
             "risk_level": "opportunity",
         }
     elif seg == "DECLINING_ACTIVITY":
+        risk_txt = f"Elevated Churn Risk — {round(declining_pct)}% show sustained spend or activity drop"
         insights = {
             "campaign_offer": f"60-Day Win-Back Offer — CHF 25 Credit After 5 Purchases in {cat_lbl}",
             "retention_upsell_strategy": (
                 f"Trigger retention outreach and fee-waiver value check (median recency {round(median_recency_days)}d)"
             ),
-            "risk_or_opportunity": (
-                f"Elevated Churn Risk — {round(declining_pct)}% show sustained spend or activity drop"
-            ),
+            "risk": risk_txt,
+            "opportunity": f"Win-Back & Wallet Reactivation — recover dormant cardholders via targeted {cat_lbl} incentives",
+            "risk_or_opportunity": risk_txt,
             "risk_level": "watch",
         }
     elif seg == "OTHERS":
+        opp_txt = "Moderate Cross-Sell Opportunity — graduate steady mid-tier base into Frequent Shoppers"
         insights = {
             "campaign_offer": f"Habit Builder Bonus — CHF 20 Cashback After 6 Purchases in {cat_lbl}",
             "retention_upsell_strategy": (
                 "Nudge occasional cardholders into monthly mobile-wallet usage and Silver tier benefits"
             ),
-            "risk_or_opportunity": (
-                "Moderate Cross-Sell Opportunity — graduate steady mid-tier base into Frequent Shoppers"
-            ),
+            "risk": "Moderate dormancy drift if occasional cardholders lack recurring monthly billing habits",
+            "opportunity": opp_txt,
+            "risk_or_opportunity": opp_txt,
             "risk_level": "opportunity",
         }
     else:
+        risk_txt = f"Elevated Credit & Repayment Risk — {round(stress_pct)}% show revolving or delinquency stress"
         insights = {
             "campaign_offer": "Flexible Fixed-Installment Plan — Lower-Rate Monthly Balance Conversion",
             "retention_upsell_strategy": (
                 f"Enable auto-minimum direct debit and proactive limit care ({round(avg_utilization_pct)}% limit used)"
             ),
-            "risk_or_opportunity": (
-                f"Elevated Credit & Repayment Risk — {round(stress_pct)}% show revolving or delinquency stress"
-            ),
+            "risk": risk_txt,
+            "opportunity": "Repayment Stabilization — convert high-interest revolving balances into predictable installments",
+            "risk_or_opportunity": risk_txt,
             "risk_level": "high_risk",
         }
     insights["insight_type"] = (
@@ -3152,6 +3163,8 @@ def _serialize_dataset(
             "card_products": a_prods_held,
             "upgrade_target_product": a_strat["upgrade_target_product"],
             "risk_level": a_strat["risk_level"],
+            "risk": a_strat["risk"],
+            "opportunity": a_strat["opportunity"],
             "risk_or_opportunity": a_strat["risk_or_opportunity"],
             "campaign_offer": a_strat["campaign_offer"],
             "retention_upsell_strategy": a_strat["retention_upsell_strategy"],
@@ -6049,10 +6062,17 @@ function renderSegmentComparison(ds) {
     ["Top Spend Category", s => esc(details[s]?.top_category || "—")],
     ["Card Mix (Classic/Silver/Gold/Plat.)", s => (details[s]?.card_tier_breakdown || []).map(t => `${esc(t.tier)} ${Number(t.share_pct || 0).toFixed(0)}%`).join(" · ") || "—"],
     ["Repayment & Limit Used", s => `${(details[s]?.full_pay_pct || 0).toFixed(0)}% full-pay · ${(details[s]?.avg_utilization_pct || 0).toFixed(0)}% used`],
-    ["Risk or Opportunity", s => {
+    ["Risk", s => {
       const ins = details[s]?.ai_insights || {};
-      const col = ins.risk_level === "high_risk" ? "var(--danger)" : (ins.risk_level === "watch" ? "var(--warn)" : "var(--ok)");
-      return `<span style="color:${col};font-weight:700">${esc(ins.risk_or_opportunity || "—")}</span>`;
+      const col = ins.risk_level === "high_risk" ? "var(--danger)" : (ins.risk_level === "watch" ? "var(--warn)" : "var(--muted)");
+      const wt = ins.risk_level === "opportunity" ? "500" : "700";
+      return `<span style="color:${col};font-weight:${wt}">${esc(ins.risk || ins.risk_or_opportunity || "—")}</span>`;
+    }],
+    ["Opportunity", s => {
+      const ins = details[s]?.ai_insights || {};
+      const col = ins.risk_level === "opportunity" ? "var(--ok)" : "var(--text)";
+      const wt = ins.risk_level === "opportunity" ? "700" : "500";
+      return `<span style="color:${col};font-weight:${wt}">${esc(ins.opportunity || "—")}</span>`;
     }],
     ["Suggested Campaign / Offer", s => esc(details[s]?.ai_insights?.campaign_offer || "—")],
     ["Retention / Upsell Strategy", s => esc(details[s]?.ai_insights?.retention_upsell_strategy || "—")]
@@ -6176,12 +6196,16 @@ function renderSegmentProfilesTab(ds) {
       </div>
       <div class="seg-ai-cards">
         <div class="seg-ai-card">
-          <div class="ai-lbl">Retention &amp; Upsell Strategy</div>
-          <div class="ai-txt">${esc(ins.retention_upsell_strategy || "")}</div>
+          <div class="ai-lbl">Risk</div>
+          <div class="ai-txt" style="color:${ins.risk_level === "opportunity" ? "var(--muted)" : riskCol}">${esc(ins.risk || ins.risk_or_opportunity || "")}</div>
         </div>
         <div class="seg-ai-card">
-          <div class="ai-lbl">Risk or Opportunity</div>
-          <div class="ai-txt" style="color:${riskCol}">${esc(ins.risk_or_opportunity || "")}</div>
+          <div class="ai-lbl">Opportunity</div>
+          <div class="ai-txt" style="color:${ins.risk_level === "opportunity" ? "var(--ok)" : "var(--text)"}">${esc(ins.opportunity || "")}</div>
+        </div>
+        <div class="seg-ai-card">
+          <div class="ai-lbl">Retention / Upsell Strategy</div>
+          <div class="ai-txt">${esc(ins.retention_upsell_strategy || "")}</div>
         </div>
       </div>`;
   }
@@ -6261,10 +6285,17 @@ function renderRuleSegmentComparison(ds) {
     ["Tokens Used (Token_used / Card_used)", s => `<strong>${Number(details[s]?.token_used_pct || 0).toFixed(1)}%</strong> Token_used · <span style="color:var(--muted)">${Number(details[s]?.card_used_pct || 0).toFixed(1)}% Card_used</span>`],
     ["Customers Not Using Wallet / Token", s => `<strong>${Number(details[s]?.non_token_customer_count || 0).toLocaleString()}</strong> / ${Number(details[s]?.customer_count || 0).toLocaleString()} <span style="color:var(--muted)">(${Number(details[s]?.non_token_customer_pct || 0).toFixed(1)}% Card_used only)</span>`],
     ["Top Product / Spend Category", s => esc(details[s]?.top_category || "—")],
-    ["Risk or Opportunity", s => {
+    ["Risk", s => {
       const ins = details[s]?.ai_insights || {};
-      const col = ins.risk_level === "high_risk" ? "var(--danger)" : (ins.risk_level === "watch" ? "var(--warn)" : "var(--ok)");
-      return `<span style="color:${col};font-weight:700">${esc(ins.risk_or_opportunity || "—")}</span>`;
+      const col = ins.risk_level === "high_risk" ? "var(--danger)" : (ins.risk_level === "watch" ? "var(--warn)" : "var(--muted)");
+      const wt = ins.risk_level === "opportunity" ? "500" : "700";
+      return `<span style="color:${col};font-weight:${wt}">${esc(ins.risk || ins.risk_or_opportunity || "—")}</span>`;
+    }],
+    ["Opportunity", s => {
+      const ins = details[s]?.ai_insights || {};
+      const col = ins.risk_level === "opportunity" ? "var(--ok)" : "var(--text)";
+      const wt = ins.risk_level === "opportunity" ? "700" : "500";
+      return `<span style="color:${col};font-weight:${wt}">${esc(ins.opportunity || "—")}</span>`;
     }],
     ["Suggested Campaign / Offer", s => esc(details[s]?.ai_insights?.campaign_offer || "—")],
     ["Retention / Upsell Strategy", s => esc(details[s]?.ai_insights?.retention_upsell_strategy || "—")]
@@ -6396,12 +6427,16 @@ function renderRuleSegmentsTab(ds) {
       </div>
       <div class="seg-ai-cards">
         <div class="seg-ai-card">
-          <div class="ai-lbl">Retention &amp; Upsell Strategy</div>
-          <div class="ai-txt">${esc(ins.retention_upsell_strategy || "")}</div>
+          <div class="ai-lbl">Risk</div>
+          <div class="ai-txt" style="color:${ins.risk_level === "opportunity" ? "var(--muted)" : riskCol}">${esc(ins.risk || ins.risk_or_opportunity || "")}</div>
         </div>
         <div class="seg-ai-card">
-          <div class="ai-lbl">Risk or Opportunity</div>
-          <div class="ai-txt" style="color:${riskCol}">${esc(ins.risk_or_opportunity || "")}</div>
+          <div class="ai-lbl">Opportunity</div>
+          <div class="ai-txt" style="color:${ins.risk_level === "opportunity" ? "var(--ok)" : "var(--text)"}">${esc(ins.opportunity || "")}</div>
+        </div>
+        <div class="seg-ai-card">
+          <div class="ai-lbl">Retention / Upsell Strategy</div>
+          <div class="ai-txt">${esc(ins.retention_upsell_strategy || "")}</div>
         </div>
       </div>`;
   }
@@ -7104,8 +7139,12 @@ function renderCustomerDetail() {
       </div>
       <div class="seg-ai-cards">
         <div class="seg-ai-card">
-          <div class="ai-lbl">Risk or Opportunity</div>
-          <div class="ai-txt" style="color:${rCol}">${esc(c.risk_or_opportunity || "")}</div>
+          <div class="ai-lbl">Risk</div>
+          <div class="ai-txt" style="color:${c.risk_level === "opportunity" ? "var(--muted)" : rCol}">${esc(c.risk || c.risk_or_opportunity || "")}</div>
+        </div>
+        <div class="seg-ai-card">
+          <div class="ai-lbl">Opportunity</div>
+          <div class="ai-txt" style="color:${c.risk_level === "opportunity" ? "var(--ok)" : "var(--text)"}">${esc(c.opportunity || "")}</div>
         </div>
         <div class="seg-ai-card">
           <div class="ai-lbl">Retention / Upsell Strategy</div>
@@ -7240,8 +7279,9 @@ function renderCustomerDetail() {
           <strong style="font-size:12px">Account Card-Product AI Recommendation (<code>cards.product</code>)</strong>
           <div>${renderProductPill(s.card_product, s.upgrade_target_product)}</div>
         </div>
-        <div style="font-size:12.5px;margin-bottom:4px"><strong>Suggested Campaign / Offer:</strong> <span style="color:var(--accent);font-weight:700">${esc(s.campaign_offer || "")}</span></div>
-        <div style="font-size:12px;margin-bottom:3px"><strong>Risk or Opportunity:</strong> <span style="color:${riskColorForLevel(s.risk_level)};font-weight:600">${esc(s.risk_or_opportunity || "")}</span></div>
+        <div style="font-size:12px;margin-bottom:3px"><strong>Risk:</strong> <span style="color:${s.risk_level === "opportunity" ? "var(--muted)" : riskColorForLevel(s.risk_level)};font-weight:600">${esc(s.risk || s.risk_or_opportunity || "")}</span></div>
+        <div style="font-size:12px;margin-bottom:3px"><strong>Opportunity:</strong> <span style="color:${s.risk_level === "opportunity" ? "var(--ok)" : "var(--text)"};font-weight:600">${esc(s.opportunity || "")}</span></div>
+        <div style="font-size:12.5px;margin-bottom:3px"><strong>Suggested Campaign / Offer:</strong> <span style="color:var(--accent);font-weight:700">${esc(s.campaign_offer || "")}</span></div>
         <div style="font-size:12px;color:var(--muted)"><strong>Retention / Upsell Strategy:</strong> ${esc(s.retention_upsell_strategy || "")}</div>
       </div>
       ${s.why ? `<div class="struct-card-why"><strong>Classification rationale:</strong> ${esc(s.why)}${s.sec6 ? ` · <em>Secondary affinity: ${esc(s.sec6.split(", ").map(lbl).join(", "))}</em>` : ""}</div>` : ""}
@@ -7655,7 +7695,10 @@ function renderExplorer() {
       <th class="num sortable" data-sort="spend">Spend/mo &#8597;</th>
       <th class="num sortable" data-sort="limit">Limit &#8597;</th>
       <th class="num sortable" data-sort="util">Used / Paid / Late &#8597;</th>
-      <th>Risk / Opportunity &amp; Suggested Campaign / Offer</th>
+      <th>Risk</th>
+      <th>Opportunity</th>
+      <th>Suggested Campaign / Offer</th>
+      <th>Retention / Upsell Strategy</th>
     </tr>`;
   } else {
     headEl.innerHTML = `<tr>
@@ -7667,7 +7710,10 @@ function renderExplorer() {
       <th class="num sortable" data-sort="spend">Spend/mo &#8597;</th>
       <th class="num sortable" data-sort="limit">Limit &#8597;</th>
       <th class="num sortable" data-sort="util">Used / Paid / Late &#8597;</th>
-      <th>Risk / Opportunity &amp; Suggested Campaign / Offer</th>
+      <th>Risk</th>
+      <th>Opportunity</th>
+      <th>Suggested Campaign / Offer</th>
+      <th>Retention / Upsell Strategy</th>
     </tr>`;
   }
   headEl.querySelectorAll("th.sortable").forEach(th => {
@@ -7712,11 +7758,10 @@ function renderExplorer() {
         <td class="num">${fmtChf(c.spend)}</td>
         <td class="num">${fmtChf(c.limit)}</td>
         <td class="num mono" title="Peak Limit Used / Min Bill Paid / Max Late Cycles">${((c.util||0)*100).toFixed(0)}% · ${((c.payr||0)*100).toFixed(0)}% · ${((c.late||0)*100).toFixed(0)}%</td>
-        <td style="white-space:normal;line-height:1.35;min-width:250px">
-          <div style="font-weight:700;color:var(--accent)">${esc(c.campaign_offer || "")}</div>
-          <div style="font-size:11.5px;color:${riskColorForLevel(c.risk_level)};font-weight:600">${esc(c.risk_or_opportunity || "")}</div>
-          <div style="font-size:11px;color:var(--muted)"><strong>Strategy:</strong> ${esc(c.retention_upsell_strategy || "")} · <button type="button" class="drill-link" data-open-cid="${esc(c.cid)}">360&deg; &rarr;</button></div>
-        </td>
+        <td style="white-space:normal;line-height:1.35;min-width:180px;font-size:11.5px;color:${c.risk_level === "opportunity" ? "var(--muted)" : riskColorForLevel(c.risk_level)};font-weight:${c.risk_level === "opportunity" ? "400" : "600"}">${esc(c.risk || "")}</td>
+        <td style="white-space:normal;line-height:1.35;min-width:185px;font-size:11.5px;color:${c.risk_level === "opportunity" ? "var(--ok)" : "var(--text)"};font-weight:${c.risk_level === "opportunity" ? "600" : "400"}">${esc(c.opportunity || "")}</td>
+        <td style="white-space:normal;line-height:1.35;min-width:195px;font-size:12px;font-weight:700;color:var(--accent)">${esc(c.campaign_offer || "")}</td>
+        <td style="white-space:normal;line-height:1.35;min-width:205px;font-size:11.5px;color:var(--muted)">${esc(c.retention_upsell_strategy || "")} &middot; <button type="button" class="drill-link" data-open-cid="${esc(c.cid)}">360&deg; &rarr;</button></td>
       </tr>`;
     }).join("");
     bodyEl.querySelectorAll("tr.drill-row").forEach(tr => {
@@ -7745,11 +7790,10 @@ function renderExplorer() {
         <td class="num">${fmtChf(a.spend)}</td>
         <td class="num">${fmtChf(a.limit)}</td>
         <td class="num mono" title="Limit Used / Bill Paid / Late Cycles">${((a.util||0)*100).toFixed(0)}% · ${((a.payr||0)*100).toFixed(0)}% · ${((a.late||0)*100).toFixed(0)}%</td>
-        <td style="white-space:normal;line-height:1.35;min-width:255px" title="Behavioral rationale: ${esc(a.why || a.drv)}">
-          <div style="font-weight:700;color:var(--accent)">${esc(a.campaign_offer || "")}</div>
-          <div style="font-size:11.5px;color:${riskColorForLevel(a.risk_level)};font-weight:600">${esc(a.risk_or_opportunity || "")}</div>
-          <div style="font-size:11px;color:var(--muted)"><strong>Strategy:</strong> ${esc(a.retention_upsell_strategy || "")}</div>
-        </td>
+        <td style="white-space:normal;line-height:1.35;min-width:180px;font-size:11.5px;color:${a.risk_level === "opportunity" ? "var(--muted)" : riskColorForLevel(a.risk_level)};font-weight:${a.risk_level === "opportunity" ? "400" : "600"}" title="Behavioral rationale: ${esc(a.why || a.drv)}">${esc(a.risk || "")}</td>
+        <td style="white-space:normal;line-height:1.35;min-width:185px;font-size:11.5px;color:${a.risk_level === "opportunity" ? "var(--ok)" : "var(--text)"};font-weight:${a.risk_level === "opportunity" ? "600" : "400"}">${esc(a.opportunity || "")}</td>
+        <td style="white-space:normal;line-height:1.35;min-width:195px;font-size:12px;font-weight:700;color:var(--accent)">${esc(a.campaign_offer || "")}</td>
+        <td style="white-space:normal;line-height:1.35;min-width:205px;font-size:11.5px;color:var(--muted)">${esc(a.retention_upsell_strategy || "")}</td>
       </tr>`;
     }).join("");
     bodyEl.querySelectorAll("tr.drill-row").forEach(tr => {
@@ -7776,18 +7820,18 @@ function exportFilteredCsv() {
   };
   let lines = [];
   if (isCustView) {
-    const cols = ["customer_id","first_name","last_name","customer_name","branch_code","language_code","token_used","token_status","token_used_txns","card_used_txns","card_product","card_products_held","upgrade_target_product","risk_or_opportunity","campaign_offer","retention_upsell_strategy","structure_types","owned_accounts","coholder_accounts","total_linked_accounts","kost_count","haka_count","second_card_count","zuka_count","own_cards","total_structure_cards","coholders","multi_structure","structure_tags","primary_segment","all_segments","worst_payment_class","spend_persona","worst_trajectory_class","monthly_spend_chf","credit_limit_chf","current_balance_chf","peak_utilization","min_pay_ratio","max_late_rate","plain_reason"];
+    const cols = ["customer_id","first_name","last_name","customer_name","branch_code","language_code","token_used","token_status","token_used_txns","card_used_txns","card_product","card_products_held","upgrade_target_product","risk","opportunity","risk_or_opportunity","campaign_offer","retention_upsell_strategy","structure_types","owned_accounts","coholder_accounts","total_linked_accounts","kost_count","haka_count","second_card_count","zuka_count","own_cards","total_structure_cards","coholders","multi_structure","structure_tags","primary_segment","all_segments","worst_payment_class","spend_persona","worst_trajectory_class","monthly_spend_chf","credit_limit_chf","current_balance_chf","peak_utilization","min_pay_ratio","max_late_rate","plain_reason"];
     lines = [cols.join(",")];
     lastFiltered.forEach(c => {
       const cc = c.card_counts || {};
-      lines.push([c.cid,c.first_name||"",c.last_name||"",c.name,c.branch,c.lang,!!c.token_used,c.token_status||(c.token_used?"Token_used":"Card_used"),c.token_used_txns||0,c.card_used_txns||0,c.card_product||"Classic",(c.card_products||[]).join("; "),c.upgrade_target_product||"",c.risk_or_opportunity||"",c.campaign_offer||"",c.retention_upsell_strategy||"",(c.struct_types||[]).join("; "),c.owned_n,c.cohold_n,c.acct_n,c.kost_n||0,cc.HAKA||0,cc["2.KA"]||0,cc.ZUKA||0,c.own_cards_n,c.struct_cards_n,c.coholders_n,c.multi_struct,(c.struct_tags||[]).join("; "),c.seg6,(c.all_seg6||[]).join("; "),c.pay,c.sp,c.tr,c.spend,c.limit,c.bal,c.util,c.payr,c.late,c.why||""].map(escCsv).join(","));
+      lines.push([c.cid,c.first_name||"",c.last_name||"",c.name,c.branch,c.lang,!!c.token_used,c.token_status||(c.token_used?"Token_used":"Card_used"),c.token_used_txns||0,c.card_used_txns||0,c.card_product||"Classic",(c.card_products||[]).join("; "),c.upgrade_target_product||"",c.risk||"",c.opportunity||"",c.risk_or_opportunity||"",c.campaign_offer||"",c.retention_upsell_strategy||"",(c.struct_types||[]).join("; "),c.owned_n,c.cohold_n,c.acct_n,c.kost_n||0,cc.HAKA||0,cc["2.KA"]||0,cc.ZUKA||0,c.own_cards_n,c.struct_cards_n,c.coholders_n,c.multi_struct,(c.struct_tags||[]).join("; "),c.seg6,(c.all_seg6||[]).join("; "),c.pay,c.sp,c.tr,c.spend,c.limit,c.bal,c.util,c.payr,c.late,c.why||""].map(escCsv).join(","));
     });
   } else {
-    const cols = ["account_id","tla_id","structure_type","hierarchy_depth","kost_count","haka_count","second_card_count","zuka_count","customer_id","first_name","last_name","customer_name","account_type_code","token_used","token_status","token_used_txns","card_used_txns","cards_count","holders_count","customer_linked_accounts","multi_structure","customer_segment","segment_conf","secondary_segments","payment_class","payment_conf","spend_persona","spend_conf","trajectory_class","trajectory_conf","is_outlier","mean_cycle_spend_chf","credit_limit_chf","current_balance_chf","median_utilization","median_pay_ratio","full_pay_rate","missed_or_late_rate","pay_ratio_delta","spend_velocity_ratio","payment_history","fixed_payment_code","segment_code","product","card_product","upgrade_target_product","risk_or_opportunity","campaign_offer","retention_upsell_strategy","plain_reason","top_drivers"];
+    const cols = ["account_id","tla_id","structure_type","hierarchy_depth","kost_count","haka_count","second_card_count","zuka_count","customer_id","first_name","last_name","customer_name","account_type_code","token_used","token_status","token_used_txns","card_used_txns","cards_count","holders_count","customer_linked_accounts","multi_structure","customer_segment","segment_conf","secondary_segments","payment_class","payment_conf","spend_persona","spend_conf","trajectory_class","trajectory_conf","is_outlier","mean_cycle_spend_chf","credit_limit_chf","current_balance_chf","median_utilization","median_pay_ratio","full_pay_rate","missed_or_late_rate","pay_ratio_delta","spend_velocity_ratio","payment_history","fixed_payment_code","segment_code","product","card_product","upgrade_target_product","risk","opportunity","risk_or_opportunity","campaign_offer","retention_upsell_strategy","plain_reason","top_drivers"];
     lines = [cols.join(",")];
     lastFiltered.forEach(a => {
       const cc = a.card_counts || {};
-      lines.push([a.id,a.tla_id||a.id,a.struct_type||"PRIVATE",a.hierarchy_depth||2,a.kost_n||0,cc.HAKA||0,cc["2.KA"]||0,cc.ZUKA||0,a.cid||"",a.first_name||"",a.last_name||"",a.cname||"",a.atype||"",!!a.token_used,a.token_status||(a.token_used?"Token_used":"Card_used"),a.token_used_txns||0,a.card_used_txns||0,a.cards_n||0,a.holders_n||1,a.cust_accts_n||1,!!a.multi_struct,a.seg6,a.seg6_c,a.sec6||"",a.pay,a.pay_c,a.sp,a.sp_c,a.tr,a.tr_c,a.out,a.spend,a.limit,a.bal||0,a.util,a.payr,a.fpr,a.late,a.pdel,a.svel,a.ph||"",a.fp,a.seg,a.prod,a.card_product||"Classic",a.upgrade_target_product||"",a.risk_or_opportunity||"",a.campaign_offer||"",a.retention_upsell_strategy||"",a.why||"",a.drv].map(escCsv).join(","));
+      lines.push([a.id,a.tla_id||a.id,a.struct_type||"PRIVATE",a.hierarchy_depth||2,a.kost_n||0,cc.HAKA||0,cc["2.KA"]||0,cc.ZUKA||0,a.cid||"",a.first_name||"",a.last_name||"",a.cname||"",a.atype||"",!!a.token_used,a.token_status||(a.token_used?"Token_used":"Card_used"),a.token_used_txns||0,a.card_used_txns||0,a.cards_n||0,a.holders_n||1,a.cust_accts_n||1,!!a.multi_struct,a.seg6,a.seg6_c,a.sec6||"",a.pay,a.pay_c,a.sp,a.sp_c,a.tr,a.tr_c,a.out,a.spend,a.limit,a.bal||0,a.util,a.payr,a.fpr,a.late,a.pdel,a.svel,a.ph||"",a.fp,a.seg,a.prod,a.card_product||"Classic",a.upgrade_target_product||"",a.risk||"",a.opportunity||"",a.risk_or_opportunity||"",a.campaign_offer||"",a.retention_upsell_strategy||"",a.why||"",a.drv].map(escCsv).join(","));
     });
   }
   const blob = new Blob([lines.join("\n")], {type: "text/csv;charset=utf-8"});

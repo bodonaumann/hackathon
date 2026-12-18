@@ -534,18 +534,22 @@ def derive_card_product_strategy(
     fixed_payment_code: str = "FULL",
     is_closed: bool = False,
 ) -> dict[str, str]:
-    """Derive product-aware `risk_or_opportunity`, `campaign_offer`, and `retention_upsell_strategy` (Issue #34)."""
+    """Derive product-aware `risk`, `opportunity`, `campaign_offer`, and `retention_upsell_strategy` (Issues #34 & #39)."""
     prod = normalize_card_product(product)
     util_pct = round(min(150.0, max(0.0, float(utilization or 0.0)) * 100.0))
     late_r = max(0.0, float(missed_or_late_rate or 0.0))
     fp = str(fixed_payment_code or "FULL").strip().upper()
 
     if is_closed:
+        risk_txt = f"Closed Account Status ({prod} Card) — no active credit exposure"
+        opp_txt = f"Opt-in {prod} Card reactivation with fee-free first-year onboarding"
         return {
             "current_product": prod,
             "upgrade_target_product": "",
             "risk_level": "watch",
-            "risk_or_opportunity": f"Closed Account Status ({prod} Card) — no active credit exposure",
+            "risk": risk_txt,
+            "opportunity": opp_txt,
+            "risk_or_opportunity": risk_txt,
             "campaign_offer": f"Reactivation Offer — Reducing the Membership Fee (First-Year Waiver) on {prod} Card",
             "retention_upsell_strategy": (
                 f"Suppress {prod} tier upgrades and card limit increases while closed; "
@@ -556,13 +560,17 @@ def derive_card_product_strategy(
     if payment_class in {"DELINQUENT_DISTRESSED", "CASH_GAMBLING_STRESS"} or (
         late_r > 0.0 and payment_class != "TRANSACTOR"
     ):
+        risk_txt = (
+            f"High Credit & Repayment Risk on {prod} Card — delinquency or cash/gambling stress ({util_pct}% limit used)"
+        )
+        opp_txt = f"Repayment recovery & automated direct-debit stabilization on {prod} Card"
         return {
             "current_product": prod,
             "upgrade_target_product": "",
             "risk_level": "high_risk",
-            "risk_or_opportunity": (
-                f"High Credit & Repayment Risk on {prod} Card — delinquency or cash/gambling stress ({util_pct}% limit used)"
-            ),
+            "risk": risk_txt,
+            "opportunity": opp_txt,
+            "risk_or_opportunity": risk_txt,
             "campaign_offer": (
                 f"Structured Repayment Plan & Reducing the Membership Fee on {prod} Card During Hardship Recovery"
             ),
@@ -588,6 +596,7 @@ def derive_card_product_strategy(
             if is_hidden
             else f"Elevated Revolving & Balance Stress Risk on {prod} Card ({util_pct}% limit used)"
         )
+        opp_txt = f"Predictable installment conversion & interest-burden reduction on {prod} Card"
         offer_txt = (
             f"Fixed-Installment Balance Plan & Reducing the Membership Fee on {prod} Card"
             if prod in {"Diamond", "Gold"}
@@ -597,6 +606,8 @@ def derive_card_product_strategy(
             "current_product": prod,
             "upgrade_target_product": "",
             "risk_level": risk_lvl,
+            "risk": risk_txt,
+            "opportunity": opp_txt,
             "risk_or_opportunity": risk_txt,
             "campaign_offer": offer_txt,
             "retention_upsell_strategy": (
@@ -610,13 +621,17 @@ def derive_card_product_strategy(
         or trajectory_class == "SILENT_ATTRITION"
         or spend_persona == "LOW_ACTIVITY_DORMANT"
     ):
+        risk_txt = (
+            f"Elevated Churn & Attrition Risk on {prod} Card — declining spend velocity or low recent activity"
+        )
+        opp_txt = f"Win-back spend recovery & everyday wallet reactivation on {prod} Card"
         return {
             "current_product": prod,
             "upgrade_target_product": "",
             "risk_level": "watch",
-            "risk_or_opportunity": (
-                f"Elevated Churn & Attrition Risk on {prod} Card — declining spend velocity or low recent activity"
-            ),
+            "risk": risk_txt,
+            "opportunity": opp_txt,
+            "risk_or_opportunity": risk_txt,
             "campaign_offer": (
                 f"Retention Win-Back — Reducing the Membership Fee & Increasing Bonus Points (2x Points for 60 Days) on {prod} Card"
             ),
@@ -632,13 +647,19 @@ def derive_card_product_strategy(
     if not next_tier:
         # Rank #1 Diamond: never suggest a product upgrade above Diamond
         if customer_segment == "HIGH_VALUE_HIGH_ENGAGEMENT" or high_headroom_need or trajectory_class == "GROWING":
+            risk_txt = (
+                f"Low credit risk; premium competitor poaching or limit-ceiling friction ({util_pct}% limit used) on Diamond Card"
+            )
+            opp_txt = (
+                f"Top-Tier Diamond Headroom & Loyalty Opportunity — strong full-pay engagement on Rank #1 Diamond Card ({util_pct}% limit used)"
+            )
             return {
                 "current_product": prod,
                 "upgrade_target_product": "",
                 "risk_level": "opportunity",
-                "risk_or_opportunity": (
-                    f"Top-Tier Diamond Headroom & Loyalty Opportunity — strong full-pay engagement on Rank #1 Diamond Card ({util_pct}% limit used)"
-                ),
+                "risk": risk_txt,
+                "opportunity": opp_txt,
+                "risk_or_opportunity": opp_txt,
                 "campaign_offer": (
                     "Increase the Card Limit & Increasing Bonus Points (3x VIP Points Accelerator) on Diamond Card"
                 ),
@@ -651,13 +672,15 @@ def derive_card_product_strategy(
             if (customer_segment == "TRAVEL_ORIENTED" or spend_persona == "AFFLUENT_TRAVEL_FX")
             else "Everyday & Retail Purchases"
         )
+        risk_txt = "Low credit risk; secondary-card wallet leakage if VIP rewards under-engaged on Diamond Card"
+        opp_txt = "Top-Tier Diamond Loyalty Deepening Opportunity — expand wallet share on Rank #1 Diamond Card"
         return {
             "current_product": prod,
             "upgrade_target_product": "",
             "risk_level": "opportunity",
-            "risk_or_opportunity": (
-                "Top-Tier Diamond Loyalty Deepening Opportunity — expand wallet share on Rank #1 Diamond Card"
-            ),
+            "risk": risk_txt,
+            "opportunity": opp_txt,
+            "risk_or_opportunity": opp_txt,
             "campaign_offer": (
                 f"Increasing Bonus Points (3x Points Booster on {perk_domain}) & Annual Membership Fee Loyalty Credit on Diamond Card"
             ),
@@ -668,13 +691,19 @@ def derive_card_product_strategy(
 
     # Eligible for tier upgrade along Classic (4) -> Silver (3) -> Gold (2) -> Diamond (1)
     if high_headroom_need:
+        risk_txt = (
+            f"Low credit risk; credit-limit cap friction at {util_pct}% utilization constraining {prod} Card spend"
+        )
+        opp_txt = (
+            f"Limit Headroom & Tier Upgrade Opportunity ({prod} → {next_tier}) — disciplined full-pay usage at {util_pct}% of credit limit"
+        )
         return {
             "current_product": prod,
             "upgrade_target_product": next_tier,
             "risk_level": "opportunity",
-            "risk_or_opportunity": (
-                f"Limit Headroom & Tier Upgrade Opportunity ({prod} → {next_tier}) — disciplined full-pay usage at {util_pct}% of credit limit"
-            ),
+            "risk": risk_txt,
+            "opportunity": opp_txt,
+            "risk_or_opportunity": opp_txt,
             "campaign_offer": (
                 f"Increase the Card Limit & Upgrade {prod} to {next_tier} Card + Increasing Bonus Points Welcome Booster"
             ),
@@ -697,13 +726,17 @@ def derive_card_product_strategy(
                 else "Increasing Bonus Points (2x Retail & Online Points) + Intro Fee Discount"
             )
         )
+        risk_txt = f"Low credit risk; tier-benefit gap as spend outgrows {prod} Card perks"
+        opp_txt = (
+            f"Card Tier Upgrade Opportunity ({prod} → {next_tier}) — strong full-pay activity outgrowing {prod} tier"
+        )
         return {
             "current_product": prod,
             "upgrade_target_product": next_tier,
             "risk_level": "opportunity",
-            "risk_or_opportunity": (
-                f"Card Tier Upgrade Opportunity ({prod} → {next_tier}) — strong full-pay activity outgrowing {prod} tier"
-            ),
+            "risk": risk_txt,
+            "opportunity": opp_txt,
+            "risk_or_opportunity": opp_txt,
             "campaign_offer": f"Upgrade {prod} to {next_tier} Card — {tier_perks}",
             "retention_upsell_strategy": (
                 f"Upsell {prod} holder to {next_tier} (priority order: Diamond > Gold > Silver > Classic) with first-year membership fee reduction"
@@ -711,13 +744,17 @@ def derive_card_product_strategy(
         }
 
     if prod == "Classic":
+        risk_txt = "Low credit risk; entry-tier attrition or debit substitution without loyalty perks on Classic Card"
+        opp_txt = (
+            "Everyday Loyalty & Entry Upgrade Opportunity (Classic → Silver) — consistent full-pay domestic habit"
+        )
         return {
             "current_product": prod,
             "upgrade_target_product": "Silver",
             "risk_level": "opportunity",
-            "risk_or_opportunity": (
-                "Everyday Loyalty & Entry Upgrade Opportunity (Classic → Silver) — consistent full-pay domestic habit"
-            ),
+            "risk": risk_txt,
+            "opportunity": opp_txt,
+            "risk_or_opportunity": opp_txt,
             "campaign_offer": (
                 "Upgrade Classic to Silver Card & Increasing Bonus Points (2x Everyday & TWINT Points)"
             ),
@@ -726,13 +763,17 @@ def derive_card_product_strategy(
             ),
         }
 
+    risk_txt = f"Low credit risk; everyday wallet-share competition on {prod} Card"
+    opp_txt = (
+        f"Everyday Wallet-Share Opportunity on {prod} Card — steady full-pay habit with room to grow toward {next_tier}"
+    )
     return {
         "current_product": prod,
         "upgrade_target_product": "",
         "risk_level": "opportunity",
-        "risk_or_opportunity": (
-            f"Everyday Wallet-Share Opportunity on {prod} Card — steady full-pay habit with room to grow toward {next_tier}"
-        ),
+        "risk": risk_txt,
+        "opportunity": opp_txt,
+        "risk_or_opportunity": opp_txt,
         "campaign_offer": (
             f"Increasing Bonus Points (2x Everyday & TWINT Points Booster) on {prod} Card"
         ),
@@ -942,6 +983,8 @@ def build_customer_account_record(
         top_drivers=drvs,
         updated_ts_ms=upd_ms,
         upgrade_target_product=strat["upgrade_target_product"],
+        risk=strat["risk"],
+        opportunity=strat["opportunity"],
         risk_or_opportunity=strat["risk_or_opportunity"],
         campaign_offer=strat["campaign_offer"],
         retention_upsell_strategy=strat["retention_upsell_strategy"],
@@ -1035,6 +1078,8 @@ def assemble_customer_list_and_counts(
             updated_ts_ms=max((a.updated_ts_ms for a in accts), default=0),
             primary_product=cust_primary_prod,
             upgrade_target_product=cust_strat["upgrade_target_product"],
+            risk=cust_strat["risk"],
+            opportunity=cust_strat["opportunity"],
             risk_or_opportunity=cust_strat["risk_or_opportunity"],
             campaign_offer=cust_strat["campaign_offer"],
             retention_upsell_strategy=cust_strat["retention_upsell_strategy"],
@@ -1172,6 +1217,8 @@ def assemble_customer_detail_dict(
         server_ts_ms=max(0, int(server_ts_ms)),
         primary_product=cust_prod,
         upgrade_target_product=cust_strat["upgrade_target_product"],
+        risk=cust_strat["risk"],
+        opportunity=cust_strat["opportunity"],
         risk_or_opportunity=cust_strat["risk_or_opportunity"],
         campaign_offer=cust_strat["campaign_offer"],
         retention_upsell_strategy=cust_strat["retention_upsell_strategy"],

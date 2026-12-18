@@ -950,6 +950,8 @@ class CustomerAccountRecord:
     top_drivers: str = ""
     updated_ts_ms: int = 0
     upgrade_target_product: str = ""
+    risk: str = ""
+    opportunity: str = ""
     risk_or_opportunity: str = ""
     campaign_offer: str = ""
     retention_upsell_strategy: str = ""
@@ -1001,6 +1003,8 @@ class CustomerAccountRecord:
             "top_drivers": self.top_drivers,
             "updated_ts_ms": self.updated_ts_ms,
             "upgrade_target_product": self.upgrade_target_product,
+            "risk": self.risk,
+            "opportunity": self.opportunity,
             "risk_or_opportunity": self.risk_or_opportunity,
             "campaign_offer": self.campaign_offer,
             "retention_upsell_strategy": self.retention_upsell_strategy,
@@ -1030,6 +1034,8 @@ class CustomerAccountRecord:
             top_drivers=str(data.get("top_drivers") or ""),
             updated_ts_ms=data.get("updated_ts_ms", 0),
             upgrade_target_product=str(data.get("upgrade_target_product") or ""),
+            risk=str(data.get("risk") or ""),
+            opportunity=str(data.get("opportunity") or ""),
             risk_or_opportunity=str(data.get("risk_or_opportunity") or ""),
             campaign_offer=str(data.get("campaign_offer") or ""),
             retention_upsell_strategy=str(data.get("retention_upsell_strategy") or ""),
@@ -1064,6 +1070,8 @@ class CustomerSegmentView:
     updated_ts_ms: int = 0
     primary_product: str = "CLASSIC"
     upgrade_target_product: str = ""
+    risk: str = ""
+    opportunity: str = ""
     risk_or_opportunity: str = ""
     campaign_offer: str = ""
     retention_upsell_strategy: str = ""
@@ -1119,6 +1127,8 @@ class CustomerSegmentView:
             "updated_ts_ms": self.updated_ts_ms,
             "primary_product": self.primary_product,
             "upgrade_target_product": self.upgrade_target_product,
+            "risk": self.risk,
+            "opportunity": self.opportunity,
             "risk_or_opportunity": self.risk_or_opportunity,
             "campaign_offer": self.campaign_offer,
             "retention_upsell_strategy": self.retention_upsell_strategy,
@@ -1151,6 +1161,8 @@ class CustomerSegmentView:
             updated_ts_ms=data.get("updated_ts_ms", 0),
             primary_product=str(data.get("primary_product") or "CLASSIC"),
             upgrade_target_product=str(data.get("upgrade_target_product") or ""),
+            risk=str(data.get("risk") or ""),
+            opportunity=str(data.get("opportunity") or ""),
             risk_or_opportunity=str(data.get("risk_or_opportunity") or ""),
             campaign_offer=str(data.get("campaign_offer") or ""),
             retention_upsell_strategy=str(data.get("retention_upsell_strategy") or ""),
@@ -1176,6 +1188,8 @@ class CustomerDetailResponse:
     server_ts_ms: int = 0
     primary_product: str = "CLASSIC"
     upgrade_target_product: str = ""
+    risk: str = ""
+    opportunity: str = ""
     risk_or_opportunity: str = ""
     campaign_offer: str = ""
     retention_upsell_strategy: str = ""
@@ -1210,6 +1224,8 @@ class CustomerDetailResponse:
             "server_ts_ms": self.server_ts_ms,
             "primary_product": self.primary_product,
             "upgrade_target_product": self.upgrade_target_product,
+            "risk": self.risk,
+            "opportunity": self.opportunity,
             "risk_or_opportunity": self.risk_or_opportunity,
             "campaign_offer": self.campaign_offer,
             "retention_upsell_strategy": self.retention_upsell_strategy,
@@ -1233,6 +1249,8 @@ class CustomerDetailResponse:
             server_ts_ms=data.get("server_ts_ms", 0),
             primary_product=str(data.get("primary_product") or "CLASSIC"),
             upgrade_target_product=str(data.get("upgrade_target_product") or ""),
+            risk=str(data.get("risk") or ""),
+            opportunity=str(data.get("opportunity") or ""),
             risk_or_opportunity=str(data.get("risk_or_opportunity") or ""),
             campaign_offer=str(data.get("campaign_offer") or ""),
             retention_upsell_strategy=str(data.get("retention_upsell_strategy") or ""),
@@ -1391,6 +1409,8 @@ GOLDEN_FIXTURES: dict[str, dict[str, Any]] = {
         "top_drivers": "fx_txn_share(+2.1σ)",
         "updated_ts_ms": 1_781_524_810_000,
         "upgrade_target_product": "Diamond",
+        "risk": "Low credit risk; tier-benefit gap as spend outgrows Gold Card perks",
+        "opportunity": "Card Tier Upgrade Opportunity (Gold → Diamond) — strong full-pay activity outgrowing Gold tier",
         "risk_or_opportunity": "Card Tier Upgrade Opportunity (Gold → Diamond) — strong full-pay activity outgrowing Gold tier",
         "campaign_offer": "Upgrade Gold to Diamond Card — Zero-FX Travel Lounge & Increasing Bonus Points (2x Miles)",
         "retention_upsell_strategy": "Upsell Gold holder to Diamond (priority order: Diamond > Gold > Silver > Classic) with first-year membership fee reduction",
@@ -1420,6 +1440,8 @@ GOLDEN_FIXTURES: dict[str, dict[str, Any]] = {
         "updated_ts_ms": 1_781_524_810_000,
         "primary_product": "Gold",
         "upgrade_target_product": "Diamond",
+        "risk": "Low credit risk; tier-benefit gap as spend outgrows Gold Card perks",
+        "opportunity": "Card Tier Upgrade Opportunity (Gold → Diamond) — strong full-pay activity outgrowing Gold tier",
         "risk_or_opportunity": "Card Tier Upgrade Opportunity (Gold → Diamond) — strong full-pay activity outgrowing Gold tier",
         "campaign_offer": "Upgrade Gold to Diamond Card — Zero-FX Travel Lounge & Increasing Bonus Points (2x Miles)",
         "retention_upsell_strategy": "Upsell Gold holder to Diamond (priority order: Diamond > Gold > Silver > Classic) with first-year membership fee reduction",
@@ -1469,6 +1491,8 @@ GOLDEN_FIXTURES: dict[str, dict[str, Any]] = {
                 "top_drivers": "fx_txn_share(+2.1σ)",
                 "updated_ts_ms": 1_781_524_810_000,
                 "upgrade_target_product": "Diamond",
+                "risk": "Low credit risk; tier-benefit gap as spend outgrows Gold Card perks",
+                "opportunity": "Card Tier Upgrade Opportunity (Gold → Diamond) — strong full-pay activity outgrowing Gold tier",
                 "risk_or_opportunity": "Card Tier Upgrade Opportunity (Gold → Diamond) — strong full-pay activity outgrowing Gold tier",
                 "campaign_offer": "Upgrade Gold to Diamond Card — Zero-FX Travel Lounge & Increasing Bonus Points (2x Miles)",
                 "retention_upsell_strategy": "Upsell Gold holder to Diamond (priority order: Diamond > Gold > Silver > Classic) with first-year membership fee reduction",
@@ -1481,6 +1505,8 @@ GOLDEN_FIXTURES: dict[str, dict[str, Any]] = {
         "server_ts_ms": 1_781_524_810_000,
         "primary_product": "Gold",
         "upgrade_target_product": "Diamond",
+        "risk": "Low credit risk; tier-benefit gap as spend outgrows Gold Card perks",
+        "opportunity": "Card Tier Upgrade Opportunity (Gold → Diamond) — strong full-pay activity outgrowing Gold tier",
         "risk_or_opportunity": "Card Tier Upgrade Opportunity (Gold → Diamond) — strong full-pay activity outgrowing Gold tier",
         "campaign_offer": "Upgrade Gold to Diamond Card — Zero-FX Travel Lounge & Increasing Bonus Points (2x Miles)",
         "retention_upsell_strategy": "Upsell Gold holder to Diamond (priority order: Diamond > Gold > Silver > Classic) with first-year membership fee reduction",
