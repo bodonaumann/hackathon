@@ -2,6 +2,8 @@
 
 Six-segment transaction-type customer segmentation (`High-Value / High-Engagement`, `Frequent Shoppers`, `Travel-Oriented`, `Everyday Spend`, `Declining Activity`, `Revolver`) backed by orthogonal payment behavior, spend persona discovery, and temporal drift diagnostics built to generalize from synthetic Swiss card datasets to unseen production data.
 
+**[View the four visual reports](docs/reports/README.md)** · [PDF](docs/reports/ML_Reports.pdf) · Synthetic data only
+
 ## Setup
 
 Requires Python 3.12+ and [`uv`](https://docs.astral.sh/uv/):
@@ -11,6 +13,30 @@ uv sync
 uv run pytest
 uv run ruff check src tests
 ```
+
+## Train and reuse the experimental account GMM
+
+```bash
+uv run python src/hackathon/synth/generate.py --customers 1000 --months 12 --seed 2026 --out out/gmm-training
+uv run hackathon-classify --in out/gmm-training --out out/gmm --train-gmm
+uv run python src/hackathon/synth/generate.py --customers 250 --months 12 --seed 2027 --out out/gmm-check/baseline
+uv run hackathon-classify --in out/gmm-check/baseline --out out/gmm/baseline --apply-gmm out/gmm/account_gmm.json
+```
+
+New `--train-gmm` runs fit six components with robust scaling and shared covariance. `--apply-gmm` also supports legacy diagonal models. Compare cluster assignments across snapshots with the same saved model because retraining can reorder components.
+
+Open `out/gmm/dashboard.html` for account profiles. Compare `gmm_cluster` and `gmm_p1` through `gmm_p6` in classifications.csv with the separate business score labels. Cluster IDs are local to each fit. Use complete portfolio snapshots for scoring because some features are portfolio-relative. Only the account GMM stays frozen. The other diagnostic axes still run independently.
+
+To append 50 accounts that switch spending profiles after six billing cycles and 50 with two concurrent profiles each month, run
+
+```bash
+uv run python src/hackathon/synth/generate.py --customers 1000 --profile-pairs 50 --months 12 --seed 2026 --out out/gmm-plus-data --truth-out out/gmm-plus-truth.csv
+uv run hackathon-classify --in out/gmm-plus-data --out out/gmm-plus --train-gmm
+```
+
+The separate truth file records the intended profiles for each half-year. The annual GMM assigns one best component per account. Its probabilities describe uncertainty, not the proportions of purchases from different sources.
+
+Both GMM commands also report recurring e-commerce, travel and grocery profiles for each six-statement half of the latest year. See **Mixed profiles and migration** in the overview and `profiles_h1`, `profiles_h2`, `profile_change`, `migration_p` in classifications.csv. A change requires different recurring profiles and a significant difference in purchase mix across halves. This screen is independent of annual cluster IDs and does not cover payment or credit-risk migration.
 
 ## Architecture
 
@@ -83,3 +109,16 @@ Live public demo: **https://hackathon.naumann.cloud**
 - `SPEC.md` — WHAT the system does (data contract, 3-axis taxonomy, adaptive weighting, live/fraud contracts, eval bars).
 - `AGENTS.md` — coordination & engineering rules.
 - `.claude/skills/` — HOW-to skills adapted from `flap`.
+
+## Offline model comparison
+
+Run `uv run python -m hackathon.eval.comparison` from the project root.
+Use `--seed 2026 --accounts 250 --repeats 5 --out out/comparison.json` to reproduce the
+default experiment. Run `uv run pytest tests/test_ml_comparison.py` for focused checks.
+See SPEC.md [EVAL-2] for interpretation. No database, live endpoint or customer data required.
+
+### Pulse Bank comparison
+
+Run `uv run python -m hackathon.eval.pulse` to write `out/pulse.json`.
+Seeds 2026–2028 reproduce the initial comparison. Seeds 2029–2031 are a separate check.
+The offline experiment never writes to the live API or changes alerts. See [EVAL-3].

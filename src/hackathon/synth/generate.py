@@ -660,7 +660,14 @@ def generate_dataset(
     truth_out: Path | None = None,
     fraud_truth_out: Path | None = None,
     endemic_fraud: bool = False,
+    profile_pairs: int = 0,
 ) -> None:
+    if profile_pairs < 0:
+        raise ValueError("--profile-pairs must be nonnegative")
+    if profile_pairs and (months != 12 or scenario != "baseline" or endemic_fraud):
+        raise ValueError("--profile-pairs requires 12 baseline cycles without fraud injection")
+    if truth_out is not None and truth_out.resolve().is_relative_to(out_dir.resolve()):
+        raise ValueError("--truth-out must be outside --out to preserve model blindness")
     if scenario not in SCENARIOS:
         raise ValueError(f"Unknown scenario '{scenario}'. Valid: {sorted(SCENARIOS)}")
     if fraud_truth_out is not None and (
@@ -753,10 +760,19 @@ def generate_dataset(
     hn_per_type_target = max(2, customers_n // 40) if do_fraud else 0
     endemic_sig_cursor = 0
 
-    for c_idx in range(customers_n):
+    active_profiles = ("DIGITAL_ECOM", "AFFLUENT_TRAVEL_FX", "EVERYDAY_DOMESTIC")
+    routes = [(a, b) for a in active_profiles for b in active_profiles if a != b]
+    for c_idx in range(customers_n + 2 * profile_pairs):
         payment_class = _weighted_choice(rng, pay_weights)
         spend_persona = _weighted_choice(rng, persona_weights)
         trajectory_class = _weighted_choice(rng, traj_weights)
+
+        extra = c_idx - customers_n
+        mixed = extra >= 0 and extra % 2 == 1
+        second_persona = spend_persona
+        if extra >= 0:
+            spend_persona, second_persona = routes[(extra // 2) % len(routes)]
+            payment_class, trajectory_class = "TRANSACTOR", "STABLE"
 
         # Keep persona/trajectory coherent: dormant accounts don't drop from zero
         if spend_persona == "LOW_ACTIVITY_DORMANT" and trajectory_class == "SILENT_ATTRITION":
@@ -864,13 +880,6 @@ def generate_dataset(
         highest_pay_date = open_date
         delinq_count = 0
         consec_delinq = 0
-
-        tx_min, tx_max = profile["txns_per_month"]  # type: ignore[misc]
-        ticket_mu = float(profile["ticket_log_mu"])  # type: ignore[arg-type]
-        ticket_sigma = float(profile["ticket_log_sigma"])  # type: ignore[arg-type]
-        base_fx_prob = max(0.01, min(0.85, float(profile["fx_prob"]) + fx_boost))  # type: ignore[arg-type]
-        twint_prob = float(profile["twint_prob"])  # type: ignore[arg-type]
-        persona_mccs: tuple[str, ...] = profile["mccs"]  # type: ignore[assignment]
 
         # Per-account organic noise multipliers
         acct_freq_mult = rng.uniform(0.75, 1.30)
@@ -1016,10 +1025,23 @@ def generate_dataset(
             history_chars.append(pay_char)
 
             # Generate organic transactions for this billing cycle
+            cycle_profile = PERSONA_PROFILES[second_persona] if in_second_half and not mixed else profile
+            tx_min, tx_max = cycle_profile["txns_per_month"]  # type: ignore[misc]
             n_tx = max(0, round(rng.uniform(tx_min, tx_max) * acct_freq_mult * spend_mult))
             cycle_days = max(1, (period_end - period_start).days)
 
-            for _ in range(n_tx):
+            for purchase in range(n_tx):
+                source = cycle_profile
+                if mixed:
+                    source = profile if purchase % 2 == 0 else PERSONA_PROFILES[second_persona]
+                ticket_mu = float(source["ticket_log_mu"])  # type: ignore[arg-type]
+                ticket_sigma = float(source["ticket_log_sigma"])  # type: ignore[arg-type]
+                base_fx_prob = max(0.01, min(0.85, float(source["fx_prob"]) + fx_boost))  # type: ignore[arg-type]
+                twint_prob = float(source["twint_prob"])  # type: ignore[arg-type]
+                persona_mccs: tuple[str, ...] = source["mccs"]  # type: ignore[assignment]
+                # Guarantee one identifiable retail purchase per active source each cycle.
+                if extra >= 0 and purchase < (2 if mixed else 1):
+                    twint_prob = 0.0
                 t_date = period_start + dt.timedelta(days=rng.randint(0, cycle_days))
                 post_lag = rng.randint(0, 1)
                 if is_dirty:
@@ -1348,13 +1370,17 @@ def generate_dataset(
                 a_fn, a_ln, _fmt_date(a_bd), a_br, "1", "0", "1",
             ])
 
-        truth_rows.append([
-            acct_id,
-            payment_class,
-            spend_persona,
-            trajectory_class,
-            _derive_customer_segment(payment_class, spend_persona, trajectory_class),
-        ])
+        first = _derive_customer_segment(payment_class, spend_persona, trajectory_class)
+        truth = [acct_id, payment_class, spend_persona, trajectory_class, first]
+        if profile_pairs:
+            if extra < 0:
+                truth.extend(["", ""])
+            else:
+                second = _derive_customer_segment(payment_class, second_persona, trajectory_class)
+                # No single annual persona or business label for these accounts.
+                truth[2] = truth[4] = ""
+                truth.extend([f"{first}|{second}"] * 2 if mixed else [first, second])
+        truth_rows.append(truth)
 
     # Write exact 7 tables
     _write_csv(
@@ -1422,6 +1448,7 @@ def generate_dataset(
                 "spend_persona",
                 "trajectory_class",
                 "customer_segment",
+                *(("segments_h1", "segments_h2") if profile_pairs else ()),
             ))
             tw.writerows(truth_rows)
 
@@ -1445,6 +1472,8 @@ def build_parser() -> argparse.ArgumentParser:
         description="Generate synthetic Swiss credit-card data (Python 3 stdlib only)."
     )
     p.add_argument("--customers", type=int, default=500, help="Number of main accounts")
+    p.add_argument("--profile-pairs", type=int, default=0,
+                   help="Append N switching and N mixed accounts to a 12-cycle baseline")
     p.add_argument("--months", type=int, default=12, help="Statement months per account")
     p.add_argument("--end", default="2026-11", help="Last statement month (YYYY-MM)")
     p.add_argument("--seed", type=int, default=2026, help="PRNG seed")
@@ -1488,6 +1517,7 @@ def main(argv: list[str] | None = None) -> int:
         raise ValueError("--fraud-truth-out must be outside --out to preserve model blindness")
     generate_dataset(
         customers_n=args.customers,
+        profile_pairs=args.profile_pairs,
         months=args.months,
         end_ym=args.end,
         seed=args.seed,

@@ -328,3 +328,74 @@ def test_n_token_revolvers_classify_as_chronic_revolver_not_delinquent(
     if not cured.empty:
         assert (cured["payment_class"] == "TRANSACTOR").all()
 
+
+
+def test_frozen_gmm_matches_sklearn_and_rejects_invalid_inputs() -> None:
+    import pytest
+    from sklearn.mixture import GaussianMixture
+    from sklearn.preprocessing import StandardScaler
+
+    from hackathon.model.account_gmm import FEATURES, fit_gmm, predict_gmm
+
+    rng = np.random.default_rng(43)
+    df = pd.DataFrame(rng.normal(size=(100, len(FEATURES))), columns=FEATURES)
+    train, test = df.iloc[:80], df.iloc[80:]
+    model = fit_gmm(train, seed=42)
+    scaler = StandardScaler().fit(train)
+    ref = GaussianMixture(n_components=6, covariance_type="diag", n_init=3, random_state=42)
+    ref.fit(scaler.transform(train))
+    pred, metrics = predict_gmm(test.assign(segment_code="ignored"), model)
+    np.testing.assert_allclose(pred.iloc[:, 1:], ref.predict_proba(scaler.transform(test)))
+    assert sum(metrics["counts"]) == len(test)
+    assert pred.index.equals(test.index)
+    single, diag = predict_gmm(test.iloc[:1], model)
+    pd.testing.assert_frame_equal(single, pred.iloc[:1])
+    assert diag["silhouette"] is None
+    with pytest.raises(ValueError, match="distinct"):
+        fit_gmm(train.iloc[:5], seed=42)
+    with pytest.raises(ValueError, match="variances"):
+        predict_gmm(test, {**model, "variances": np.zeros((6, len(FEATURES)))})
+
+
+def test_account_gmm_candidate_probabilities() -> None:
+    import inspect
+
+    from sklearn.mixture import GaussianMixture
+    from sklearn.preprocessing import StandardScaler
+
+    from hackathon.model.account_gmm import FEATURES, fit_gmm, predict_gmm
+
+    assert "covariance_type" in inspect.signature(fit_gmm).parameters
+    rng = np.random.default_rng(19)
+    df = pd.DataFrame(rng.normal(size=(180, len(FEATURES))), columns=FEATURES)
+    cols = FEATURES[:-1]
+    train, test = df.iloc[:150], df.iloc[150:]
+    scaler = StandardScaler().fit(train[cols])
+    for cov in ("spherical", "full", "tied", "diag"):
+        model = fit_gmm(train, 42, covariance_type=cov, components=4, columns=cols)
+        ref = GaussianMixture(n_components=4, covariance_type=cov, n_init=3, random_state=42)
+        ref.fit(scaler.transform(train[cols]))
+        pred, metrics = predict_gmm(test, model)
+        assert pred.shape == (30, 5)
+        assert len(metrics["counts"]) == 4
+        np.testing.assert_allclose(pred.iloc[:, 1:], ref.predict_proba(scaler.transform(test[cols])))
+
+
+def test_robust_account_gmm_uses_training_quantiles_and_shared_covariance() -> None:
+    import inspect
+    import json
+
+    from sklearn.mixture import GaussianMixture
+
+    from hackathon.model.account_gmm import FEATURES, fit_gmm, predict_gmm
+    from hackathon.model.classifier import _robust_standardize
+
+    assert "robust" in inspect.signature(fit_gmm).parameters
+    frame = pd.DataFrame(np.random.default_rng(2).normal(size=(200, 10)), columns=FEATURES)
+    frame.iloc[:, 1] = 0.0
+    frame.iloc[0, 0] = 1e6
+    model = json.loads(json.dumps(fit_gmm(frame, 23, robust=True, covariance_type="tied")))
+    z = _robust_standardize(frame).to_numpy()
+    ref = GaussianMixture(n_components=6, covariance_type="tied", n_init=3, random_state=23).fit(z)
+    pred, _ = predict_gmm(frame.iloc[:10], model)
+    np.testing.assert_allclose(pred.iloc[:, 1:], ref.predict_proba(z[:10]), atol=1e-12)

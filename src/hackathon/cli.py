@@ -16,6 +16,7 @@ from hackathon.contract import DataContractError, load_dataset
 from hackathon.contract.loader import resolve_wallet_ids
 from hackathon.features.extract import extract_features
 from hackathon.model import CustomerClassifier
+from hackathon.model.account_gmm import fit_gmm, predict_gmm, profile_migration
 from hackathon.report import render_dashboard_html
 from hackathon.store.protocol import (
     CARD_USED_LABEL,
@@ -38,6 +39,9 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip generating interactive dashboard.html (recommended for large batch runs)",
     )
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--train-gmm", action="store_true", help="Fit and save account_gmm.json")
+    group.add_argument("--apply-gmm", type=Path, help="Score with a saved account GMM")
     return parser
 
 
@@ -146,6 +150,22 @@ def main(argv: list[str] | None = None) -> int:
         "cluster_quality": result.cluster_quality.to_dict(),
         "adaptive_weights": weights_dict,
     }
+    account_model = None
+    if args.train_gmm or args.apply_gmm:
+        try:
+            account_model = (
+                fit_gmm(result.feature_matrix, args.seed, covariance_type="tied", robust=True)
+                if args.train_gmm
+                else json.loads(args.apply_gmm.read_text(encoding="utf-8"))
+            )
+            clusters, metrics = predict_gmm(result.feature_matrix, account_model)
+        except (ValueError, TypeError, OSError) as exc:
+            print(f"hackathon-classify: error: {exc}", file=sys.stderr)
+            return 2
+        result.predictions[clusters.columns] = clusters
+        migration = profile_migration(bundle)
+        result.predictions[migration.columns] = migration
+        diag_payload["account_gmm"] = metrics
     summary_md = _render_summary_md(
         in_path,
         diag_dict,
@@ -253,6 +273,11 @@ def main(argv: list[str] | None = None) -> int:
             json.dumps(diag_payload, indent=2), encoding="utf-8"
         )
         (stage / "summary.md").write_text(summary_md, encoding="utf-8")
+        if args.train_gmm:
+            (stage / "account_gmm.json").write_text(
+                json.dumps(account_model, indent=2, allow_nan=False), encoding="utf-8"
+            )
+            staged_files.append("account_gmm.json")
         if dash_html is not None:
             (stage / "dashboard.html").write_text(dash_html, encoding="utf-8")
             staged_files.append("dashboard.html")

@@ -458,6 +458,28 @@ def _select_gmm_by_bic(x_mat: np.ndarray, *, seed: int) -> tuple[GaussianMixture
     return best_gmm, best_bic
 
 
+def _persona_space(z_feat: pd.DataFrame, aw: AdaptiveWeights):
+    """Shared feature geometry for the classifier and offline comparisons."""
+    # Exclude whale_spike_flag and Issue #2 granular slices from legacy 5-persona GMM geometry
+    _excluded_persona_cols = {
+        "whale_spike_flag",
+        "mcc_retail_ecom_share",
+        "mcc_dining_grocery_share",
+        "mcc_travel_only_share",
+        "spend_stability",
+    }
+    cols = [
+        c
+        for c in (list(FEATURE_BLOCKS["spend_mix"]) + list(FEATURE_BLOCKS["channel_fx"]))
+        if c not in _excluded_persona_cols
+    ]
+    active = [c for c in cols if aw.feature_weights.get(c, 0.0) > 0.0]
+
+    w_vec = np.array([aw.feature_weights[c] for c in active], dtype=float)
+    x_mat = z_feat[active].to_numpy(dtype=float) * w_vec
+    return active, w_vec, x_mat
+
+
 def _classify_spend_persona_axis(
     feat: pd.DataFrame,
     z_feat: pd.DataFrame,
@@ -477,21 +499,7 @@ def _classify_spend_persona_axis(
             0.0,
         )
 
-    # Exclude whale_spike_flag and Issue #2 granular slices from legacy 5-persona GMM geometry
-    _excluded_persona_cols = {
-        "whale_spike_flag",
-        "mcc_retail_ecom_share",
-        "mcc_dining_grocery_share",
-        "mcc_travel_only_share",
-        "spend_stability",
-    }
-    cols = [
-        c
-        for c in (list(FEATURE_BLOCKS["spend_mix"]) + list(FEATURE_BLOCKS["channel_fx"]))
-        if c not in _excluded_persona_cols
-    ]
-    active = [c for c in cols if aw.feature_weights.get(c, 0.0) > 0.0]
-
+    active, w_vec, x_mat = _persona_space(z_feat, aw)
     if not active or n < 6:
         return (
             np.array(["EVERYDAY_DOMESTIC"] * n),
@@ -501,9 +509,6 @@ def _classify_spend_persona_axis(
             0.0,
             0.0,
         )
-
-    w_vec = np.array([aw.feature_weights[c] for c in active], dtype=float)
-    x_mat = z_feat[active].to_numpy(dtype=float) * w_vec
 
     # Dataset-level evidence gates prevent hallucinating unsupported personas
     fx_long_s = feat["fx_travel_longhaul_share"].to_numpy(dtype=float)

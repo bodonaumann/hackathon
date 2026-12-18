@@ -3027,6 +3027,9 @@ def _serialize_dataset(
             "card_used_txns": int(lm.get("card_used_txns", 0)),
             "seg6": str(row["customer_segment"]),
             "seg6_c": round(float(row["segment_conf"]), 3),
+            "profiles_h1": row.get("profiles_h1", ""),
+            "profiles_h2": row.get("profiles_h2", ""),
+            "profile_change": row.get("profile_change", ""),
             "sec6": str(row["secondary_segments"]),
             "rule_seg": acct_rule_seg_map.get(aid_s, "OTHERS"),
             "rule_metrics": rule_metrics_by_aid.get(aid_s, {}),
@@ -3133,9 +3136,58 @@ def render_dashboard_html(
         .replace("<!--", "<\\!--")
     )
     safe_title = html_lib.escape(title)
+    gmm_panel = ""
+    if len(datasets) == 1:
+        _, result = next(iter(datasets.values()))
+        if "gmm_cluster" in result.predictions:
+            groups = result.feature_matrix.groupby(result.predictions["gmm_cluster"])
+            profiles = groups[["revolving_cycle_rate", "mcc_retail_ecom_share",
+                               "mcc_dining_grocery_share", "mcc_travel_only_share",
+                               "fx_txn_share"]].mean()
+            profiles.columns = ["Revolving cycles", "Retail & online", "Everyday", "Travel", "FX"]
+            profiles = profiles.map(lambda x: f"{x:.1%}")
+            profiles.insert(0, "Accounts", groups.size())
+            profiles.index.name = "Cluster"
+            gmm_panel = (
+                '<section class="card"><div class="card-head"><div>'
+                '<h2>Account segmentation · GMM</h2>'
+                '<div class="hint">Gaussian mixture · Full portfolio, all periods. '
+                'Mean shares by cluster. Cluster numbers are independent of the business '
+                'segments below. Account probabilities are in classifications.csv.</div>'
+                '</div></div><div class="table-scroll">'
+                + profiles.reset_index().to_html(index=False, border=0)
+                + '</div></section>'
+            )
+
+            if "profile_change" in result.predictions:
+                rows = result.predictions
+                changed = rows["profile_change"].eq("Changed")
+                missing = rows["profile_change"].eq("Insufficient data")
+                mixed = rows["profiles_h2"].str.contains(" + ", regex=False)
+                paths = rows.loc[changed].groupby(["profiles_h1", "profiles_h2"]).size()
+                table = paths.sort_values(ascending=False).rename("Accounts").reset_index()
+                table.columns = ["Statements 1–6", "Statements 7–12", "Accounts"]
+                details = (
+                    '<details><summary>View confirmed transitions</summary><div class="table-scroll">'
+                    + table.to_html(index=False, border=0)
+                    + '</div></details>'
+                    if not table.empty else ""
+                )
+                gmm_panel += (
+                    '<section class="card"><h2>Mixed profiles and migration</h2>'
+                    '<p class="hint">Latest 12 statements · Shopping (e-commerce), travel and '
+                    'everyday purchases (groceries). A profile requires purchases in at least '
+                    'two cycles per half. Changes require a different profile set and a '
+                    'permutation test at the 5% level. These signals are separate from GMM clusters.</p>'
+                    f'<p><strong>{mixed.sum():,}</strong> mixed in the second half · '
+                    f'<strong>{changed.sum():,}</strong> changed profiles · '
+                    f'<strong>{missing.sum():,}</strong> insufficient data</p>'
+                    + details + '</section>'
+                )
 
     return (
         _HTML_TEMPLATE.replace("__TITLE__", safe_title)
+        .replace("__GMM_PANEL__", gmm_panel)
         .replace("__PAYLOAD_JSON__", json_blob)
         .replace("__LIVE_CSS__", render_live_css())
         .replace("__LIVE_TAB_BTN__", render_live_tab_button())
@@ -3178,7 +3230,7 @@ def build_multi_dataset_dashboard(
 
 
 _HTML_TEMPLATE = r"""<!DOCTYPE html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="light">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -3204,22 +3256,25 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
   --radius: 14px;
 }
 [data-theme="light"] {
-  --bg: #f1f5f9;
-  --surface: #ffffff;
-  --surface2: #f8fafc;
-  --stat-bg: #f1f5f9;
-  --canvas-bg: #ffffff;
-  --grid-line: #e2e8f0;
-  --border: #cbd5e1;
-  --text: #0f172a;
-  --muted: #475569;
-  --accent: #0284c7;
-  --accent-ink: #ffffff;
-  --ok: #059669;
-  --ok-bg: rgba(5,150,105,.10);
-  --ok-border: rgba(5,150,105,.45);
-  --warn: #b45309;
-  --danger: #dc2626;
+  --brand-red: #E60000;
+  --control-height: 32px;
+  --radius: 2px;
+  --bg: #FFFFFF;
+  --surface: #FFFFFF;
+  --surface2: #F5F5F3;
+  --stat-bg: #F5F5F3;
+  --canvas-bg: #FFFFFF;
+  --grid-line: #D5D5D2;
+  --border: #D5D5D2;
+  --text: #222222;
+  --muted: #595959;
+  --accent: #41669A;
+  --accent-ink: #FFFFFF;
+  --ok: #00746F;
+  --ok-bg: #F0F7F6;
+  --ok-border: #00746F;
+  --warn: #995000;
+  --danger: #B00000;
 }
 * { box-sizing: border-box; }
 body {
@@ -3918,6 +3973,76 @@ tr.drill-row.is-active td { background: rgba(56,189,248,.12); }
   tr { break-inside: avoid; }
 }
 __LIVE_CSS__
+
+/* UCC light theme, scoped to the dashboard. */
+[data-theme="light"] body {
+  font-family: "Helvetica Neue", Arial, sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+[data-theme="light"] :is(button, select, input) { font-family: inherit; }
+[data-theme="light"] .badge-ch {
+  background: transparent; color: var(--brand-red); border-left: 4px solid;
+  border-radius: 0; padding-left: 12px; width: auto; height: 24px; font-size: 18px;
+}
+[data-theme="light"] .brand h1 { font-size: 19px; font-weight: 500; }
+[data-theme="light"] .header-right { gap: 12px; max-width: 100%; }
+[data-theme="light"] :is(.global-search-input, .ds-selector select, .csearch-field input, .btn-outline, .preset-btn, .tbtn) {
+  min-height: var(--control-height);
+  padding: 6px 12px;
+  font-size: 13px; line-height: 18px; font-weight: 400;
+  border-radius: 1px;
+}
+[data-theme="light"] :is(.btn-outline, .preset-btn, .tbtn):not([hidden]) {
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  text-align: center; max-width: 100%; overflow-wrap: anywhere;
+}
+[data-theme="light"] :is(.global-search-input, .ds-selector select, .csearch-field input, .header-right .btn-outline) {
+  background: var(--surface); border: 1px solid var(--text);
+}
+[data-theme="light"] .header-right #authUserBtn {
+  color: white; background: var(--brand-red); border-color: var(--brand-red);
+  border-radius: 2px; font-weight: 700;
+}
+[data-theme="light"] .header-right #authUserBtn:hover { background: #B00000; border-color: #B00000; }
+[data-theme="light"] .toggle-group {
+  padding: 0; gap: 0; border: 0; border-radius: 1px; background: transparent; flex-wrap: wrap;
+}
+[data-theme="light"] .tbtn { border: 1px solid var(--border); }
+[data-theme="light"] :is(.tbtn, .preset-btn).active { border-color: var(--accent); font-weight: 600; }
+@media (max-width: 768px) {
+  [data-theme="light"] .header-right { gap: 8px; }
+  [data-theme="light"] .header-right .btn-outline { padding-inline: 9px; }
+}
+[data-theme="light"] .tab-btn {
+  background: transparent; border: 0; border-bottom: 3px solid transparent;
+  border-radius: 0; padding: 10px 8px; font-size: 14px; font-weight: 400;
+}
+[data-theme="light"] .tab-btn.active {
+  border-bottom-color: var(--brand-red); color: var(--text); font-weight: 600;
+}
+[data-theme="light"] :is(.tab-btn, .btn-outline):hover { color: #B00000; }
+[data-theme="light"] .hero-card {
+  background: var(--surface); border: 0; border-bottom: 1px solid var(--border);
+  padding: 8px 0 24px; margin-bottom: 24px;
+}
+[data-theme="light"] .hero-eyebrow {
+  color: var(--text); font-size: clamp(20px, 2vw, 30px); font-weight: 400;
+  text-transform: none; letter-spacing: -.025em; line-height: 1.2; margin-bottom: 16px;
+}
+[data-theme="light"] .hero-facts li::marker { color: var(--brand-red); }
+[data-theme="light"] .kpi { border-top-width: 2px; padding: 16px; }
+[data-theme="light"] .kpi .val { font-size: 32px; font-weight: 400; letter-spacing: -.035em; }
+[data-theme="light"] .card h2 { font-size: 22px; font-weight: 400; letter-spacing: -.02em; }
+[data-theme="light"] :is(.card .hint, .kpi .label, .kpi .sub) { font-size: 13px; }
+[data-theme="light"] th {
+  text-transform: none; letter-spacing: normal; font-weight: 500;
+  font-size: 13px; border-bottom-color: var(--muted);
+}
+[data-theme="light"] .table-scroll :is(th, td) { height: 44px; }
+[data-theme="light"] tr:hover td { background: #F0F7F6; }
+@media (min-width: 769px) {
+  [data-theme="light"] :is(header, .subbar) { padding-inline: max(24px, (100% - 1312px) / 2); }
+}
 </style>
 </head>
 <body>
@@ -3943,9 +4068,9 @@ __LIVE_CSS__
     <div class="global-search-dropdown" id="globalCustomerSearchResults" role="listbox" hidden></div>
   </div>
   <div class="header-right">
-    <button class="btn-outline" id="authUserBtn" type="button" hidden>Sign In</button>
-    <button class="btn-outline" id="themeBtn" title="Switch light / dark theme">Light Mode</button>
+    <button class="btn-outline" id="themeBtn" title="Switch light / dark theme">Dark Mode</button>
     <button class="btn-outline" id="printBtn">Print / PDF Report</button>
+    <button class="btn-outline" id="authUserBtn" type="button" hidden>Sign In</button>
   </div>
 </header>
 
@@ -3974,6 +4099,7 @@ __LIVE_CSS__
   <div class="tab-panel active" id="panel-overview">
     <section class="hero-card" id="heroTakeaway"></section>
 
+    __GMM_PANEL__
     <section class="kpi-grid" id="kpiGrid"></section>
 
     <section class="card" id="customerSegmentsCard">
@@ -7262,7 +7388,9 @@ function renderExplorer() {
         </td>
         <td><div class="struct-tags">${hierPills}${multiAcctPill}</div></td>
         <td>${renderProductPill(a.card_product, a.upgrade_target_product)}</td>
-        <td>${badge(a.seg6, a.seg6_c)}${secHtml}</td>
+        <td>${badge(a.seg6, a.seg6_c)}${secHtml}
+          ${a.profile_change ? `<div class="cust-cell-sub">H1: ${esc(a.profiles_h1 || "—")}<br>H2: ${esc(a.profiles_h2 || "—")}<br>${esc(a.profile_change)}</div>` : ""}
+        </td>
         <td><div style="display:flex;flex-wrap:wrap;gap:4px">${badge(a.pay, a.pay_c)} ${badge(a.sp, a.sp_c)} ${badge(a.tr, a.tr_c)}</div></td>
         <td class="num">${fmtChf(a.spend)}</td>
         <td class="num">${fmtChf(a.limit)}</td>

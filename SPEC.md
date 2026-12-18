@@ -48,6 +48,18 @@ Alongside the three underlying diagnostic axes (`payment_class`, `spend_persona`
 5. `DECLINING_ACTIVITY`: Meaningful spend or frequency drop versus the customer's own historical baseline (`spend_velocity_ratio`, `freq_velocity_ratio`, `spend_slope_norm`).
 6. `REVOLVER`: Customer does partial or no payments (`revolving_cycle_rate`, `missed_or_late_rate`, `interest_cycle_rate`, `late_fee_cycle_rate`, delinquency flags).
 
+### [MODEL-0-GMM] Experimental account segmentation
+
+The optional CLI account GMM uses the ten behavioral features of the MODEL-0 silhouette space. Fit on a full training portfolio without truth, static fields or score labels. The CLI trains six components with one shared full covariance matrix. This allows correlated features while pooling covariance estimates across groups. Component numbers carry no business labels. Use the existing MODEL-1 robust scaling convention, fitted only on training rows. Subtract training medians and divide by training IQR / 1.349 (normal-consistent dispersion), falling back to population standard deviation for negligible IQR and a unit divisor for constants. Reuse the existing numerical tolerance of 1e-8 and clip standardized coordinates to ±3.5 to bound outlier leverage. Legacy JSON without configuration fields uses six diagonal components and the saved mean and standard deviation without clipping. Three seeded initializations follow the existing persona fit budget. Use sklearn's numerical defaults. Reject fewer than six distinct observations or a nonconverged fit.
+
+Save feature order, scaling mode, component count, covariance type, scaler, mixture parameters, training size, seed and training BIC as JSON. Apply with frozen parameters to another portfolio snapshot. Ranks and relative spend still depend on the input portfolio. Output one-based component IDs and six posterior probabilities. Silhouette uses standardized Euclidean coordinates and the existing 5,000-account sampling budget (seed 0 for repeatable diagnostics), null if undefined. The overview shows full-portfolio means for occupied groups. Existing business labels, persona fitting and live operations stay separate.
+
+### [MODEL-0-MIGRATION] Mixed spending profiles and changes
+
+Both account GMM CLI modes also compute an independent account-level screen for the latest 12 consecutive statement months. Within each statement, count aligned organic purchases less reversals per category, floored at zero. Use specific MCC groups to limit overlap from restaurants and general retail. Shopping covers e-commerce (40), Travel covers travel and car rental (50/51), Everyday covers groceries (10). Presence in two or more cycles is the minimum definition of recurrence. Each six-cycle half may have several labels. Missing history or no recurring category in either half means insufficient evidence.
+
+For each cycle, normalize these counts to shares, with an all-zero vector for no matching purchases. Compare squared Euclidean distance between half means against all 924 balanced splits, evaluating one of each complementary pair. Include ties. Flag only a changed label set with permutation p ≤ 0.05. The 5% per-account screening level is an operational false-alarm budget under exchangeable cycles, without portfolio-wide correction. Seasonality may violate exchangeability. This exploratory indicator does not trigger live actions. Store profiles_h1, profiles_h2, profile_change and migration_p in classifications.csv. The full-portfolio overview and sampled account rows show these signals separately from annual clusters.
+
 ## [MODEL-1] Three-Axis Customer Classification Taxonomy
 
 Every account is classified along three orthogonal behavioral axes (plus soft probabilities, confidence, outlier flag, and top-3 feature explanations):
@@ -83,6 +95,8 @@ Every account is classified along three orthogonal behavioral axes (plus soft pr
 
 - `src/hackathon/synth/generate.py` uses **Python 3 standard library only**.
 - CLI flags: `--customers` (default `500`), `--months` (default `12`), `--end` (default `2026-11`), `--seed` (default `2026`), `--out` (folder), `--sample N` (optional N-row sample per table in `<out>/sample/`), `--scenario` (default `baseline`), `--truth-out PATH` (optional isolated CSV path strictly outside `--out`).
+- Optional `--profile-pairs N` appends N switchers and N mixed accounts after all original accounts, preserving their rows. Requires a 12-cycle baseline without fraud injection. Rotate through all ordered pairs of e-commerce, travel and everyday profiles. Hold payment and trajectory at TRANSACTOR and STABLE to isolate spend changes. Switchers change at cycle 7. Mixed accounts alternate transaction sources within every cycle, retaining the first profile's frequency range. Reserve one retail draw per active source each cycle so neither source disappears into TWINT. Source counts do not imply equal spend or equal GMM probabilities.
+- Only with positive N, isolated truth adds `segments_h1` and `segments_h2` for the extra accounts (pipe-separated for simultaneous profiles). Leave annual spend persona and segment empty for these accounts. No temporal labels enter the seven input tables.
 - **5 Variation-Cluster Scenarios:**
   1. `baseline` — Swiss portfolio baseline matching [DATA-1]/[DATA-2].
   2. `recession-stress` — 2× revolver & delinquency prevalence, lower discretionary spend.
@@ -207,6 +221,10 @@ Every model revision is scored blind (ground truth withheld from training/fittin
   - Operational parameters: `DEFAULT_MAX_SSE_CLIENTS = 100`, bounded per-client `asyncio.Queue(maxsize=256)`, `DEFAULT_REPLAY_CAP = 2000`, keepalive `: keepalive\n\n` every `15.0s`.
   - **Gapless `Last-Event-ID` resume:** registers subscriber queue first → emits `hello` (`server_ts_ms`, `watermark_seq_id`, `scenario`) → if `K > watermark` emits `resync` (`reason="cursor_ahead"`) and resets cursor to `watermark`; if `watermark - K > replay_cap` emits `resync` (`reason="gap_exceeded"`); else replays missed events `> K` matching `dim` → drains live queue skipping `seq_id <= last_sent_seq` (zero duplicates). Full per-client queues mark the subscriber dropped, emit `resync` (`reason="slow_client"`), and close cleanly without blocking the publisher.
 - **Runtime lifecycle (`src/hackathon/server/runtime.py`):** `ServerConfig.from_env()` loads `DATABASE_URL`, `FLOWABLE_URL`, `FLOWABLE_USER`, `FLOWABLE_PASSWORD`, `API_INTERNAL_URL`, `INGEST_TOKEN`, `ADMIN_TOKEN`, `INTERNAL_BPMN_TOKEN`, `MAX_SSE_CLIENTS`, `DEMO_GENERATOR_ENABLED`, `DEMO_RATE_PER_SEC`, `DEMO_BACKFILL_MONTHS`, `DEMO_BACKFILL_ACCOUNTS`, `MONITOR_INTERVAL_S`, and `RETENTION_INTERVAL_S`. `LiveRuntime` manages `EventStore`, optional `FlowableClient` (idempotent `deploy_process` with degraded fallback), `LiveEventGenerator` (optional backfill-on-empty-DB + live ticks), `TwoSpeedScorer`, `AlertDetector`, `BpmnTaskHandlers`, `SseHub`, periodic monitor/retention loops, and graceful shutdown.
+
+## [DASHBOARD-UI] Dashboard appearance
+
+The dashboard opens in the UCC prototype light theme from docs/design-system, with a white background, red active-tab underline, neutral tables and tabular numerals. Light-theme toolbar buttons and search fields share a 32px minimum height, centered 18px line boxes and compact square corners. Sign In is the primary header action. Dark mode remains selectable. Theme selection affects presentation only.
 
 ## [LIVE-UI-1] Real-Time Multi-Resolution Live Operations Dashboard
 
@@ -337,6 +355,45 @@ Every model revision is scored blind (ground truth withheld from training/fittin
 - **Semantic-zoom SPC canvas overlay (all 5 presets `LIVE 60s` → `12m`):** `foldTickIntoRing()` accumulates `fraud_count` (`1` if `is_fraud_suspect` else `0`) and `fraud_chf` (`amount_chf` if `is_fraud_suspect` else `0`) matching `EventStore` rollup semantics; `replaceRingFromPoints()` and `/api/series` (including LRU cache hits) hydrate `fraud_count`, `fraud_chf`, `baseline_fraud_rate`, `ucl_warn`, and `ucl_crit`. Canvas renders amber/crimson shaded surge bands for buckets breaching `ucl_warn`/`ucl_crit`, crimson fraud-volume sub-bars, a fraud-rate sparkline, dashed horizontal **"Usual Fraud Ceiling (UCL)"** reference line, and crimson diamond markers for flagged fraud signatures (`recent_fraud`, `tick`, `FRAUD_SIGNATURE` alerts) with `textContent`-escaped hover tooltips showing signature names, `fraud_score`, and chain drivers.
 - **Live ticker filter pills & fraud signature feed:** `#liveTickerFilters` provides `All`, `Stress`, and `Fraud` (`TICKER_FILTERS`) buttons with live count badges backed by a dedicated 30-row `fraudFeedRows` ring (`recent_fraud` + live `is_fraud_suspect` ticks) so high-rate benign ticks do not evict recent fraud rows. Fraud rows highlight signature chips and human-readable drivers strictly via `textContent` / DOM creation (zero XSS).
 - **Presenter fraud-wave trigger & offline/print/CSP safety:** Inside `#presenterBar` (`sessionStorage` `X-Admin-Token` only — zero `localStorage` or URL params), `#liveFraudMixSelect` (`mixed` + all 7 `ALLOWED_FRAUD_SIGNATURES`) and `#liveTriggerFraudWaveBtn` POST `{signature_mix, duration_s: 60, intensity: 6.0}` (`FRAUD_WAVE_DEFAULT_DURATION_S = 60`, `FRAUD_WAVE_DEFAULT_INTENSITY = 6.0`) to `/api/control/fraud-wave`, `#liveStopFraudWaveBtn` ("Disable Fraud Wave") POSTs `{}` to `/api/control/fraud-wave/stop` to cancel active waves and reset surge state to `NORMAL`, while `#liveScenarioSelect` includes `"fraud-wave"` via `ALLOWED_SCENARIOS`. Zero external CDN URLs, zero `eval`/`new Function`, zero `localStorage`; standalone offline `dashboard.html` keeps `#tab-live` and `#fraudSurgeBanner` hidden with zero network calls; `@media print` hides `#liveTriggerFraudWaveBtn`, `#liveStopFraudWaveBtn`, `#liveFraudMixSelect`, `.live-ticker-filters`, and `#fraudSurgeFilterBtn` while preserving the frozen canvas snapshot.
+
+## [EVAL-2] Offline model comparison
+
+- Use the five benchmark scenarios with 12 synthetic months and a common seed.
+  Evaluate account-level spend personas on the classifier's weighted feature space.
+  Compare the existing hybrid, raw BIC-selected GMM, K-Means (same k, 10 initializations)
+  and HDBSCAN (minimum cluster size floor(sqrt(n)), an exploratory size heuristic).
+- Report silhouette and Davies–Bouldin for assigned rows only, null if undefined.
+  Coverage is the assigned fraction. ARI compares all accounts to hidden spend personas,
+  counting noise as one label. Stability averages pairwise ARI on shared accounts across
+  five seeded 80% subsamples without replacement, refitting scaling, weights and models.
+  Skip pairs without two assigned clusters per side. Upstream feature extraction is fixed.
+- Use three consecutive stream seeds, 100 accounts and 10 events/s. Warm the existing
+  standalone detector without peer context and fit Isolation Forest on 3,000 initial events.
+  Calibrate on 1,500 later events using the observed rule alert rate as a quantile budget.
+  Use log absolute amount, change in log amount, log time gap and FX flag. First observations
+  use zero change and gap. No labels or detector output enter the feature matrix.
+- Score the next 3,000 events per seed after default wave injection. Evaluate event-level
+  precision, recall, F1 and counts with isolated generator labels. Also rank the forest's
+  top N events offline where N equals the rule alert count in that test window. This
+  retrospective operating point is unavailable in advance. extra_tp counts additional
+  true events found at that budget. The generator encodes known patterns and results
+  are specific to this simulation. No live scoring or automated decisions change.
+
+## [EVAL-3] Pulse-style anomaly ranking
+
+Use EVAL-2 windows and event-level labels. Compare standalone rules and the original
+Isolation Forest with 300-tree Isolation Forest (seed 42), novelty LOF (20 neighbours),
+and PCA reconstruction error retaining 95% variance. The latter three use the Pulse Bank
+hyperparameters and RobustScaler fitted on the first 3,000 events only. Each score is
+converted to a percentile within the test window. Use the median, breaking ties by the
+number at or above the 90th percentile, then by event order. Top N uses the rule alert
+count per stream and is retrospective. Extra counts true positives outside the rule set.
+Use the original four features, a 12-feature causal adaptation and an exploratory
+eight-feature extension. The extension adds past-relative amount and timing, city change
+and city change divided by one plus log gap. Merchant name proxies for counterparty.
+Daily counts only include events up to the current one. Calendar features are constant
+in these short windows. Assess exploratory changes separately on seeds 2029–2031.
+The optional original statement replay is a separate in-sample diagnostic.
 
 ### [VLM-GATE-1] Signed-In VLM Gate Telemetry Tab, Interactive Model & Hermes Workspace Prompt, and Multi-VM Fleet
 
