@@ -30,6 +30,7 @@ WORKSPACE_COUNT="${WORKSPACE_COUNT:-3}"
 H100_SKU="${H100_SKU:-Standard_NCC40ads_H100_v5}"
 H100_COUNT="${H100_COUNT:-1}"
 H100_SPOT="${H100_SPOT:-false}"
+GPU_LOCATION="${GPU_LOCATION:-}"
 DEMO_SKU="${DEMO_SKU:-${WEB_SKU:-Standard_D2ds_v6}}"
 DEMO_COUNT="${DEMO_COUNT:-3}"
 WITH_DEMO="${WITH_DEMO:-${WITH_WEB:-false}}"
@@ -457,6 +458,9 @@ resolve_gpu_sku_profile() {
     *A100*)            gpu_label="A100-80GB";      tp_size="1"; dtype_flag="--dtype bfloat16" ;;
     *NV72ads_A10*)     gpu_label="2x-A10-48GB";    tp_size="2"; dtype_flag="--dtype bfloat16" ;;
     *A10*)             gpu_label="A10-24GB";       tp_size="1"; dtype_flag="--dtype bfloat16" ;;
+    *H200*)            gpu_label="8x-H200-1128GB"; tp_size="8"; dtype_flag="" ;;
+    *ND96isr_H100*)    gpu_label="8x-H100-640GB";  tp_size="8"; dtype_flag="" ;;
+    *RTXPRO6000*)      gpu_label="RTX-PRO-6000-96GB"; tp_size="1"; dtype_flag="" ;;
     *NC80adis_H100*)   gpu_label="2x-H100-188GB";  tp_size="2"; dtype_flag="" ;;
     *NC40ads_H100*)    gpu_label="H100-94GB";      tp_size="1"; dtype_flag="" ;;
     *)                 gpu_label="H100-80GB";      tp_size="1"; dtype_flag="" ;;
@@ -941,9 +945,123 @@ ensure_web_nsg() {
     --source-address-prefixes Internet --destination-port-ranges 80 443 --output none
 }
 
+effective_gpu_location() {
+  printf '%s' "${GPU_LOCATION:-$AZURE_LOCATION}"
+}
+
+gpu_region_octet() {
+  local loc="${1:-$(effective_gpu_location)}"
+  if [ "$loc" = "$AZURE_LOCATION" ]; then
+    printf '42'
+    return
+  fi
+  case "$loc" in
+    centralus)        printf '43' ;;
+    eastus2)          printf '44' ;;
+    eastus)           printf '45' ;;
+    southcentralus)   printf '46' ;;
+    westus3)          printf '47' ;;
+    swedencentral)    printf '48' ;;
+    westeurope)       printf '49' ;;
+    northeurope)      printf '50' ;;
+    *) python3 -c 'import hashlib,sys; print(51 + (int(hashlib.sha256(sys.argv[1].encode()).hexdigest()[:8], 16) % 150))' "$loc" ;;
+  esac
+}
+
+ensure_gpu_region_network() {
+  # When GPU_LOCATION differs from AZURE_LOCATION (e.g. centralus or eastus2 H100/H200 peered into switzerlandnorth),
+  # create regional VNet + Standard NAT Gateway + private NSG and establish two-way Global VNet Peering.
+  local gloc
+  gloc="$(effective_gpu_location)"
+  if [ "$gloc" = "$AZURE_LOCATION" ]; then
+    return 0
+  fi
+  local oct vnet_g="vnet-hackathon-${gloc}" nsg_g="nsg-h100-${gloc}" pip_g="pip-nat-hackathon-${gloc}" nat_g="nat-hackathon-${gloc}"
+  oct="$(gpu_region_octet "$gloc")"
+  log "Ensuring peered GPU VNet ($vnet_g 10.${oct}.0.0/16 in $gloc <-> $VNET_NAME in $AZURE_LOCATION)..."
+
+  if [ "$DRY_RUN" != "true" ] && "$(resolve_az)" network vnet show --resource-group "$AZURE_RESOURCE_GROUP" --name "$vnet_g" --output none >/dev/null 2>&1; then
+    az_cmd network vnet subnet create \
+      --resource-group "$AZURE_RESOURCE_GROUP" \
+      --vnet-name "$vnet_g" \
+      --name "$SUBNET_NAME" \
+      --address-prefixes "10.${oct}.1.0/24" \
+      --output none
+  else
+    az_cmd network vnet create \
+      --resource-group "$AZURE_RESOURCE_GROUP" \
+      --name "$vnet_g" \
+      --location "$gloc" \
+      --address-prefixes "10.${oct}.0.0/16" \
+      --subnet-name "$SUBNET_NAME" \
+      --subnet-prefixes "10.${oct}.1.0/24" \
+      --output none
+  fi
+
+  az_cmd network public-ip create \
+    --resource-group "$AZURE_RESOURCE_GROUP" \
+    --name "$pip_g" \
+    --location "$gloc" \
+    --sku Standard \
+    --allocation-method Static \
+    --output none
+  az_cmd network nat gateway create \
+    --resource-group "$AZURE_RESOURCE_GROUP" \
+    --name "$nat_g" \
+    --location "$gloc" \
+    --public-ip-addresses "$pip_g" \
+    --idle-timeout 10 \
+    --output none
+  az_cmd network vnet subnet update \
+    --resource-group "$AZURE_RESOURCE_GROUP" \
+    --vnet-name "$vnet_g" \
+    --name "$SUBNET_NAME" \
+    --nat-gateway "$nat_g" \
+    --output none
+
+  az_cmd network nsg create --resource-group "$AZURE_RESOURCE_GROUP" --name "$nsg_g" --location "$gloc" --output none
+  az_cmd network nsg rule create --resource-group "$AZURE_RESOURCE_GROUP" --nsg-name "$nsg_g" \
+    --name allow-ssh-vnet --priority 100 --direction Inbound --access Allow --protocol Tcp \
+    --source-address-prefixes VirtualNetwork --destination-port-ranges 22 --output none
+  az_cmd network nsg rule create --resource-group "$AZURE_RESOURCE_GROUP" --nsg-name "$nsg_g" \
+    --name allow-vlm-vnet --priority 110 --direction Inbound --access Allow --protocol Tcp \
+    --source-address-prefixes VirtualNetwork --destination-port-ranges "$VLM_GATE_PORT" "$VLM_RAW_GATE_PORT" --output none
+  az_cmd network nsg rule create --resource-group "$AZURE_RESOURCE_GROUP" --nsg-name "$nsg_g" \
+    --name deny-vllm-internet --priority 200 --direction Inbound --access Deny --protocol Tcp \
+    --source-address-prefixes Internet --destination-port-ranges 8000 "$VLM_GATE_PORT" "$VLM_RAW_GATE_PORT" --output none
+
+  local primary_id="/subscriptions/${AZURE_SUBSCRIPTION_ID}/resourceGroups/${AZURE_RESOURCE_GROUP}/providers/Microsoft.Network/virtualNetworks/${VNET_NAME}"
+  local regional_id="/subscriptions/${AZURE_SUBSCRIPTION_ID}/resourceGroups/${AZURE_RESOURCE_GROUP}/providers/Microsoft.Network/virtualNetworks/${vnet_g}"
+  az_cmd network vnet peering create \
+    --resource-group "$AZURE_RESOURCE_GROUP" \
+    --name "peer-to-${gloc}" \
+    --vnet-name "$VNET_NAME" \
+    --remote-vnet "$regional_id" \
+    --allow-vnet-access \
+    --output none
+  az_cmd network vnet peering create \
+    --resource-group "$AZURE_RESOURCE_GROUP" \
+    --name "peer-to-primary" \
+    --vnet-name "$vnet_g" \
+    --remote-vnet "$primary_id" \
+    --allow-vnet-access \
+    --output none
+}
+
 create_h100_vm() {
   local idx="$1"
-  local vm_name="vm-hackathon-h100-${idx}"
+  local gloc vm_name vnet_use nsg_use oct
+  gloc="$(effective_gpu_location)"
+  oct="$(gpu_region_octet "$gloc")"
+  if [ "$gloc" = "$AZURE_LOCATION" ]; then
+    vm_name="vm-hackathon-h100-${idx}"
+    vnet_use="$VNET_NAME"
+    nsg_use="nsg-h100"
+  else
+    vm_name="vm-hackathon-h100-${gloc}-${idx}"
+    vnet_use="vnet-hackathon-${gloc}"
+    nsg_use="nsg-h100-${gloc}"
+  fi
   local ci_file
   ci_file="$(make_tmp_file)"
   render_h100_cloud_init "$ci_file" "$vm_name"
@@ -960,27 +1078,27 @@ create_h100_vm() {
     fi
   fi
 
-  log "Creating VLM GPU VM $vm_name ($H100_SKU, image=$vm_img, model=$MODEL_ID, vlm-gate=:${VLM_GATE_PORT}, spot=$H100_SPOT)..."
+  log "Creating VLM GPU VM $vm_name ($H100_SKU in $gloc, image=$vm_img, model=$MODEL_ID, vlm-gate=:${VLM_GATE_PORT}, spot=$H100_SPOT)..."
   az_cmd vm create \
     --resource-group "$AZURE_RESOURCE_GROUP" \
     --name "$vm_name" \
-    --location "$AZURE_LOCATION" \
+    --location "$gloc" \
     --size "$H100_SKU" \
     --image "$vm_img" \
     --admin-username "$ADMIN_USER" \
     --ssh-key-values "${SSH_KEY_PATH}.pub" \
-    --vnet-name "$VNET_NAME" \
+    --vnet-name "$vnet_use" \
     --subnet "$SUBNET_NAME" \
-    --nsg nsg-h100 \
+    --nsg "$nsg_use" \
     --public-ip-address "" \
     --os-disk-size-gb 256 \
     --custom-data "${ci_file}" \
-    --tags role=h100 project=hackathon \
+    --tags role=h100 "gpu_region=${gloc}" project=hackathon \
     "${extra_args[@]}" \
-    --output none || die "Failed to create or allocate $vm_name ($H100_SKU)"
+    --output none || die "Failed to create or allocate $vm_name ($H100_SKU in $gloc)"
 
   if [ "$DRY_RUN" = "true" ]; then
-    printf '10.42.1.%d' "$((9 + idx))"
+    printf '10.%s.1.%d' "$oct" "$((9 + idx))"
     return
   fi
   local az ip
@@ -1615,6 +1733,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
       --state-dir) STATE_DIR="$2"; shift 2 ;;
       --rg) AZURE_RESOURCE_GROUP="$2"; shift 2 ;;
       --location) AZURE_LOCATION="$2"; shift 2 ;;
+      --gpu-location) GPU_LOCATION="$2"; shift 2 ;;
       --sp-name) SP_NAME="$2"; shift 2 ;;
       --admin-user) ADMIN_USER="$2"; shift 2 ;;
       --repo-url) REPO_URL="$2"; shift 2 ;;

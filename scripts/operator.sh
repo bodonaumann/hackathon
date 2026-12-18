@@ -254,9 +254,10 @@ for vm in sorted(vms, key=lambda x: x.get("name", "")):
     role = (vm.get("tags") or {}).get("role", "-")
     size = (vm.get("hardwareProfile") or {}).get("vmSize", "-")
     state = vm.get("powerState", "-")
+    loc = vm.get("location", "-")
     priv = vm.get("privateIps") or "-"
     pub = vm.get("publicIps") or "-"
-    print(f"  {name:28s} role={role:16s} size={size:24s} state={state:15s} priv={priv:14s} pub={pub}")
+    print(f"  {name:34s} loc={loc:17s} role={role:16s} size={size:26s} state={state:15s} priv={priv:14s} pub={pub}")
 PY
 
   printf '\n=== VLM Gate Endpoints (private VNet) ===\n'
@@ -417,6 +418,7 @@ op_cmd_foundry_up() {
 op_cmd_h100_up() {
   op_load_sp
   ensure_network "VirtualNetwork"
+  ensure_gpu_region_network
 
   local h100_ips=() i ip
   for ((i = 1; i <= H100_COUNT; i++)); do
@@ -424,13 +426,31 @@ op_cmd_h100_up() {
     h100_ips+=("$ip")
   done
 
+  local all_running_ips=() seen_ips="" name d_ip state
+  while IFS=$'\t' read -r name d_ip state; do
+    if [ -n "$d_ip" ] && [ "$state" = "VM running" ]; then
+      case ",$seen_ips," in
+        *,"$d_ip",*) ;;
+        *) seen_ips="${seen_ips:+$seen_ips,}$d_ip"; all_running_ips+=("$d_ip") ;;
+      esac
+    fi
+  done < <(discover_h100_names_and_ips)
+  for ip in "${h100_ips[@]}"; do
+    case ",$seen_ips," in
+      *,"$ip",*) ;;
+      *) seen_ips="${seen_ips:+$seen_ips,}$ip"; all_running_ips+=("$ip") ;;
+    esac
+  done
+
   if [ -n "${AZURE_FOUNDRY_ENDPOINT:-}" ] || [ -n "${VLM_CLUSTER_URL:-}" ]; then
-    sync_workspace1_hybrid_gate "${h100_ips[@]}"
+    sync_workspace1_hybrid_gate "${all_running_ips[@]}"
   fi
-  reload_local_nginx_pool "${h100_ips[@]}"
-  sync_local_hermes_config
+  reload_local_nginx_pool "${all_running_ips[@]}"
+  if [ -z "${AZURE_FOUNDRY_ENDPOINT:-}" ] || [ "${MODEL_ID_EXPLICIT:-false}" != "true" ]; then
+    sync_local_hermes_config
+  fi
   wait_for_vlm_gate_ready "${h100_ips[@]}"
-  refresh_bundle "${h100_ips[@]}"
+  refresh_bundle "${all_running_ips[@]}"
 
   if [ "$DRY_RUN" != "true" ] && [ "$NO_WAIT" != "true" ]; then
     local hbin=""
@@ -616,6 +636,7 @@ while [ $# -gt 0 ]; do
       if [ "$OP_CMD" = "demo-up" ] || [ "$OP_CMD" = "web-up" ]; then DEMO_SKU="$2"; else H100_SKU="$2"; fi
       shift 2
       ;;
+    --location|--gpu-location) GPU_LOCATION="$2"; shift 2 ;;
     --model) MODEL_ID="$2"; MODEL_ID_EXPLICIT="true"; shift 2 ;;
     --spot) H100_SPOT="true"; shift ;;
     --max-model-len) MAX_MODEL_LEN="$2"; shift 2 ;;

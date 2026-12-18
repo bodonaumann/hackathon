@@ -79,7 +79,11 @@ elif args[:2] == ["vm", "create"]:
     vms = load_vms()
     if vm_name.startswith("vm-hackathon-h100-"):
         idx = int(vm_name.rsplit("-", 1)[-1])
-        vms[vm_name] = {{"name": vm_name, "tags": {{"role": "h100"}}, "hardwareProfile": {{"vmSize": size}}, "powerState": "VM running", "privateIps": f"10.42.1.{{9 + idx}}", "publicIps": ""}}
+        loc = args[args.index("--location") + 1] if "--location" in args else "eastus2"
+        oct_map = {{"centralus": 43, "eastus2": 44, "eastus": 45}}
+        vnet_arg = args[args.index("--vnet-name") + 1] if "--vnet-name" in args else "vnet-hackathon"
+        oct_val = oct_map.get(loc, 42) if vnet_arg != "vnet-hackathon" else 42
+        vms[vm_name] = {{"name": vm_name, "location": loc, "tags": {{"role": "h100"}}, "hardwareProfile": {{"vmSize": size}}, "powerState": "VM running", "privateIps": f"10.{{oct_val}}.1.{{9 + idx}}", "publicIps": ""}}
     elif vm_name.startswith("vm-hackathon-workspace"):
         idx = int(vm_name.rsplit("-", 1)[-1]) if vm_name != "vm-hackathon-workspace" else 1
         role = "workspace-agent" if idx == 3 else "workspace"
@@ -108,13 +112,15 @@ elif args[:2] == ["vm", "delete"]:
 elif args[:2] == ["vm", "list"]:
     print(json.dumps(list(load_vms().values())))
 elif args[:3] == ["network", "vnet", "show"]:
-    vnet_flag = log_path.parent / "vnet-created.flag"
+    vname = args[args.index("--name") + 1] if "--name" in args else "vnet-hackathon"
+    vnet_flag = log_path.parent / f"{{vname}}-created.flag"
     if not vnet_flag.is_file():
         sys.stderr.write("ERROR: (ResourceNotFound) VNet not found\\n")
         sys.exit(3)
-    print(json.dumps({{"name": "vnet-hackathon"}}))
+    print(json.dumps({{"name": vname}}))
 elif args[:3] == ["network", "vnet", "create"]:
-    vnet_flag = log_path.parent / "vnet-created.flag"
+    vname = args[args.index("--name") + 1] if "--name" in args else "vnet-hackathon"
+    vnet_flag = log_path.parent / f"{{vname}}-created.flag"
     if vnet_flag.is_file() and "--subnet-name" in args:
         sys.stderr.write("ERROR: (InUseSubnetCannotBeDeleted) Subnet AzureBastionSubnet is in use\\n")
         sys.exit(1)
@@ -957,6 +963,52 @@ def test_foundry_vlm_gate_managed_identity_workspace_and_operator_flow(tmp_path:
         text=True,
     )
     assert r_fail.returncode != 0, "h100-up must exit non-zero when az vm create fails allocation"
+
+    # 7. Multi-region H100 provisioning (`--location centralus`) creates regional VNet `10.43.0.0/16`, NAT Gateway,
+    #    two-way Global VNet Peering to `vnet-hackathon` (`switzerlandnorth`), and merges multi-region IPs into `VLM_CLUSTER_URL`
+    r_start_sw = subprocess.run(
+        ["bash", str(OPERATOR_SH), "h100-start", "--state-dir", str(state_dir), "--no-wait"],
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert r_start_sw.returncode == 0, r_start_sw.stdout + r_start_sw.stderr
+
+    r_cus = subprocess.run(
+        [
+            "bash",
+            str(OPERATOR_SH),
+            "h100-up",
+            "--state-dir",
+            str(state_dir),
+            "--location",
+            "centralus",
+            "--count",
+            "2",
+            "--sku",
+            "Standard_NC40ads_H100_v5",
+            "--model",
+            "Qwen/Qwen3-32B-FP8",
+            "--spot",
+            "--no-wait",
+        ],
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert r_cus.returncode == 0, r_cus.stdout + r_cus.stderr
+    all_calls = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines()]
+    peer_calls = [c["args"] for c in all_calls if c["args"][:4] == ["network", "vnet", "peering", "create"]]
+    assert len(peer_calls) >= 2, f"Expected two-way global VNet peering calls, got {peer_calls}"
+    assert any("vnet-hackathon-centralus" in p for p in peer_calls)
+    gate_env_multi = gate_env.read_text(encoding="utf-8")
+    assert (
+        "VLM_CLUSTER_URL=http://10.42.1.10:8787,http://10.42.1.11:8787,http://10.43.1.10:8787,http://10.43.1.11:8787"
+        in gate_env_multi
+    )
+
 
 
 

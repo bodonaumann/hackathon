@@ -1204,8 +1204,9 @@ async def test_hybrid_vlm_gate_aggregates_foundry_and_multinode_azure_vlm_cluste
         )
 
     vlm_model = "Qwen/Qwen2.5-VL-7B-Instruct-AWQ"
+    h100_model = "Qwen/Qwen3-32B-FP8"
     node1_app, node1_reqs = _make_azure_gpu_node("vm-hackathon-h100-1", "2x-V100-32GB", 95.0, vlm_model)
-    node2_app, node2_reqs = _make_azure_gpu_node("vm-hackathon-h100-2", "2x-V100-32GB", 105.0, vlm_model)
+    node2_app, node2_reqs = _make_azure_gpu_node("vm-hackathon-h100-centralus-1", "H100-94GB", 105.0, h100_model)
 
     async def fake_foundry_chat(req: Request) -> JSONResponse:
         body = await req.json()
@@ -1290,12 +1291,12 @@ async def test_hybrid_vlm_gate_aggregates_foundry_and_multinode_azure_vlm_cluste
             assert {h["host"] for h in st["hosts"]} == {
                 "ucc-team2-foundry",
                 "vm-hackathon-h100-1",
-                "vm-hackathon-h100-2",
+                "vm-hackathon-h100-centralus-1",
             }
             assert {h["host"] for h in gpu["hosts"]} == {
                 "ucc-team2-foundry",
                 "vm-hackathon-h100-1",
-                "vm-hackathon-h100-2",
+                "vm-hackathon-h100-centralus-1",
             }
             assert gpu["totals"]["online"] == 3
             assert gpu["totals"]["gpu_w"] == 200.0
@@ -1303,30 +1304,36 @@ async def test_hybrid_vlm_gate_aggregates_foundry_and_multinode_azure_vlm_cluste
             assert cl["totals"]["nodes_online"] == 3
             assert cl["totals"]["cluster_queued"] == 2
             assert cl["flap"]["cluster_queue"]["queuedByLane"]["AGENT"] == 2
-            assert [m["id"] for m in mods["data"]] == ["gpt-4.1", "gpt-5-mini", vlm_model]
+            assert [m["id"] for m in mods["data"]] == ["gpt-4.1", "gpt-5-mini", vlm_model, h100_model]
 
-            # 2. Pinning X-Vlm-Host: vm-hackathon-h100-2 routes strictly to node 2 (and normalizes Foundry model selection to node's VLM)
-            r_n2 = await client.post(
-                "/api/vlm/v1/chat/completions",
-                headers={**auth_hd, "X-Vlm-Host": "vm-hackathon-h100-2"},
-                json={"model": "gpt-4.1", "messages": [{"role": "user", "content": "hello node2"}]},
-            )
-            assert r_n2.status_code == 200, r_n2.text
-            assert r_n2.json()["choices"][0]["message"]["content"] == f"vm-hackathon-h100-2:{vlm_model}:hello node2"
-            assert r_n2.json()["x_vlm_gate"]["host"] == "vm-hackathon-h100-2"
-            assert len(node2_reqs) == 1 and len(node1_reqs) == 0
-
-            # 3. Auto host with VLM model round-robins across BOTH Azure GPU VMs (and clamps Hermes CLI 65536 max_tokens)
-            seen_hosts: set[str] = set()
-            for idx in range(2):
-                r_rr = await client.post(
+            # 2. Pinning X-Vlm-Host: vm-hackathon-h100-centralus-1 routes strictly to centralus H100 node (normalizing Foundry OR other VLM model to node's resident model)
+            for wrong_model in ("gpt-4.1", vlm_model):
+                r_n2 = await client.post(
                     "/api/vlm/v1/chat/completions",
-                    headers=auth_hd,
-                    json={"model": vlm_model, "max_tokens": 65536, "messages": [{"role": "user", "content": f"rr-{idx}"}]},
+                    headers={**auth_hd, "X-Vlm-Host": "vm-hackathon-h100-centralus-1"},
+                    json={"model": wrong_model, "messages": [{"role": "user", "content": "hello centralus"}]},
                 )
-                assert r_rr.status_code == 200, r_rr.text
-                seen_hosts.add(r_rr.json()["x_vlm_gate"]["host"])
-            assert seen_hosts == {"vm-hackathon-h100-1", "vm-hackathon-h100-2"}
+                assert r_n2.status_code == 200, r_n2.text
+                assert r_n2.json()["choices"][0]["message"]["content"] == f"vm-hackathon-h100-centralus-1:{h100_model}:hello centralus"
+                assert r_n2.json()["x_vlm_gate"]["host"] == "vm-hackathon-h100-centralus-1"
+            assert len(node2_reqs) == 2 and len(node1_reqs) == 0
+
+            # 3. Auto host routes each distinct GPU model to its matching regional GPU node (and clamps Hermes CLI 65536 max_tokens)
+            r_m1 = await client.post(
+                "/api/vlm/v1/chat/completions",
+                headers=auth_hd,
+                json={"model": vlm_model, "max_tokens": 65536, "messages": [{"role": "user", "content": "q-vlm"}]},
+            )
+            assert r_m1.status_code == 200, r_m1.text
+            assert r_m1.json()["x_vlm_gate"]["host"] == "vm-hackathon-h100-1"
+
+            r_m2 = await client.post(
+                "/api/vlm/v1/chat/completions",
+                headers=auth_hd,
+                json={"model": h100_model, "max_tokens": 65536, "messages": [{"role": "user", "content": "q-h100"}]},
+            )
+            assert r_m2.status_code == 200, r_m2.text
+            assert r_m2.json()["x_vlm_gate"]["host"] == "vm-hackathon-h100-centralus-1"
 
             # 4. Pinning X-Vlm-Host: ucc-team2-foundry routes strictly to Azure AI Foundry even if UI dropdown held VLM model
             r_f = await client.post(

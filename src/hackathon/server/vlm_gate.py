@@ -984,7 +984,7 @@ def build_vlm_node_bridge_app(
         transport=foundry_transport,
     )
     last_tps: dict[str, Any] = {"gen_tok_s": 0.0, "samples": 0, "active_model": default_model}
-    cluster_state: dict[str, Any] = {"host_to_url": {}, "model_to_urls": {}, "rr": 0}
+    cluster_state: dict[str, Any] = {"host_to_url": {}, "model_to_urls": {}, "url_models": {}, "rr": 0}
 
     def _auth(req: Request) -> JSONResponse | None:
         ok, code = _verify_bearer(req.headers.get("authorization"), gate_token)
@@ -1323,6 +1323,25 @@ def build_vlm_node_bridge_app(
             }
         )
 
+    async def _refresh_cluster_models() -> list[dict[str, Any]]:
+        seen_ids: set[str] = set()
+        found_items: list[dict[str, Any]] = []
+        new_model_map: dict[str, list[str]] = {}
+        new_url_models: dict[str, set[str]] = {}
+        for base_u, vc_mod in await _cluster_get_all("/api/vlm/v1/models"):
+            for m in vc_mod.get("data") or []:
+                if isinstance(m, dict) and m.get("id") and m["id"] != "auto":
+                    mid = str(m["id"])
+                    new_model_map.setdefault(mid, []).append(base_u)
+                    new_url_models.setdefault(base_u, set()).add(mid)
+                    if mid not in seen_ids:
+                        seen_ids.add(mid)
+                        found_items.append(m)
+        if new_model_map:
+            cluster_state["model_to_urls"] = new_model_map
+            cluster_state["url_models"] = new_url_models
+        return found_items
+
     async def models_ep(req: Request) -> JSONResponse:
         err = _auth(req)
         if err is not None:
@@ -1336,17 +1355,11 @@ def build_vlm_node_bridge_app(
                     {"id": m, "object": "model", "owned_by": "azure-ai-foundry", "context_length": 128000}
                 )
         if has_vlm_cluster:
-            new_model_map: dict[str, list[str]] = {}
-            for base_u, vc_mod in await _cluster_get_all("/api/vlm/v1/models"):
-                for m in vc_mod.get("data") or []:
-                    if isinstance(m, dict) and m.get("id") and m["id"] != "auto":
-                        mid = str(m["id"])
-                        new_model_map.setdefault(mid, []).append(base_u)
-                        if mid not in seen:
-                            seen.add(mid)
-                            items.append(m)
-            if new_model_map:
-                cluster_state["model_to_urls"] = new_model_map
+            for m in await _refresh_cluster_models():
+                mid = str(m["id"])
+                if mid not in seen:
+                    seen.add(mid)
+                    items.append(m)
         if items:
             return JSONResponse({"object": "list", "data": items})
         with suppress(httpx.HTTPError, ValueError, OSError):
@@ -1426,9 +1439,20 @@ def build_vlm_node_bridge_app(
                 for base_u, st_doc in await _cluster_get_all("/api/vlm/status"):
                     _record_host_urls(base_u, st_doc.get("hosts") or [])
                 matched = cluster_state["host_to_url"].get(h_key)
-            targets = [matched] if matched else list(vc_bases)
+            if matched:
+                if len(vc_bases) > 1 and not cluster_state["url_models"]:
+                    await _refresh_cluster_models()
+                req_m = str(raw_body.get("model") or "").strip()
+                node_models = cluster_state["url_models"].get(matched) or set()
+                if req_m and req_m != "auto" and node_models and req_m not in node_models:
+                    raw_body["model"] = "auto"
+                targets = [matched]
+            else:
+                targets = list(vc_bases)
         else:
             req_m = str(raw_body.get("model") or "").strip()
+            if req_m and req_m != "auto" and len(vc_bases) > 1 and not cluster_state["model_to_urls"]:
+                await _refresh_cluster_models()
             pool = cluster_state["model_to_urls"].get(req_m) or vc_bases
             idx = int(cluster_state["rr"]) % len(pool)
             cluster_state["rr"] = int(cluster_state["rr"]) + 1
