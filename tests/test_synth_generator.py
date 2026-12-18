@@ -165,3 +165,39 @@ def test_five_variation_cluster_scenarios_shift_as_specified(tmp_path: Path) -> 
     assert any(ch in dq_ph for ch in "23456789")
     assert "N" not in dq_ph
 
+
+
+def test_profile_pairs_append_switches_and_monthly_mixtures(tmp_path: Path) -> None:
+    from hackathon.synth.generate import build_parser, generate_dataset
+
+    assert "--profile-pairs" in build_parser().format_help()
+    base, extra = tmp_path / "base", tmp_path / "extra"
+    truth = tmp_path / "truth.csv"
+    args = {"customers_n": 3, "months": 12, "end_ym": "2026-11", "seed": 2026}
+    generate_dataset(**args, out_dir=base)
+    generate_dataset(**args, out_dir=extra, profile_pairs=1, truth_out=truth)
+    for path in base.glob("*.csv"):
+        expanded = extra / path.name
+        assert expanded.read_bytes().startswith(path.read_bytes())
+        assert b"segments_h1" not in expanded.read_bytes()
+    rows = pd.read_csv(truth, dtype=str)
+    assert len(rows) == 5
+    switch, mixed = rows.iloc[-2], rows.iloc[-1]
+    assert (switch.segments_h1, switch.segments_h2) == ("FREQUENT_SHOPPERS", "TRAVEL_ORIENTED")
+    assert mixed.segments_h1 == mixed.segments_h2 == "FREQUENT_SHOPPERS|TRAVEL_ORIENTED"
+    bundle = load_dataset(extra)
+    assert bundle.diagnostics.statement_math_ok_rate == 1
+    tx = bundle.transactions
+    for row in (switch, mixed):
+        stmts = bundle.statements.query("account_id == @row.account_id").sort_values("period_end_date_dt")
+        assert len(stmts) == 12
+        for i, sid in enumerate(stmts.statement_id):
+            mcc = set(tx.loc[(tx.statement_id == sid) & (tx.txn_type_code == "1030"), "mcc"])
+            shop = {"5999", "5964", "4899", "4814", "5732", "5651", "5977", "5814"}
+            travel = {"4511", "7011", "4722", "7512", "5944", "5094", "5812", "5813", "7922"}
+            assert bool(mcc & shop) == (row is mixed or i < 6)
+            assert bool(mcc & travel) == (row is mixed or i >= 6)
+    with pytest.raises(ValueError, match="12"):
+        generate_dataset(**{**args, "months": 11}, out_dir=extra, profile_pairs=1)
+    with pytest.raises(ValueError, match="outside"):
+        generate_dataset(**args, out_dir=extra, profile_pairs=1, truth_out=extra / "truth.csv")

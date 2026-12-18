@@ -48,6 +48,18 @@ Alongside the three underlying diagnostic axes (`payment_class`, `spend_persona`
 5. `DECLINING_ACTIVITY`: Meaningful spend or frequency drop versus the customer's own historical baseline (`spend_velocity_ratio`, `freq_velocity_ratio`, `spend_slope_norm`).
 6. `REVOLVER`: Customer does partial or no payments (`revolving_cycle_rate`, `missed_or_late_rate`, `interest_cycle_rate`, `late_fee_cycle_rate`, delinquency flags).
 
+### [MODEL-0-GMM] Experimental account segmentation
+
+The optional CLI account GMM uses the ten behavioral features of the MODEL-0 silhouette space. Fit on a full training portfolio without truth, static fields or score labels. The CLI trains six components with one shared full covariance matrix. This allows correlated features while pooling covariance estimates across groups. Component numbers carry no business labels. Use the existing MODEL-1 robust scaling convention, fitted only on training rows. Subtract training medians and divide by training IQR / 1.349 (normal-consistent dispersion), falling back to population standard deviation for negligible IQR and a unit divisor for constants. Reuse the existing numerical tolerance of 1e-8 and clip standardized coordinates to ±3.5 to bound outlier leverage. Legacy JSON without configuration fields uses six diagonal components and the saved mean and standard deviation without clipping. Three seeded initializations follow the existing persona fit budget. Use sklearn's numerical defaults. Reject fewer than six distinct observations or a nonconverged fit.
+
+Save feature order, scaling mode, component count, covariance type, scaler, mixture parameters, training size, seed and training BIC as JSON. Apply with frozen parameters to another portfolio snapshot. Ranks and relative spend still depend on the input portfolio. Output one-based component IDs and six posterior probabilities. Silhouette uses standardized Euclidean coordinates and the existing 5,000-account sampling budget (seed 0 for repeatable diagnostics), null if undefined. The overview shows full-portfolio means for occupied groups. Existing business labels, persona fitting and live operations stay separate.
+
+### [MODEL-0-MIGRATION] Mixed spending profiles and changes
+
+Both account GMM CLI modes also compute an independent account-level screen for the latest 12 consecutive statement months. Within each statement, count aligned organic purchases less reversals per category, floored at zero. Use specific MCC groups to limit overlap from restaurants and general retail. Shopping covers e-commerce (40), Travel covers travel and car rental (50/51), Everyday covers groceries (10). Presence in two or more cycles is the minimum definition of recurrence. Each six-cycle half may have several labels. Missing history or no recurring category in either half means insufficient evidence.
+
+For each cycle, normalize these counts to shares, with an all-zero vector for no matching purchases. Compare squared Euclidean distance between half means against all 924 balanced splits, evaluating one of each complementary pair. Include ties. Flag only a changed label set with permutation p ≤ 0.05. The 5% per-account screening level is an operational false-alarm budget under exchangeable cycles, without portfolio-wide correction. Seasonality may violate exchangeability. This exploratory indicator does not trigger live actions. Store profiles_h1, profiles_h2, profile_change and migration_p in classifications.csv. The full-portfolio overview and sampled account rows show these signals separately from annual clusters.
+
 ## [MODEL-1] Three-Axis Customer Classification Taxonomy
 
 Every account is classified along three orthogonal behavioral axes (plus soft probabilities, confidence, outlier flag, and top-3 feature explanations):
@@ -83,6 +95,8 @@ Every account is classified along three orthogonal behavioral axes (plus soft pr
 
 - `src/hackathon/synth/generate.py` uses **Python 3 standard library only**.
 - CLI flags: `--customers` (default `500`), `--months` (default `12`), `--end` (default `2026-11`), `--seed` (default `2026`), `--out` (folder), `--sample N` (optional N-row sample per table in `<out>/sample/`), `--scenario` (default `baseline`), `--truth-out PATH` (optional isolated CSV path strictly outside `--out`).
+- Optional `--profile-pairs N` appends N switchers and N mixed accounts after all original accounts, preserving their rows. Requires a 12-cycle baseline without fraud injection. Rotate through all ordered pairs of e-commerce, travel and everyday profiles. Hold payment and trajectory at TRANSACTOR and STABLE to isolate spend changes. Switchers change at cycle 7. Mixed accounts alternate transaction sources within every cycle, retaining the first profile's frequency range. Reserve one retail draw per active source each cycle so neither source disappears into TWINT. Source counts do not imply equal spend or equal GMM probabilities.
+- Only with positive N, isolated truth adds `segments_h1` and `segments_h2` for the extra accounts (pipe-separated for simultaneous profiles). Leave annual spend persona and segment empty for these accounts. No temporal labels enter the seven input tables.
 - **5 Variation-Cluster Scenarios:**
   1. `baseline` — Swiss portfolio baseline matching [DATA-1]/[DATA-2].
   2. `recession-stress` — 2× revolver & delinquency prevalence, lower discretionary spend.

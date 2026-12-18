@@ -2736,6 +2736,9 @@ def _serialize_dataset(
             "ph": lm.get("ph", ""),
             "seg6": str(row["customer_segment"]),
             "seg6_c": round(float(row["segment_conf"]), 3),
+            "profiles_h1": row.get("profiles_h1", ""),
+            "profiles_h2": row.get("profiles_h2", ""),
+            "profile_change": row.get("profile_change", ""),
             "sec6": str(row["secondary_segments"]),
             "rule_seg": acct_rule_seg_map.get(aid_s, "OTHERS"),
             "rule_metrics": rule_metrics_by_aid.get(aid_s, {}),
@@ -2834,9 +2837,58 @@ def render_dashboard_html(
         .replace("<!--", "<\\!--")
     )
     safe_title = html_lib.escape(title)
+    gmm_panel = ""
+    if len(datasets) == 1:
+        _, result = next(iter(datasets.values()))
+        if "gmm_cluster" in result.predictions:
+            groups = result.feature_matrix.groupby(result.predictions["gmm_cluster"])
+            profiles = groups[["revolving_cycle_rate", "mcc_retail_ecom_share",
+                               "mcc_dining_grocery_share", "mcc_travel_only_share",
+                               "fx_txn_share"]].mean()
+            profiles.columns = ["Revolving cycles", "Retail & online", "Everyday", "Travel", "FX"]
+            profiles = profiles.map(lambda x: f"{x:.1%}")
+            profiles.insert(0, "Accounts", groups.size())
+            profiles.index.name = "Cluster"
+            gmm_panel = (
+                '<section class="card"><div class="card-head"><div>'
+                '<h2>Account segmentation · GMM</h2>'
+                '<div class="hint">Gaussian mixture · Full portfolio, all periods. '
+                'Mean shares by cluster. Cluster numbers are independent of the business '
+                'segments below. Account probabilities are in classifications.csv.</div>'
+                '</div></div><div class="table-scroll">'
+                + profiles.reset_index().to_html(index=False, border=0)
+                + '</div></section>'
+            )
+
+            if "profile_change" in result.predictions:
+                rows = result.predictions
+                changed = rows["profile_change"].eq("Changed")
+                missing = rows["profile_change"].eq("Insufficient data")
+                mixed = rows["profiles_h2"].str.contains(" + ", regex=False)
+                paths = rows.loc[changed].groupby(["profiles_h1", "profiles_h2"]).size()
+                table = paths.sort_values(ascending=False).rename("Accounts").reset_index()
+                table.columns = ["Statements 1–6", "Statements 7–12", "Accounts"]
+                details = (
+                    '<details><summary>View confirmed transitions</summary><div class="table-scroll">'
+                    + table.to_html(index=False, border=0)
+                    + '</div></details>'
+                    if not table.empty else ""
+                )
+                gmm_panel += (
+                    '<section class="card"><h2>Mixed profiles and migration</h2>'
+                    '<p class="hint">Latest 12 statements · Shopping (e-commerce), travel and '
+                    'everyday purchases (groceries). A profile requires purchases in at least '
+                    'two cycles per half. Changes require a different profile set and a '
+                    'permutation test at the 5% level. These signals are separate from GMM clusters.</p>'
+                    f'<p><strong>{mixed.sum():,}</strong> mixed in the second half · '
+                    f'<strong>{changed.sum():,}</strong> changed profiles · '
+                    f'<strong>{missing.sum():,}</strong> insufficient data</p>'
+                    + details + '</section>'
+                )
 
     return (
         _HTML_TEMPLATE.replace("__TITLE__", safe_title)
+        .replace("__GMM_PANEL__", gmm_panel)
         .replace("__PAYLOAD_JSON__", json_blob)
         .replace("__LIVE_CSS__", render_live_css())
         .replace("__LIVE_TAB_BTN__", render_live_tab_button())
@@ -3718,6 +3770,7 @@ __LIVE_CSS__
   <div class="tab-panel active" id="panel-overview">
     <section class="hero-card" id="heroTakeaway"></section>
 
+    __GMM_PANEL__
     <section class="kpi-grid" id="kpiGrid"></section>
 
     <section class="card" id="customerSegmentsCard">
@@ -6933,7 +6986,9 @@ function renderExplorer() {
           ${a.cid ? `<div class="cust-cell-sub"><button type="button" class="drill-link" data-open-cid="${esc(a.cid)}" data-open-aid="${esc(a.id)}">${esc(a.cname || a.cid)}</button></div>` : ""}
         </td>
         <td><div class="struct-tags">${hierPills}${multiAcctPill}</div></td>
-        <td>${badge(a.seg6, a.seg6_c)}${secHtml}</td>
+        <td>${badge(a.seg6, a.seg6_c)}${secHtml}
+          ${a.profile_change ? `<div class="cust-cell-sub">H1: ${esc(a.profiles_h1 || "—")}<br>H2: ${esc(a.profiles_h2 || "—")}<br>${esc(a.profile_change)}</div>` : ""}
+        </td>
         <td>${badge(a.pay, a.pay_c)}</td>
         <td>${badge(a.sp, a.sp_c)}</td>
         <td>${badge(a.tr, a.tr_c)}</td>

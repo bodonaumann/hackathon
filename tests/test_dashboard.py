@@ -9,7 +9,7 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from hackathon.cli import _render_markdown_table
+from hackathon.cli import _render_markdown_table, build_parser
 from hackathon.cli import main as cli_main
 from hackathon.contract import load_dataset
 from hackathon.model import CustomerClassifier
@@ -1897,3 +1897,78 @@ for (const chartId of ["segChannelPieChart", "ruleChannelPieChart"]) {{
 
 
 
+
+
+def test_account_gmm_train_and_reuse(tmp_path: Path) -> None:
+    import numpy as np
+
+    data = tmp_path / "train"
+    generate_dataset(customers_n=80, months=12, end_ym="2026-11", seed=19, out_dir=data)
+    train = tmp_path / "fit"
+    args = ["--in", str(data), "--out", str(train)]
+    assert "--train-gmm" in build_parser().format_help()
+    assert cli_main([*args, "--train-gmm"]) == 0
+    model = train / "account_gmm.json"
+    assert "Account segmentation · GMM" in (train / "dashboard.html").read_text()
+    assert "Mixed profiles and migration" in (train / "dashboard.html").read_text()
+    assert "segment_code" not in model.read_text()
+    config = json.loads(model.read_text())
+    assert config["covariance_type"] == "tied"
+    assert config["robust"] is True
+    pred = pd.read_csv(train / "classifications.csv")
+    probs = pred[[f"gmm_p{i}" for i in range(1, 7)]].to_numpy()
+    np.testing.assert_allclose(probs.sum(axis=1), 1)
+    np.testing.assert_array_equal(pred.gmm_cluster, probs.argmax(axis=1) + 1)
+    reuse = tmp_path / "reuse"
+    assert cli_main(["--in", str(data), "--out", str(reuse), "--apply-gmm", str(model),
+                     "--seed", "99", "--no-dashboard"]) == 0
+    again = pd.read_csv(reuse / "classifications.csv")
+    pd.testing.assert_frame_equal(pred.filter(regex="^gmm_"), again.filter(regex="^gmm_"))
+    assert not (reuse / "account_gmm.json").exists()
+    pd.testing.assert_frame_equal(pred[["profiles_h1", "profiles_h2", "profile_change"]],
+                                  again[["profiles_h1", "profiles_h2", "profile_change"]])
+
+
+def test_profile_migration_uses_recurring_categories_and_aligned_cycles(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    from hackathon.model import account_gmm
+
+    data = tmp_path / "portfolio"
+    generate_dataset(customers_n=2, months=12, end_ym="2026-11", seed=19, out_dir=data)
+    bundle = load_dataset(data)
+    assert hasattr(account_gmm, "profile_migration")
+    stmts = bundle.statements.sort_values("period_end_date_dt")
+    first, second = bundle.accounts.account_id
+    rows = []
+    for account in (first, second):
+        for i, sid in enumerate(stmts.loc[stmts.account_id == account, "statement_id"]):
+            codes = ["5999", "4511"] if account == second else ["5999" if i < 6 else "4511"]
+            for code in codes:
+                rows.append((account, sid, code, "organic_spend"))
+            if i in (0, 1):
+                rows.append((account, sid, "5411", "organic_spend"))
+            if i == 1:
+                rows.append((account, sid, "5411", "spend_reversal"))
+    tx = pd.DataFrame(rows, columns=["account_id", "statement_id", "mcc_clean", "txn_role"])
+    sample = replace(bundle, transactions=tx, statements=stmts.iloc[::-1])
+    result = account_gmm.profile_migration(sample)
+    assert result.loc[first, "profiles_h1"] == "Shopping"
+    assert result.loc[first, "profiles_h2"] == "Travel"
+    assert result.loc[first, "profile_change"] == "Changed"
+    assert result.loc[first, "migration_p"] == pytest.approx(2 / 924)
+    assert result.loc[second, "profiles_h1"] == "Shopping + Travel"
+    assert result.loc[second, "profiles_h2"] == "Shopping + Travel"
+    assert result.loc[second, "profile_change"] == "No confirmed change"
+    assert result.loc[second, "migration_p"] == 1
+    # A missing month cannot be bridged by an earlier, nonconsecutive statement.
+    gap = stmts.copy()
+    gap.loc[gap.index[:2], "period_end_date_dt"] -= pd.DateOffset(months=1)
+    for partial in (
+        replace(sample, statements=gap),
+        replace(sample, statements=stmts.iloc[2:]),
+        replace(sample, transactions=tx.iloc[:0]),
+    ):
+        missing = account_gmm.profile_migration(partial)
+        assert missing.profile_change.eq("Insufficient data").all()
+        assert missing.migration_p.isna().all()
