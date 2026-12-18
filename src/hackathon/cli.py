@@ -13,9 +13,11 @@ from pathlib import Path
 import pandas as pd
 
 from hackathon.contract import DataContractError, load_dataset
+from hackathon.contract.loader import resolve_wallet_ids
 from hackathon.model import CustomerClassifier
 from hackathon.model.account_gmm import fit_gmm, predict_gmm, profile_migration
 from hackathon.report import render_dashboard_html
+from hackathon.store.protocol import CARD_USED_LABEL, TOKEN_USED_LABEL
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -188,6 +190,23 @@ def main(argv: list[str] | None = None) -> int:
                 .set_index("account_id")["customer_id"]
             )
             cls_df.insert(1, "customer_id", cls_df["account_id"].map(cid_map).fillna(""))
+        tok_aids: set[str] = set()
+        if not bundle.transactions.empty and "account_id" in bundle.transactions.columns:
+            tx_df = bundle.transactions
+            org_tx = (
+                tx_df[tx_df["txn_role"].astype(str) == "organic_spend"]
+                if "txn_role" in tx_df.columns
+                else tx_df
+            )
+            if not org_tx.empty:
+                wids = resolve_wallet_ids(org_tx)
+                tok_aids = set(
+                    org_tx.loc[wids != "", "account_id"].astype(str).str.strip()
+                ) - {""}
+        cls_df["Token_used"] = cls_df["account_id"].astype(str).str.strip().isin(tok_aids)
+        cls_df["token_status"] = cls_df["Token_used"].map(
+            lambda used: TOKEN_USED_LABEL if used else CARD_USED_LABEL
+        )
         cls_df.to_csv(stage / "classifications.csv", index=False)
         result.segment_profiles.to_csv(stage / "segment_profiles.csv", index=False)
         (stage / "diagnostics.json").write_text(

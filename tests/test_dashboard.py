@@ -39,10 +39,18 @@ def test_render_dashboard_html_embeds_profiles_pca_weights_and_accounts(tmp_path
     assert "--brand-red: #E60000;" in html
     assert "--control-height: 32px;" in html
     assert "min-height: var(--control-height);" in html
-    assert "Swiss Card Behavioral" in html
+    assert "<title>Segment X Behavioral &amp; Payment Intelligence</title>" in html
+    assert "<h1>Segment X Behavioral &amp; Payment Intelligence</h1>" in html
+    assert "Sign In — Segment X Intelligence" in html
+    assert "Swiss Card Behavioral" not in html
+    assert "Swiss Card Intelligence" not in html
     assert "pcaCanvas" in html
     assert "pca_poles" in html
-    assert "alluvialBox" in html
+    assert "alluvialBox" not in html
+    assert "alluvialModeToggle" not in html
+    assert "kpiMismatch" not in html
+    assert "Contract vs Real Payment Behavior" not in html
+    assert 'id="fFp"' in html
     assert "shiftStripBox" in html
     assert "exportCsvBtn" in html
     assert "feature_weights" in html
@@ -183,7 +191,7 @@ def test_dashboard_security_escapes_html_comment_and_csv_formula_injection(tmp_p
     assert r'/[",\r\n]/' in html
 
     # XSS escaping in SVG titles and droppedBox
-    assert "<title>${esc(c)} contract" in html
+    assert "<title>${esc(r.category)}:" in html
     assert "<title>${esc(w.scenario)}" in html
     assert "<code>${esc(x)} (${esc(reasons[x]" in html
 
@@ -1000,6 +1008,7 @@ def test_issue21_rule_based_priority_boundaries() -> None:
     assert list(getattr(dash_mod, "RULE_SEGMENTS", ())) == [
         "HIGH_VALUE_HIGH_ENGAGEMENT",
         "TRAVEL_ORIENTED",
+        "REVOLVER",
         "FREQUENT_SHOPPERS",
         "DECLINING_ACTIVITY",
         "OTHERS",
@@ -1118,8 +1127,19 @@ def test_issue21_rule_based_dashboard_views_all_five_segments_and_6m_synth(tmp_p
     ).strftime("%Y-%m-%d")
     ref_dt = pd.Timestamp(ref_date_str)
 
-    target_aids = [accts_df.loc[i, "account_id"] for i in range(5)]
-    target_cids = [accts_df.loc[i, "customer_id"] for i in range(5)]
+    target_aids = [accts_df.loc[i, "account_id"] for i in range(6)]
+    target_cids = [accts_df.loc[i, "customer_id"] for i in range(6)]
+    # Pin deterministic payment_history across all accounts linked to target customers 0..5
+    accts_p = ds_dir / "accounts.csv"
+    cards_df = pd.read_csv(ds_dir / "cards.csv", dtype=str, keep_default_na=False)
+    for idx_c, cid_t in enumerate(target_cids):
+        linked_mask = (accts_df["customer_id"] == cid_t) | accts_df["account_id"].isin(
+            cards_df.loc[cards_df["customer_id"] == cid_t, "account_id"]
+        )
+        accts_df.loc[linked_mask, "payment_history"] = (
+            "MBBBBB1BBBBBZZZZZZZZZZZZ" if idx_c == 5 else "BBBBBBBBBBBBZZZZZZZZZZZZ"
+        )
+    accts_df.to_csv(accts_p, index=False)
     template_row = txns_df[txns_df["debit_credit_code"] == "DEBT"].iloc[0].copy()
     txns_df = txns_df[~txns_df["account_id"].isin(target_aids)].copy()
 
@@ -1162,6 +1182,9 @@ def test_issue21_rule_based_dashboard_views_all_five_segments_and_6m_synth(tmp_p
     _add_txn(target_aids[4], 140, 200.0, "5411")
     _add_txn(target_aids[4], 45, 150.0, "5411")
     _add_txn(target_aids[4], 20, 150.0, "5411")
+    # Account 5 -> REVOLVER (M / 1..9 in payment_history, <1000 CHF so not HV, <50% travel)
+    _add_txn(target_aids[5], 15, 220.0, "5411")
+    _add_txn(target_aids[5], 40, 180.0, "5311")
 
     txns_df = pd.concat([txns_df, pd.DataFrame(crafted_rows)], ignore_index=True)
     txns_df.to_csv(txns_p, index=False)
@@ -1172,10 +1195,11 @@ def test_issue21_rule_based_dashboard_views_all_five_segments_and_6m_synth(tmp_p
     payload = _extract_embedded_data(html)
     ds = payload["datasets"]["Synth · Last 6 Months"]
 
-    # AC 1: 5 rule-based segments in exact priority order; every customer in exactly 1 primary segment
+    # AC 1: 6 rule-based segments in exact Issue #27 priority order; every customer in exactly 1 primary segment
     expected_order = [
         "HIGH_VALUE_HIGH_ENGAGEMENT",
         "TRAVEL_ORIENTED",
+        "REVOLVER",
         "FREQUENT_SHOPPERS",
         "DECLINING_ACTIVITY",
         "OTHERS",
@@ -1184,6 +1208,7 @@ def test_issue21_rule_based_dashboard_views_all_five_segments_and_6m_synth(tmp_p
     assert set(payload["ruleFocusSegments"]) == {
         "HIGH_VALUE_HIGH_ENGAGEMENT",
         "TRAVEL_ORIENTED",
+        "REVOLVER",
         "FREQUENT_SHOPPERS",
         "DECLINING_ACTIVITY",
     }
@@ -1194,13 +1219,14 @@ def test_issue21_rule_based_dashboard_views_all_five_segments_and_6m_synth(tmp_p
     assert total_rule_custs == ds["portfolio"]["segmented_customers"] == len(bundle.customers)
     assert sum(int(d["account_count"]) for d in rule_details.values()) == len(bundle.accounts)
 
-    # Verify crafted customers 0..4 landed in their exact expected rule segments
+    # Verify crafted customers 0..5 landed in their exact expected rule segments
     cust_by_id = {c["cid"]: c for c in ds["customers"]}
     assert cust_by_id[target_cids[0]]["rule_seg"] == "HIGH_VALUE_HIGH_ENGAGEMENT"
     assert cust_by_id[target_cids[1]]["rule_seg"] == "TRAVEL_ORIENTED"
     assert cust_by_id[target_cids[2]]["rule_seg"] == "FREQUENT_SHOPPERS"
     assert cust_by_id[target_cids[3]]["rule_seg"] == "DECLINING_ACTIVITY"
     assert cust_by_id[target_cids[4]]["rule_seg"] == "OTHERS"
+    assert cust_by_id[target_cids[5]]["rule_seg"] == "REVOLVER"
 
     # Sampling cap invariance for rule-based customer counts
     ds_sampled = _extract_embedded_data(
@@ -1621,12 +1647,18 @@ if (hero1.toLowerCase().includes("multi-structure") || hero1.toLowerCase().inclu
   throw new Error("Multi-structure breakdown leaked into Overview hero: " + hero1);
 }}
 const liCountNoRef = (hero1.match(/<li\\b/g) || []).length;
-if (liCountNoRef !== 4) throw new Error("Expected 4 key-fact bullets without Compare vs, got " + liCountNoRef);
+if (liCountNoRef !== 3) throw new Error("Expected 3 key-fact bullets without Compare vs, got " + liCountNoRef);
+if (hero1.toLowerCase().includes("contract vs")) {{
+  throw new Error("Contract vs Behavior leaked into Overview hero: " + hero1);
+}}
 
-// KPI Grid on Overview must be customer-only (no Multi-Structures breakdown)
+// KPI Grid on Overview must be customer-only (no Multi-Structures breakdown, no Contract vs Behavior filter)
 const kpiHtml = elements["kpiGrid"].innerHTML;
 if (kpiHtml.toLowerCase().includes("multi-structure") || kpiHtml.includes(" multi<")) {{
   throw new Error("Multi-structure breakdown leaked into Overview KPIs: " + kpiHtml);
+}}
+if (kpiHtml.toLowerCase().includes("contract vs")) {{
+  throw new Error("Contract vs Behavior filter leaked into Overview KPIs: " + kpiHtml);
 }}
 if (!kpiHtml.toLowerCase().includes("churn")) {{
   throw new Error("Churn risk missing from Overview KPIs: " + kpiHtml);
@@ -1642,12 +1674,6 @@ if (!segHtml.includes("CHF") || (!segHtml.includes("÷") && !segHtml.includes("/
   throw new Error("Missing CHF revenue per customer explanation in seg6Grid");
 }}
 
-// Alluvial on Overview must have zero 'accts' / 'accounts' label mismatch
-const alluvHtml = elements["alluvialBox"].innerHTML + elements["alluvialKpis"].innerHTML;
-if (alluvHtml.includes(" accts") || alluvHtml.includes("these accounts")) {{
-  throw new Error("Contract vs Behavior still has customer/account label mismatch: " + alluvHtml);
-}}
-
 // 2. Switching overviewSegMode to 'rules' updates heroTakeaway segment bullet
 overviewSegMode = "rules";
 renderHeroAndKPIs(DATA.datasets[currentDs]);
@@ -1656,12 +1682,12 @@ if (!heroRules.includes("Rule-Based")) {{
   throw new Error("Expected heroTakeaway segment bullet to reflect Rule-Based mode: " + heroRules);
 }}
 
-// 3. Enabling Compare vs reference dataset adds the 5th conditional comparison bullet
+// 3. Enabling Compare vs reference dataset adds the 4th conditional comparison bullet
 refDs = "Recession 6M";
 renderHeroAndKPIs(DATA.datasets[currentDs]);
 const heroCmp = elements["heroTakeaway"].innerHTML;
 const liCountWithRef = (heroCmp.match(/<li\\b/g) || []).length;
-if (liCountWithRef !== 5) throw new Error("Expected 5 key-fact bullets with Compare vs active, got " + liCountWithRef);
+if (liCountWithRef !== 4) throw new Error("Expected 4 key-fact bullets with Compare vs active, got " + liCountWithRef);
 if (!heroCmp.includes("Recession 6M")) throw new Error("Expected refDs name in comparison bullet");
 """
         harness_p = tmp_path / "issues_23_25_dom.js"
@@ -1891,6 +1917,541 @@ for (const chartId of ["segChannelPieChart", "ruleChannelPieChart"]) {{
             [node_bin, str(harness_p)], capture_output=True, text=True, check=False
         )
         assert proc.returncode == 0, f"Issue #26 JS DOM verification failed:\n{proc.stderr}"
+
+
+def test_issue27_revolver_rule_boundaries_and_priority_waterfall() -> None:
+    """Pin Issue #27 24-byte payment_history Revolver flags (M, 1..9 vs Z, B, N) and 6-tier priority waterfall."""
+    from hackathon.report import dashboard as dash_mod
+
+    is_rev_fn = getattr(dash_mod, "is_revolver_payment_history", None)
+    assert callable(is_rev_fn), "is_revolver_payment_history must be defined in hackathon.report.dashboard"
+    eval_fn = dash_mod.evaluate_rule_segment
+
+    assert list(dash_mod.RULE_SEGMENTS) == [
+        "HIGH_VALUE_HIGH_ENGAGEMENT",
+        "TRAVEL_ORIENTED",
+        "REVOLVER",
+        "FREQUENT_SHOPPERS",
+        "DECLINING_ACTIVITY",
+        "OTHERS",
+    ]
+    assert list(dash_mod.RULE_FOCUS_SEGMENTS) == [
+        "HIGH_VALUE_HIGH_ENGAGEMENT",
+        "TRAVEL_ORIENTED",
+        "REVOLVER",
+        "FREQUENT_SHOPPERS",
+        "DECLINING_ACTIVITY",
+    ]
+
+    # 1. Exact 24-byte payment_history token semantics: Z, B, N -> False; M and 1..9 -> True
+    for clean_ph in (
+        None,
+        "",
+        "   ",
+        "Z" * 24,
+        "B" * 24,
+        "N" * 24,
+        "BZNBBZZNNBBZ" * 2,
+        "000000ZZZZZZZZZZZZZZZZZZ",
+        "Z" * 24 + "M",  # byte 25 outside 24-month field must be ignored
+        "B" * 24 + "9",
+    ):
+        assert is_rev_fn(clean_ph) is False, f"Expected non-revolver for {clean_ph!r}"
+
+    # M flag at byte 1 (last statement month), middle byte, and byte 24 (oldest of 24 months)
+    assert is_rev_fn("M" + "Z" * 23) is True
+    assert is_rev_fn("b" * 11 + "m" + "z" * 12) is True  # case-insensitive
+    assert is_rev_fn("B" * 23 + "M") is True
+
+    # Every delinquency level 1..9 triggers Revolver anywhere in bytes 1..24
+    for digit in "123456789":
+        assert is_rev_fn(digit + "B" * 23) is True, f"Digit {digit} at byte 1 must match Revolver"
+        assert is_rev_fn("Z" * 23 + digit) is True, f"Digit {digit} at byte 24 must match Revolver"
+
+    # 2. Priority 1 (High-Value / High-Engagement) overrides Travel-Oriented AND Revolver
+    assert (
+        eval_fn(
+            total_spend_12m=1200.0,
+            txn_count_6m=8,
+            days_since_last_txn=10.0,
+            travel_spend_share=0.75,
+            spend_trend=-0.5,
+            payment_history="9M1BBBBBBBBBZZZZZZZZZZZZ",
+        )
+        == "HIGH_VALUE_HIGH_ENGAGEMENT"
+    )
+
+    # 3. Priority 2 (Travel-Oriented) overrides Revolver, Frequent Shoppers, and Declining Activity
+    assert (
+        eval_fn(
+            total_spend_12m=800.0,
+            txn_count_6m=7,
+            days_since_last_txn=12.0,
+            travel_spend_share=0.5,
+            spend_trend=-0.45,
+            payment_history="M2BBBBBBBBBBZZZZZZZZZZZZ",
+        )
+        == "TRAVEL_ORIENTED"
+    )
+
+    # 4. Priority 3 (Revolver) overrides Frequent Shoppers AND Declining Activity
+    assert (
+        eval_fn(
+            total_spend_12m=650.0,
+            txn_count_6m=9,
+            days_since_last_txn=8.0,
+            travel_spend_share=0.2,
+            spend_trend=-0.6,
+            payment_history="BBBBBM" + "Z" * 18,
+        )
+        == "REVOLVER"
+    )
+    assert (
+        eval_fn(
+            total_spend_12m=0.0,
+            txn_count_6m=0,
+            days_since_last_txn=180.0,
+            travel_spend_share=0.0,
+            spend_trend=-0.9,
+            payment_history="ZZZZZZZZZZZ1ZZZZZZZZZZZZ",
+        )
+        == "REVOLVER"
+    )
+    assert (
+        eval_fn(
+            total_spend_12m=500.0,
+            txn_count_6m=8,
+            days_since_last_txn=15.0,
+            travel_spend_share=0.1,
+            spend_trend=0.0,
+            is_revolver=True,
+        )
+        == "REVOLVER"
+    )
+
+    # 5. Clean Z/B/N payment_history falls through to Frequent Shoppers -> Declining Activity -> Others
+    assert (
+        eval_fn(
+            total_spend_12m=650.0,
+            txn_count_6m=9,
+            days_since_last_txn=8.0,
+            travel_spend_share=0.2,
+            spend_trend=-0.6,
+            payment_history="BBBNBZ" + "Z" * 18,
+        )
+        == "FREQUENT_SHOPPERS"
+    )
+    assert (
+        eval_fn(
+            total_spend_12m=400.0,
+            txn_count_6m=2,
+            days_since_last_txn=120.0,
+            travel_spend_share=0.0,
+            spend_trend=-0.4,
+            payment_history="BBNNZZ" + "Z" * 18,
+        )
+        == "DECLINING_ACTIVITY"
+    )
+    assert (
+        eval_fn(
+            total_spend_12m=400.0,
+            txn_count_6m=3,
+            days_since_last_txn=25.0,
+            travel_spend_share=0.1,
+            spend_trend=0.05,
+            payment_history="BBNNZZ" + "Z" * 18,
+        )
+        == "OTHERS"
+    )
+
+
+def test_issue27_revolver_multi_account_pool_and_dashboard_dom(tmp_path: Path) -> None:
+    """Pin multi-account Revolver aggregation and Rule-Based (6) dashboard UI rendering."""
+    import shutil
+    import subprocess
+
+    ds_dir = tmp_path / "issue27_multi"
+    generate_dataset(customers_n=40, months=6, end_ym="2026-11", seed=2027, out_dir=ds_dir)
+
+    accts_p = ds_dir / "accounts.csv"
+    cards_p = ds_dir / "cards.csv"
+    txns_p = ds_dir / "cleared_transactions.csv"
+    accts_df = pd.read_csv(accts_p, dtype=str, keep_default_na=False)
+    cards_df = pd.read_csv(cards_p, dtype=str, keep_default_na=False)
+    txns_df = pd.read_csv(txns_p, dtype=str, keep_default_na=False)
+    stmts_df = pd.read_csv(ds_dir / "account_statements.csv", dtype=str, keep_default_na=False)
+
+    ref_dt = max(
+        pd.to_datetime(txns_df["txn_date"], format="mixed", dayfirst=True).max(),
+        pd.to_datetime(stmts_df["period_end_date"], format="mixed", dayfirst=True).max(),
+    )
+
+    # Customer A owns two accounts: primary clean ('BBBB...'), secondary has single delinquency byte '3' at month 14
+    cid_multi = accts_df.loc[0, "customer_id"]
+    aid_primary = accts_df.loc[0, "account_id"]
+    aid_second = accts_df.loc[1, "account_id"]
+    accts_df.loc[1, "customer_id"] = cid_multi
+    cards_df.loc[cards_df["account_id"] == aid_second, "customer_id"] = cid_multi
+
+    all_multi_mask = (accts_df["customer_id"] == cid_multi) | accts_df["account_id"].isin(
+        cards_df.loc[cards_df["customer_id"] == cid_multi, "account_id"]
+    )
+    accts_df.loc[all_multi_mask, "payment_history"] = "BBBBBBBBBBBBZZZZZZZZZZZZ"
+    accts_df.loc[accts_df["account_id"] == aid_second, "payment_history"] = "ZZZZZZZZZZZZZ3ZZZZZZZZZZ"
+
+    # Keep Customer A spend < 1000 CHF & non-travel, while matching Frequent Shoppers (>=6 txns) so Revolver must beat it
+    multi_aids = set(accts_df.loc[all_multi_mask, "account_id"])
+    template_row = txns_df[txns_df["debit_credit_code"] == "DEBT"].iloc[0].copy()
+    txns_df = txns_df[~txns_df["account_id"].isin(multi_aids)].copy()
+    extra_txns: list[pd.Series] = []
+    for idx_t in range(7):
+        r = template_row.copy()
+        d_str = (ref_dt - pd.Timedelta(days=6 + idx_t * 5)).strftime("%Y-%m-%d")
+        r["transaction_id"] = f"202799{idx_t:010d}"
+        r["account_id"] = aid_primary
+        r["txn_type_code"] = "1030"
+        r["debit_credit_code"] = "DEBT"
+        r["txn_date"] = d_str
+        r["posting_date"] = d_str
+        r["txn_amount"] = "75.00"
+        r["posting_amount"] = "75.00"
+        r["txn_currency"] = "CHF"
+        r["posting_currency"] = "CHF"
+        r["merchant_country"] = "CHE"
+        r["mcc"] = "5411"
+        extra_txns.append(r)
+    txns_df = pd.concat([txns_df, pd.DataFrame(extra_txns)], ignore_index=True)
+
+    accts_df.to_csv(accts_p, index=False)
+    cards_df.to_csv(cards_p, index=False)
+    txns_df.to_csv(txns_p, index=False)
+
+    bundle = load_dataset(ds_dir)
+    result = CustomerClassifier(seed=2027).fit_predict(bundle)
+    html = render_dashboard_html(datasets={"Issue27DS": (bundle, result)})
+    payload = _extract_embedded_data(html)
+    ds = payload["datasets"]["Issue27DS"]
+
+    cust_by_id = {c["cid"]: c for c in ds["customers"]}
+    assert cust_by_id[cid_multi]["rule_seg"] == "REVOLVER"
+    rev_detail = ds["rule_segment_details"]["REVOLVER"]
+    assert rev_detail["priority_rank"] == 3
+    assert rev_detail["customer_count"] >= 1
+    assert "payment_history" in payload["ruleFormulas"]["REVOLVER"]
+
+    assert "Rule-Based (6)" in html
+    assert "Focus 5 Segments" in html
+    assert "All 6 Segments" in html
+    assert "Rule-Based (5)" not in html
+    assert "All 5 Segments" not in html
+
+    node_bin = shutil.which("node")
+    if node_bin is not None:
+        m = re.search(r"<script>(.*)</script>", html, flags=re.DOTALL)
+        assert m is not None
+        js_harness = f"""
+const elements = {{}};
+function makeEl(id) {{
+  return {{
+    id,
+    innerHTML: "",
+    textContent: "",
+    value: "",
+    checked: false,
+    hidden: false,
+    style: {{}},
+    dataset: {{}},
+    classList: {{ toggle() {{}}, add() {{}}, remove() {{}}, contains() {{ return false; }} }},
+    setAttribute() {{}},
+    getAttribute() {{ return null; }},
+    appendChild() {{}},
+    insertBefore() {{}},
+    addEventListener() {{}},
+    removeEventListener() {{}},
+    getBoundingClientRect() {{ return {{ width: 640, height: 420, left: 0, top: 0 }}; }},
+    getContext() {{ return new Proxy({{}}, {{ get: () => () => ({{ width: 24 }}) }}); }},
+    scrollIntoView() {{}},
+    querySelector() {{ return null; }},
+    querySelectorAll() {{ return []; }},
+  }};
+}}
+global.window = {{
+  addEventListener() {{}},
+  location: {{ protocol: "file:", hash: "", search: "", pathname: "/dashboard.html" }},
+  history: {{ pushState() {{}}, replaceState() {{}} }},
+}};
+global.location = global.window.location;
+global.history = global.window.history;
+global.devicePixelRatio = 1;
+global.requestAnimationFrame = () => {{}};
+global.document = {{
+  hidden: false,
+  documentElement: {{ getAttribute() {{ return "dark"; }}, setAttribute() {{}} }},
+  getElementById(id) {{
+    if (!elements[id]) elements[id] = makeEl(id);
+    return elements[id];
+  }},
+  querySelector() {{ return makeEl("qs"); }},
+  querySelectorAll() {{ return []; }},
+  createElement(tag) {{ return makeEl(tag); }},
+  addEventListener() {{}},
+}};
+{m.group(1)}
+
+overviewSegMode = "rules";
+renderHeroAndKPIs(DATA.datasets[currentDs]);
+const heroRules = elements["heroTakeaway"].innerHTML;
+if (!heroRules.includes("Rule-Based (6)")) {{
+  throw new Error("Expected Rule-Based (6) in Overview hero: " + heroRules);
+}}
+if (!heroRules.includes("Revolvers")) {{
+  throw new Error("Expected Revolvers count in Rule-Based Overview hero: " + heroRules);
+}}
+
+openRuleSegmentProfile("REVOLVER", {{ jumpToTab: false }});
+renderRuleSegmentsTab(DATA.datasets[currentDs]);
+const headHtml = elements["ruleSegDetailHeader"].innerHTML;
+if (!headHtml.includes("Revolver") || !headHtml.includes("Priority #3")) {{
+  throw new Error("Expected Revolver Priority #3 in ruleSegDetailHeader: " + headHtml);
+}}
+const cmpHtml = elements["ruleSegmentCompareTable"].innerHTML;
+if (!cmpHtml.includes("Revolver") || !cmpHtml.includes("payment_history")) {{
+  throw new Error("Expected Revolver and payment_history row in ruleSegmentCompareTable");
+}}
+const defHtml = elements["ruleDefinitionsGrid"].innerHTML;
+if (!defHtml.includes("Revolver") || !defHtml.includes("Priority #3") || !defHtml.includes("payment_history")) {{
+  throw new Error("Expected Revolver Priority #3 & payment_history definition in ruleDefinitionsGrid: " + defHtml);
+}}
+"""
+        harness_p = tmp_path / "issue27_dom.js"
+        harness_p.write_text(js_harness, encoding="utf-8")
+        proc = subprocess.run(
+            [node_bin, str(harness_p)], capture_output=True, text=True, check=False
+        )
+        assert proc.returncode == 0, f"Issue #27 JS DOM verification failed:\n{proc.stderr}"
+
+
+def test_issue28_non_token_customers_flag_and_pie_chart_display(tmp_path: Path) -> None:
+    """Issue #28: Token flag on AI customer segments & display customers not using wallet/token below pie chart."""
+    from hackathon.cli import main as cli_main
+
+    base_dir = tmp_path / "issue28_mix"
+    generate_dataset(
+        customers_n=36, months=6, end_ym="2026-11", seed=2028, out_dir=base_dir, scenario="baseline"
+    )
+    accts_df = pd.read_csv(base_dir / "accounts.csv", dtype=str, keep_default_na=False)
+    custs_df = pd.read_csv(base_dir / "customers.csv", dtype=str, keep_default_na=False)
+    tx_p = base_dir / "cleared_transactions.csv"
+    tx_df = pd.read_csv(tx_p, dtype=str, keep_default_na=False)
+
+    # Pick 4 distinct customers with organic purchase transactions and force them to Card_used only (no wallet_id)
+    org_mask = tx_df["txn_type_code"].isin(["1030", "1040", "1100"])
+    aid_to_cid = dict(zip(accts_df["account_id"], accts_df["customer_id"], strict=False))
+    tx_cids = tx_df.loc[org_mask, "account_id"].map(aid_to_cid).dropna().unique().tolist()
+    assert len(tx_cids) >= 10
+    forced_non_token_cids = set(sorted(tx_cids)[:4])
+    forced_non_token_aids = set(
+        accts_df.loc[accts_df["customer_id"].isin(forced_non_token_cids), "account_id"]
+    )
+
+    # Give every other customer's organic transactions a wallet_id so the split is 100% deterministic
+    tx_df["wallet_id"] = ""
+    other_org_mask = org_mask & (~tx_df["account_id"].isin(forced_non_token_aids))
+    tx_df.loc[other_org_mask, "wallet_id"] = "AABBCCDDEE112233"
+    tx_df.to_csv(tx_p, index=False)
+
+    bundle = load_dataset(base_dir)
+    res = CustomerClassifier(seed=2028).fit_predict(bundle)
+
+    # 1. Sampling invariance: max_accounts=8 must still report exact full-portfolio non-token customer counts
+    sampled_html = render_dashboard_html(
+        datasets={"Sampled28": (bundle, res)}, max_accounts=8
+    )
+    sampled_ds = _extract_embedded_data(sampled_html)["datasets"]["Sampled28"]
+
+    html = render_dashboard_html(datasets={"Issue28Mix": (bundle, res)})
+    payload = _extract_embedded_data(html)
+    ds = payload["datasets"]["Issue28Mix"]
+
+    cust_by_id = {c["cid"]: c for c in ds["customers"]}
+    name_by_cid = {
+        r["customer_id"]: f"{r['first_name']} {r['family_name']}".strip()
+        for _, r in custs_df.iterrows()
+    }
+    expected_non_token_cids: set[str] = set()
+    for cid, c in cust_by_id.items():
+        assert "token_used" in c and "token_status" in c
+        assert "token_used_txns" in c and "card_used_txns" in c
+        if cid in forced_non_token_cids:
+            assert c["token_used"] is False
+            assert c["token_status"] == "Card_used"
+            assert c["token_used_txns"] == 0
+            assert c["card_used_txns"] > 0
+            expected_non_token_cids.add(cid)
+        elif c["token_used_txns"] == 0:
+            assert c["token_used"] is False
+            assert c["token_status"] == "Card_used"
+            expected_non_token_cids.add(cid)
+        else:
+            assert c["token_used"] is True
+            assert c["token_status"] == "Token_used"
+            assert c["token_used_txns"] > 0
+
+    for a in ds["accounts"]:
+        assert "token_used" in a and "token_status" in a
+        if a["id"] in forced_non_token_aids:
+            assert a["token_used"] is False
+            assert a["token_status"] == "Card_used"
+
+    # 2. Segment details (AI customer segments + rule segments) partition customers cleanly
+    for seg_key_name in ("segment_details", "rule_segment_details"):
+        seg_details = ds[seg_key_name]
+        sampled_seg_details = sampled_ds[seg_key_name]
+        found_non_tok_cids: set[str] = set()
+        tot_non_tok = 0
+        tot_tok = 0
+        for seg, d in seg_details.items():
+            tu = d["tokens_used"]
+            assert d["non_token_customer_count"] == tu["non_token_customer_count"]
+            assert d["token_customer_count"] == tu["token_customer_count"]
+            assert d["non_token_customer_pct"] == tu["non_token_customer_pct"]
+            assert d["non_token_customer_count"] + d["token_customer_count"] == d["customer_count"]
+            assert sampled_seg_details[seg]["non_token_customer_count"] == d["non_token_customer_count"]
+            tot_non_tok += int(d["non_token_customer_count"])
+            tot_tok += int(d["token_customer_count"])
+            listed = tu["non_token_customers"]
+            assert len(listed) == d["non_token_customer_count"]
+            for entry in listed:
+                assert entry["token_used"] is False
+                assert entry["token_status"] == "Card_used"
+                assert entry["token_used_txns"] == 0
+                assert entry["name"] == name_by_cid.get(entry["cid"], entry["cid"])
+                found_non_tok_cids.add(entry["cid"])
+        assert found_non_tok_cids == expected_non_token_cids
+        assert tot_non_tok == len(expected_non_token_cids)
+        assert tot_non_tok + tot_tok == ds["portfolio"]["segmented_customers"]
+
+    # 3. 100% Token_used boundary (0 customers without wallet/token)
+    all_tok_dir = tmp_path / "issue28_all_tok"
+    shutil.copytree(base_dir, all_tok_dir)
+    all_tx = pd.read_csv(all_tok_dir / "cleared_transactions.csv", dtype=str, keep_default_na=False)
+    all_tx.loc[all_tx["txn_type_code"].isin(["1030", "1040", "1100"]), "wallet_id"] = "FFEEDDCCBBAA9988"
+    all_tx.to_csv(all_tok_dir / "cleared_transactions.csv", index=False)
+    all_b = load_dataset(all_tok_dir)
+    all_r = CustomerClassifier(seed=2028).fit_predict(all_b)
+    all_html = render_dashboard_html(datasets={"AllTok": (all_b, all_r)})
+    all_ds = _extract_embedded_data(all_html)["datasets"]["AllTok"]
+    for d in all_ds["segment_details"].values():
+        active_non_tok = d["tokens_used"]["card_only_active_customer_count"]
+        assert active_non_tok == 0
+
+    # 4. CLI classifications.csv carries Token_used & token_status flag
+    cli_out = tmp_path / "cli_out"
+    assert cli_main(["--in", str(base_dir), "--out", str(cli_out), "--no-dashboard"]) == 0
+    cls_df = pd.read_csv(cli_out / "classifications.csv")
+    assert {"Token_used", "token_status"} <= set(cls_df.columns)
+    cls_by_aid = cls_df.set_index("account_id")
+    for aid in forced_non_token_aids:
+        if aid in cls_by_aid.index:
+            assert bool(cls_by_aid.loc[aid, "Token_used"]) is False
+            assert str(cls_by_aid.loc[aid, "token_status"]) == "Card_used"
+
+    # 5. JS DOM verification: non-token customers displayed BELOW the pie chart + Lookup filter
+    target_cid = min(forced_non_token_cids)
+    target_seg = cust_by_id[target_cid]["seg6"]
+    target_rule_seg = cust_by_id[target_cid]["rule_seg"]
+    target_name = cust_by_id[target_cid]["name"]
+
+    node_bin = shutil.which("node")
+    if node_bin is not None:
+        m = re.search(r"<script>(.*)</script>", html, flags=re.DOTALL)
+        assert m is not None
+        js_harness = f"""
+const elements = {{}};
+function makeEl(id) {{
+  return {{
+    id,
+    innerHTML: "",
+    textContent: "",
+    value: "",
+    checked: false,
+    hidden: false,
+    style: {{}},
+    dataset: {{}},
+    classList: {{ toggle() {{}}, add() {{}}, remove() {{}}, contains() {{ return false; }} }},
+    setAttribute() {{}},
+    getAttribute() {{ return null; }},
+    appendChild() {{}},
+    insertBefore() {{}},
+    addEventListener() {{}},
+    removeEventListener() {{}},
+    getBoundingClientRect() {{ return {{ width: 640, height: 420, left: 0, top: 0 }}; }},
+    getContext() {{ return new Proxy({{}}, {{ get: () => () => ({{ width: 24 }}) }}); }},
+    scrollIntoView() {{}},
+    querySelector() {{ return null; }},
+    querySelectorAll() {{ return []; }},
+  }};
+}}
+global.window = {{
+  addEventListener() {{}},
+  location: {{ protocol: "file:", hash: "", search: "", pathname: "/dashboard.html" }},
+  history: {{ pushState() {{}}, replaceState() {{}} }},
+}};
+global.location = global.window.location;
+global.history = global.window.history;
+global.requestAnimationFrame = () => {{}};
+global.document = {{
+  hidden: false,
+  documentElement: {{ getAttribute() {{ return "dark"; }}, setAttribute() {{}} }},
+  getElementById(id) {{
+    if (!elements[id]) elements[id] = makeEl(id);
+    return elements[id];
+  }},
+  querySelector() {{ return makeEl("qs"); }},
+  querySelectorAll() {{ return []; }},
+  createElement(tag) {{ return makeEl(tag); }},
+  addEventListener() {{}},
+}};
+{m.group(1)}
+
+openSegmentProfile({json.dumps(target_seg)}, {{ jumpToTab: false }});
+renderSegmentProfilesTab(DATA.datasets[currentDs]);
+const segPieHtml = elements["segChannelPieChart"].innerHTML;
+const pieIdx = segPieHtml.indexOf("pie-layout");
+const nonTokIdx = segPieHtml.indexOf("non-token-customers-section");
+if (pieIdx < 0 || nonTokIdx <= pieIdx) {{
+  throw new Error("Expected .non-token-customers-section below .pie-layout in #segChannelPieChart: " + segPieHtml);
+}}
+if (!segPieHtml.includes({json.dumps(target_cid)}) || !segPieHtml.includes({json.dumps(target_name)})) {{
+  throw new Error("Expected non-token customer " + {json.dumps(target_cid)} + " / " + {json.dumps(target_name)} + " below pie chart: " + segPieHtml);
+}}
+
+openRuleSegmentProfile({json.dumps(target_rule_seg)}, {{ jumpToTab: false }});
+renderRuleSegmentsTab(DATA.datasets[currentDs]);
+const rulePieHtml = elements["ruleChannelPieChart"].innerHTML;
+if (!rulePieHtml.includes("non-token-customers-section") || !rulePieHtml.includes({json.dumps(target_cid)})) {{
+  throw new Error("Expected non-token customer in #ruleChannelPieChart: " + rulePieHtml);
+}}
+
+applyFilter({{ seg6: {json.dumps(target_seg)}, tokenFlag: "CARD_ONLY" }}, {{ jumpToCustomers: false }});
+const bodyHtml = elements["explorerBody"].innerHTML;
+if (!bodyHtml.includes({json.dumps(target_cid)})) {{
+  throw new Error("Expected filtered Customer Lookup to include non-token customer " + {json.dumps(target_cid)});
+}}
+for (const c of DATA.datasets[currentDs].customers) {{
+  if (c.seg6 === {json.dumps(target_seg)} && c.token_used && bodyHtml.includes(c.cid)) {{
+    throw new Error("Filtered CARD_ONLY Customer Lookup leaked token-using customer " + c.cid);
+  }}
+}}
+"""
+        harness_p = tmp_path / "issue28_dom.js"
+        harness_p.write_text(js_harness, encoding="utf-8")
+        proc = subprocess.run(
+            [node_bin, str(harness_p)], capture_output=True, text=True, check=False
+        )
+        assert proc.returncode == 0, f"Issue #28 JS DOM verification failed:\n{proc.stderr}"
+
+
 
 
 
