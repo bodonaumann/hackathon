@@ -3175,7 +3175,7 @@ def render_live_js() -> str:
         const p = currentUserProfile || {};
         if ($("profDisplayName")) $("profDisplayName").value = p.display_name || currentAuthUser.username;
         if ($("profEmail")) $("profEmail").value = p.email || "";
-        if ($("profTheme")) $("profTheme").value = p.theme || "dark";
+        if ($("profTheme")) $("profTheme").value = selectedTheme;
         if ($("profSpeedup")) $("profSpeedup").value = String(p.default_speedup || 1);
         if ($("profNotes")) $("profNotes").value = p.notes || "";
       } else {
@@ -3199,7 +3199,7 @@ def render_live_js() -> str:
             currentAuthUser = data.user;
             currentUserProfile = data.profile || null;
             if (currentUserProfile && currentUserProfile.theme) {
-              document.documentElement.setAttribute("data-theme", currentUserProfile.theme);
+              applyProfileTheme(currentUserProfile.theme);
             }
           } else {
             currentAuthUser = null;
@@ -3710,7 +3710,7 @@ def render_live_js() -> str:
             currentUserProfile = res.body.profile;
             if ($("authLoginPass")) $("authLoginPass").value = "";
             if (currentUserProfile && currentUserProfile.theme) {
-              document.documentElement.setAttribute("data-theme", currentUserProfile.theme);
+              applyProfileTheme(currentUserProfile.theme);
             }
             syncAuthUi();
             closeAuthModal();
@@ -3732,7 +3732,7 @@ def render_live_js() -> str:
         const payload = {
           display_name: ($("profDisplayName") && $("profDisplayName").value.trim()) || "",
           email: ($("profEmail") && $("profEmail").value.trim()) || "",
-          theme: ($("profTheme") && $("profTheme").value) || "dark",
+          theme: ($("profTheme") && $("profTheme").value) || selectedTheme,
           default_speedup: Number(($("profSpeedup") && $("profSpeedup").value) || 1),
           notes: ($("profNotes") && $("profNotes").value) || ""
         };
@@ -3746,7 +3746,7 @@ def render_live_js() -> str:
           .then(res => {
             if (!res.ok) throw new Error(res.body.error || "Save failed");
             currentUserProfile = res.body.profile;
-            document.documentElement.setAttribute("data-theme", currentUserProfile.theme || "dark");
+            chooseTheme(currentUserProfile.theme);
             if ($("profStatusMsg")) {
               $("profStatusMsg").textContent = "Profile saved.";
               $("profStatusMsg").style.color = "var(--ok)";
@@ -3768,6 +3768,7 @@ def render_live_js() -> str:
           .finally(() => {
             currentAuthUser = null;
             currentUserProfile = null;
+            resetSessionTheme();
             syncAuthUi();
             closeAuthModal();
             setCtrlStatus("Signed out", false);

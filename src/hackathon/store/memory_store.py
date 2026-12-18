@@ -1067,7 +1067,7 @@ class InMemoryEventStore:
             "display_name": str(profile.get("display_name") or uname).strip(),
             "email": str(profile.get("email") or "").strip(),
             "role": str(profile.get("role") or "VIEWER").strip().upper(),
-            "theme": "light" if str(profile.get("theme", "dark")).lower() == "light" else "dark",
+            "theme": "dark" if str(profile.get("theme", "light")).lower() == "dark" else "light",
             "default_speedup": max(1, int(profile.get("default_speedup", 1))),
             "notes": str(profile.get("notes") or "")[:500],
             "updated_ts_ms": int(profile.get("updated_ts_ms") or int(time.time() * 1000)),

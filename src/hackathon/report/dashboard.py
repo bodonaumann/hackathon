@@ -3345,6 +3345,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
 <title>__TITLE__</title>
 <style>
 :root {
+  color-scheme: only dark;
   --bg: #0b1120;
   --surface: #111827;
   --surface2: #1e293b;
@@ -3364,6 +3365,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
   --radius: 14px;
 }
 [data-theme="light"] {
+  color-scheme: only light;
   --brand-red: #E60000;
   --control-height: 32px;
   --radius: 2px;
@@ -5018,6 +5020,42 @@ function structTagClass(tag) {
 }
 
 const isLight = () => document.documentElement.getAttribute("data-theme") === "light";
+const themeKey = "segment-x.theme";
+let manualTheme = null;
+let printing = false;
+try {
+  const saved = sessionStorage.getItem(themeKey);
+  if (saved === "light" || saved === "dark") manualTheme = saved;
+} catch (_) { /* Storage may be disabled for local files. */ }
+let selectedTheme = manualTheme || "light";
+
+function paintTheme(redraw = true) {
+  const theme = printing ? "light" : selectedTheme;
+  const changed = document.documentElement.getAttribute("data-theme") !== theme;
+  if (changed) document.documentElement.setAttribute("data-theme", theme);
+  document.getElementById("themeBtn").textContent = theme === "light" ? "Dark Mode" : "Light Mode";
+  if (changed && redraw) renderAll();
+}
+
+function chooseTheme(theme) {
+  selectedTheme = manualTheme = theme === "dark" ? "dark" : "light";
+  try { sessionStorage.setItem(themeKey, manualTheme); } catch (_) {}
+  paintTheme();
+}
+
+function applyProfileTheme(theme) {
+  if (manualTheme || (theme !== "dark" && theme !== "light")) return;
+  selectedTheme = theme;
+  paintTheme();
+}
+
+function resetSessionTheme() {
+  manualTheme = null;
+  try { sessionStorage.removeItem(themeKey); } catch (_) {}
+  selectedTheme = "light";
+  paintTheme();
+}
+
 const colOf = k => (isLight() ? LIGHT_COLORS[k] : DARK_COLORS[k]) || "#94a3b8";
 const lbl = k => (DATA.labels && DATA.labels[k]) || k;
 const fmtPct = x => (x * 100).toFixed(1) + "%";
@@ -5259,22 +5297,19 @@ function initControls() {
     rs.onchange = () => { refDs = rs.value; renderAll(); };
   }
 
-  document.getElementById("themeBtn").onclick = () => {
-    const next = isLight() ? "dark" : "light";
-    document.documentElement.setAttribute("data-theme", next);
-    document.getElementById("themeBtn").textContent = next === "light" ? "Dark Mode" : "Light Mode";
-    renderAll();
-  };
+  document.getElementById("themeBtn").onclick = () => chooseTheme(isLight() ? "dark" : "light");
+  paintTheme(false);
   document.getElementById("printBtn").onclick = () => window.print();
 
-  let prePrintTheme = null;
   window.addEventListener("beforeprint", () => {
-    prePrintTheme = document.documentElement.getAttribute("data-theme");
-    document.documentElement.setAttribute("data-theme", "light");
+    printing = true;
+    paintTheme(false);
     renderAll();
   });
   window.addEventListener("afterprint", () => {
-    if (prePrintTheme) document.documentElement.setAttribute("data-theme", prePrintTheme);
+    if (!printing) return;
+    printing = false;
+    paintTheme(false);
     renderAll();
   });
 

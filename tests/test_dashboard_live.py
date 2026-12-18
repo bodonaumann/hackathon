@@ -264,7 +264,7 @@ def test_bpmn_svg_nodes_match_flowable_xml_verbatim(rendered_html: str) -> None:
 
 
 def test_security_csp_and_print_invariants(rendered_html: str) -> None:
-    # Zero localStorage usage (sessionStorage ONLY for admin token)
+    # Zero localStorage usage (sessionStorage for admin token and explicit tab theme)
     assert "localStorage" not in rendered_html
     assert "sessionStorage" in rendered_html
 
@@ -553,3 +553,53 @@ def test_pulse_live_transaction_review(rendered_html: str) -> None:
     assert 'fetch("/api/pulse"' in rendered_html
     for label in ("Isolation Forest", "Local Outlier Factor", "PCA", "Rule flags", "Anomalies"):
         assert label in rendered_html
+
+
+def test_manual_theme_survives_delayed_profile_and_print(rendered_html: str) -> None:
+    assert 'color-scheme: only light;' in rendered_html
+    assert 'setAttribute("data-theme", currentUserProfile' not in rendered_html
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node required for theme interaction test")
+    theme = rendered_html.split("const isLight =", 1)[1].split("const colOf =", 1)[0]
+    controls = rendered_html.split('document.getElementById("themeBtn").onclick', 1)[1].split(
+        'document.addEventListener("keydown"', 1
+    )[0]
+    script = """
+    const assert = require("node:assert/strict");
+    const storage = new Map();
+    const sessionStorage = {getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v)};
+    function page() {
+      let current = 'light';
+      const button = {}, print = {}, handlers = {};
+      const document = {
+        documentElement:{getAttribute:()=>current, setAttribute:(k,v)=>{current=v}},
+        getElementById:id=>id==='themeBtn'?button:print
+      };
+      const window = {addEventListener:(name,fn)=>handlers[name]=fn};
+      function renderAll() {}
+      const isLight = """ + theme + """
+      document.getElementById("themeBtn").onclick""" + controls + """
+      return {button,handlers,profile:applyProfileTheme,theme:()=>current};
+    }
+    const p=page();
+    p.profile("dark");
+    assert.equal(p.theme(),"dark");
+    assert.equal(p.button.textContent,"Light Mode");
+    p.button.onclick();
+    p.profile("dark");
+    assert.equal(p.theme(),"light");
+    assert.equal(p.button.textContent,"Dark Mode");
+    const reload=page();
+    reload.profile("dark");
+    assert.equal(reload.theme(),"light");
+    reload.button.onclick();
+    reload.handlers.beforeprint();
+    assert.equal(reload.theme(),"light");
+    reload.handlers.afterprint();
+    assert.equal(reload.theme(),"dark");
+    reload.button.onclick();
+    reload.handlers.afterprint();
+    assert.equal(reload.theme(),"light");
+    """
+    subprocess.run([node, "-e", script], check=True)

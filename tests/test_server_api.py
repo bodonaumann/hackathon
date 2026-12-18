@@ -2017,6 +2017,7 @@ def test_auth_profiles_speedup_clearing_tasks_and_inspector_flow() -> None:
                 )
                 assert ok.status_code == 200
                 assert ok.json()["user"]["role"] == "VIEWER"
+                assert ok.json()["profile"]["theme"] == "light"
                 assert ok.json()["user"]["can_present"] is False
 
                 me = (await viewer.get("/api/auth/me")).json()
