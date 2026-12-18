@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html as html_lib
 import json
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -36,7 +37,7 @@ SEGMENT_DESCRIPTIONS: dict[str, str] = {
     "DINING_EVERYDAY": "Restaurant, grocery, and everyday domestic food & daily-life spend mix.",
     "DECLINING_ACTIVITY": "Meaningful spend or frequency drop versus own historical baseline.",
     "REVOLVER": "Customer makes partial or no payments, carries balances, or shows payment stress.",
-    "OTHERS": "Customers who do not match any of the four primary business segmentation rules.",
+    "OTHERS": "Customers who do not match any of the five primary business segmentation rules.",
     "TRANSACTOR": "Always pays the full statement on time with no interest charges.",
     "CONVENIENCE_REVOLVER": "Usually pays in full, with an occasional partial-payment month.",
     "CHRONIC_REVOLVER": "Carries an unpaid balance most months and pays ongoing debit interest.",
@@ -115,13 +116,14 @@ SEGMENT_SIGNAL_SUMMARY: dict[str, str] = {
     "DINING_EVERYDAY": "Consistent domestic supermarket, restaurant, transport, and mobile wallet purchases.",
     "DECLINING_ACTIVITY": "Noticeable drop in recent monthly spend or purchase frequency compared to earlier months.",
     "REVOLVER": "Carries unpaid statement balances across billing cycles or incurs interest and late fees.",
-    "OTHERS": "Moderate active cardholders who sit outside the four primary rule thresholds.",
+    "OTHERS": "Moderate active cardholders who sit outside the five primary rule thresholds.",
 }
 
-# Issue #21: Explicit business rule-based segmentation definitions & priority waterfall
+# Issues #21 & #27: Explicit business rule-based segmentation definitions & priority waterfall
 RULE_SEGMENTS: tuple[str, ...] = (
     "HIGH_VALUE_HIGH_ENGAGEMENT",
     "TRAVEL_ORIENTED",
+    "REVOLVER",
     "FREQUENT_SHOPPERS",
     "DECLINING_ACTIVITY",
     "OTHERS",
@@ -130,6 +132,7 @@ RULE_SEGMENTS: tuple[str, ...] = (
 RULE_FOCUS_SEGMENTS: tuple[str, ...] = (
     "HIGH_VALUE_HIGH_ENGAGEMENT",
     "TRAVEL_ORIENTED",
+    "REVOLVER",
     "FREQUENT_SHOPPERS",
     "DECLINING_ACTIVITY",
 )
@@ -142,21 +145,27 @@ RULE_TRAVEL_MIN_TXN_COUNT_6M: int = 2
 RULE_SHOPPER_RECENCY_DAYS: float = 60.0
 RULE_DECLINING_SPEND_TREND: float = -0.3
 RULE_INACTIVE_RECENCY_DAYS: float = 90.0
+RULE_PAYMENT_HISTORY_BYTES: int = 24
+RULE_REVOLVER_PH_FLAGS: frozenset[str] = frozenset(
+    {"M", "1", "2", "3", "4", "5", "6", "7", "8", "9"}
+)
 
 RULE_SEGMENT_DEFINITIONS: dict[str, str] = {
     "HIGH_VALUE_HIGH_ENGAGEMENT": "Customers who spend a lot, buy frequently, and are recently active.",
     "TRAVEL_ORIENTED": "Customers whose spending is strongly focused on travel-related products and services.",
+    "REVOLVER": "Revolving customers carrying unpaid balances or failing minimum monthly payments in 24-month payment_history (M = minimum balance paid, 1–9 = delinquency; Z/B/N = non-revolving).",
     "FREQUENT_SHOPPERS": "Customers who buy often, but are not necessarily high value overall.",
     "DECLINING_ACTIVITY": "Customers whose activity or spend dropped significantly versus the previous period or who have been inactive for over 3 months.",
-    "OTHERS": "Customers who do not clearly fit any of the above four rule-based segments.",
+    "OTHERS": "Customers who do not clearly fit any of the above five rule-based segments.",
 }
 
 RULE_SEGMENT_FORMULAS: dict[str, str] = {
     "HIGH_VALUE_HIGH_ENGAGEMENT": "Priority 1: total_spend_12m >= 1,000 CHF AND txn_count_6m >= 6 AND days_since_last_txn <= 30",
     "TRAVEL_ORIENTED": "Priority 2: travel_spend_share >= 0.5 (>= 50% travel spend) AND txn_count_6m >= 2 (if not Priority 1)",
-    "FREQUENT_SHOPPERS": "Priority 3: txn_count_6m >= 6 AND total_spend_12m < 1,000 CHF AND days_since_last_txn <= 60 (if not Priority 1–2)",
-    "DECLINING_ACTIVITY": "Priority 4: spend_trend <= -0.3 (>= 30% spend drop) OR days_since_last_txn > 90 (if not Priority 1–3)",
-    "OTHERS": "Priority 5: Fallback when none of Priority 1–4 rules match",
+    "REVOLVER": "Priority 3: accounts.payment_history (24-byte 24m flags, byte 1 = last statement month) has >= 1 month in {M (minimum balance paid), 1..9 (delinquency: failed minimum)} vs {Z (no activity), B (paid in full), N (no payment required)} (if not Priority 1–2)",
+    "FREQUENT_SHOPPERS": "Priority 4: txn_count_6m >= 6 AND total_spend_12m < 1,000 CHF AND days_since_last_txn <= 60 (if not Priority 1–3)",
+    "DECLINING_ACTIVITY": "Priority 5: spend_trend <= -0.3 (>= 30% spend drop) OR days_since_last_txn > 90 (if not Priority 1–4)",
+    "OTHERS": "Priority 6: Fallback when none of Priority 1–5 rules match",
 }
 
 _ISO_TRAVEL_MCCS: frozenset[str] = frozenset({
@@ -171,6 +180,27 @@ _ISO_TRAVEL_MCCS: frozenset[str] = frozenset({
 })
 
 
+def _count_revolver_months_24m(payment_history: Any) -> int:
+    """Count revolving/delinquent months (M or 1..9) in the 24-byte payment_history field."""
+    if payment_history is None:
+        return 0
+    try:
+        if bool(pd.isna(payment_history)):
+            return 0
+    except (TypeError, ValueError):
+        pass
+    s = str(payment_history).strip().upper()
+    if s in {"", "NAN", "NONE", "NULL", "<NA>"}:
+        return 0
+    window_24 = s[:RULE_PAYMENT_HISTORY_BYTES]
+    return sum(1 for ch in window_24 if ch in RULE_REVOLVER_PH_FLAGS)
+
+
+def is_revolver_payment_history(payment_history: Any) -> bool:
+    """Return True if 24-byte payment_history contains >= 1 month of M (minimum paid) or 1..9 (delinquent)."""
+    return _count_revolver_months_24m(payment_history) > 0
+
+
 def evaluate_rule_segment(
     *,
     total_spend_12m: float,
@@ -178,8 +208,10 @@ def evaluate_rule_segment(
     days_since_last_txn: float,
     travel_spend_share: float,
     spend_trend: float,
+    payment_history: str | Iterable[str] | None = None,
+    is_revolver: bool = False,
 ) -> str:
-    """Assign exactly one primary business rule segment using the Issue #21 priority waterfall."""
+    """Assign exactly one primary business rule segment using the Issues #21 & #27 priority waterfall."""
     if (
         total_spend_12m >= RULE_HIGH_VALUE_SPEND_12M_CHF
         and txn_count_6m >= RULE_FREQUENT_TXN_COUNT_6M
@@ -191,6 +223,14 @@ def evaluate_rule_segment(
         and txn_count_6m >= RULE_TRAVEL_MIN_TXN_COUNT_6M
     ):
         return "TRAVEL_ORIENTED"
+    revolver_match = bool(is_revolver)
+    if not revolver_match and payment_history is not None:
+        if isinstance(payment_history, str):
+            revolver_match = is_revolver_payment_history(payment_history)
+        else:
+            revolver_match = any(is_revolver_payment_history(ph) for ph in payment_history)
+    if revolver_match:
+        return "REVOLVER"
     if (
         txn_count_6m >= RULE_FREQUENT_TXN_COUNT_6M
         and total_spend_12m < RULE_HIGH_VALUE_SPEND_12M_CHF
@@ -312,16 +352,25 @@ def _extract_account_rule_blocks(
         rec_r = pd.Series(dtype=float)
         prv_r = pd.Series(dtype=float)
 
-    blocks: dict[str, dict[str, float]] = {}
-    all_aids = {str(a) for a in acct_index}
+    ph_by_aid: dict[str, str] = {}
     if not bundle.accounts.empty and "account_id" in bundle.accounts.columns:
-        all_aids |= set(bundle.accounts["account_id"].astype(str).str.strip()) - {""}
+        has_ph_col = "payment_history" in bundle.accounts.columns
+        for row_a in bundle.accounts.itertuples(index=False):
+            aid_k = str(getattr(row_a, "account_id", "") or "").strip()
+            if aid_k:
+                ph_by_aid[aid_k] = (
+                    str(getattr(row_a, "payment_history", "") or "") if has_ph_col else ""
+                )
+
+    blocks: dict[str, dict[str, float]] = {}
+    all_aids = {str(a) for a in acct_index} | set(ph_by_aid)
     for aid_s in all_aids:
         rec_days = (
             max(0.0, float((ref_dt - last_dt[aid_s]).total_seconds() / 86400.0))
             if aid_s in last_dt.index
             else inactive_fallback_days
         )
+        rev_months = _count_revolver_months_24m(ph_by_aid.get(aid_s, ""))
         blocks[aid_s] = {
             "gross_12m": float(g12.get(aid_s, 0.0)),
             "rev_12m": float(rev12.get(aid_s, 0.0)),
@@ -333,6 +382,8 @@ def _extract_account_rule_blocks(
             "rec_rev": float(rec_r.get(aid_s, 0.0)),
             "prv_gross": float(prv_g.get(aid_s, 0.0)),
             "prv_rev": float(prv_r.get(aid_s, 0.0)),
+            "is_revolver": 1.0 if rev_months > 0 else 0.0,
+            "revolver_months_24m": float(rev_months),
         }
     return blocks
 
@@ -348,6 +399,8 @@ def _summarize_rule_pool(
             "days_since_last_txn": 365.0,
             "travel_spend_share": 0.0,
             "spend_trend": 0.0,
+            "is_revolver": False,
+            "revolver_months_24m": 0,
         }
         return "DECLINING_ACTIVITY", metrics
 
@@ -379,6 +432,10 @@ def _summarize_rule_pool(
         spend_trend = (rec_sp - prv_sp) / prv_sp
     else:
         spend_trend = 1.0 if rec_sp > 0.0 else 0.0
+    is_revolver = any(float(b.get("is_revolver", 0.0)) > 0.5 for b in blks)
+    revolver_months_24m = int(
+        max((round(float(b.get("revolver_months_24m", 0.0))) for b in blks), default=0)
+    )
 
     seg = evaluate_rule_segment(
         total_spend_12m=total_spend_12m,
@@ -386,6 +443,7 @@ def _summarize_rule_pool(
         days_since_last_txn=days_since_last_txn,
         travel_spend_share=travel_spend_share,
         spend_trend=spend_trend,
+        is_revolver=is_revolver,
     )
     return seg, {
         "total_spend_12m": round(total_spend_12m, 2),
@@ -393,6 +451,8 @@ def _summarize_rule_pool(
         "days_since_last_txn": round(days_since_last_txn, 1),
         "travel_spend_share": round(travel_spend_share, 4),
         "spend_trend": round(spend_trend, 4),
+        "is_revolver": is_revolver,
+        "revolver_months_24m": revolver_months_24m,
     }
 
 DATASET_DESCRIPTIONS: dict[str, str] = {
@@ -776,6 +836,43 @@ def _build_customer_structures(
     card_spend_map: dict[str, tuple[float, int]] = {}
     plastic_all_txns_map: dict[str, tuple[int, str]] = {}
     acct_non_plastic_txns: dict[str, int] = {}
+    acct_tok_stats: dict[str, tuple[int, int, float, float]] = {}
+    plastic_tok_stats: dict[str, tuple[int, int, float, float]] = {}
+    if not bundle.transactions.empty and "account_id" in bundle.transactions.columns:
+        tx_all = bundle.transactions
+        org_all = (
+            tx_all[tx_all["txn_role"].astype(str) == "organic_spend"]
+            if "txn_role" in tx_all.columns
+            else pd.DataFrame()
+        )
+        if not org_all.empty:
+            amt_c = "posting_amount_clean" if "posting_amount_clean" in org_all.columns else "posting_amount"
+            o_amt = pd.to_numeric(org_all[amt_c], errors="coerce").fillna(0.0).astype(float)
+            o_tok = resolve_wallet_ids(org_all) != ""
+            o_aid = org_all["account_id"].astype(str).str.strip()
+            tok_df = pd.DataFrame({"aid": o_aid, "tok": o_tok, "amt": o_amt})
+            for (aid_k, is_t), grp_t in tok_df.groupby(["aid", "tok"], sort=False):
+                if not aid_k:
+                    continue
+                tc, cc, ts, cs = acct_tok_stats.get(str(aid_k), (0, 0, 0.0, 0.0))
+                cnt_v = len(grp_t)
+                sum_v = float(grp_t["amt"].sum())
+                if bool(is_t):
+                    acct_tok_stats[str(aid_k)] = (tc + cnt_v, cc, ts + sum_v, cs)
+                else:
+                    acct_tok_stats[str(aid_k)] = (tc, cc + cnt_v, ts, cs + sum_v)
+            if "card_number_hash" in org_all.columns:
+                o_hash = org_all["card_number_hash"].astype(str).str.strip()
+                ptok_df = pd.DataFrame({"chash": o_hash, "tok": o_tok, "amt": o_amt})
+                ptok_df = ptok_df[ptok_df["chash"] != ""]
+                for (ch_k, is_t), grp_p in ptok_df.groupby(["chash", "tok"], sort=False):
+                    tc, cc, ts, cs = plastic_tok_stats.get(str(ch_k), (0, 0, 0.0, 0.0))
+                    cnt_v = len(grp_p)
+                    sum_v = float(grp_p["amt"].sum())
+                    if bool(is_t):
+                        plastic_tok_stats[str(ch_k)] = (tc + cnt_v, cc, ts + sum_v, cs)
+                    else:
+                        plastic_tok_stats[str(ch_k)] = (tc, cc + cnt_v, ts, cs + sum_v)
     if not bundle.transactions.empty and "card_number_hash" in bundle.transactions.columns:
         h_all = bundle.transactions["card_number_hash"].astype(str).str.strip()
         has_hash = h_all != ""
@@ -978,6 +1075,7 @@ def _build_customer_structures(
                 "total_txns": p_total_txns,
                 "last_txn": p_last_txn,
                 "plastics": [plastic_obj],
+                "_hash": chash,
                 "_issue": c_issue,
                 "_explicit_kost": explicit_kost,
                 "_kost_id": c_kost_id,
@@ -1192,7 +1290,33 @@ def _build_customer_structures(
             or c_tr == "EMERGING_STRESS"
             or c_pay == "DELINQUENT_DISTRESSED"
         )
+        if o_aids:
+            c_tok_cnt = sum(acct_tok_stats.get(a, (0, 0, 0.0, 0.0))[0] for a in o_aids)
+            c_card_cnt = sum(acct_tok_stats.get(a, (0, 0, 0.0, 0.0))[1] for a in o_aids)
+            c_tok_spend = sum(acct_tok_stats.get(a, (0, 0, 0.0, 0.0))[2] for a in o_aids)
+            c_card_spend = sum(acct_tok_stats.get(a, (0, 0, 0.0, 0.0))[3] for a in o_aids)
+        else:
+            own_hashes = [
+                h
+                for h in dict.fromkeys(c_rec.get("_hash", "") for c_rec in cards_by_cust.get(cid, []))
+                if h
+            ]
+            p_tok_cnt = sum(plastic_tok_stats.get(h, (0, 0, 0.0, 0.0))[0] for h in own_hashes)
+            p_card_cnt = sum(plastic_tok_stats.get(h, (0, 0, 0.0, 0.0))[1] for h in own_hashes)
+            if (p_tok_cnt + p_card_cnt) > 0:
+                c_tok_cnt = p_tok_cnt
+                c_card_cnt = p_card_cnt
+                c_tok_spend = sum(plastic_tok_stats.get(h, (0, 0, 0.0, 0.0))[2] for h in own_hashes)
+                c_card_spend = sum(plastic_tok_stats.get(h, (0, 0, 0.0, 0.0))[3] for h in own_hashes)
+            else:
+                c_tok_cnt = sum(acct_tok_stats.get(a, (0, 0, 0.0, 0.0))[0] for a in c_aids)
+                c_card_cnt = sum(acct_tok_stats.get(a, (0, 0, 0.0, 0.0))[1] for a in c_aids)
+                c_tok_spend = sum(acct_tok_stats.get(a, (0, 0, 0.0, 0.0))[2] for a in c_aids)
+                c_card_spend = sum(acct_tok_stats.get(a, (0, 0, 0.0, 0.0))[3] for a in c_aids)
+        c_tok_used = bool(c_tok_cnt > 0)
+        c_tok_status = TOKEN_USED_LABEL if c_tok_used else CARD_USED_LABEL
         cust_summary_by_cid[cid] = {
+            "name": cust_info.get(cid, {}).get("name", cid),
             "fp": c_fp,
             "pay": c_pay,
             "sp": c_sp,
@@ -1203,6 +1327,12 @@ def _build_customer_structures(
             "watch": is_cust_watch,
             "hidden_risk": bool(c_fp == "FULL" and c_pay in stress_pay_full),
             "silent_good": bool(c_fp == "MINP" and c_pay == "TRANSACTOR"),
+            "token_used": c_tok_used,
+            "token_status": c_tok_status,
+            "token_used_txns": int(c_tok_cnt),
+            "card_used_txns": int(c_card_cnt),
+            "token_used_spend_chf": round(float(c_tok_spend), 1),
+            "card_used_spend_chf": round(float(c_card_spend), 1),
         }
 
     acct_rule_seg_map: dict[str, str] = {}
@@ -1258,6 +1388,8 @@ def _build_customer_structures(
         c_holders = len(holders_by_acct.get(aid, set()))
         ah = acct_hier[aid]
         owner_ci = cust_info.get(cid, {})
+        a_tok_cnt, a_card_cnt, _, _ = acct_tok_stats.get(aid, (0, 0, 0.0, 0.0))
+        a_tok_used = bool(a_tok_cnt > 0)
         acct_link_meta[aid] = {
             "cid": cid,
             "cname": owner_ci.get("name", cid),
@@ -1286,6 +1418,10 @@ def _build_customer_structures(
             "kost_n": ah["kost_n"],
             "kost_source": ah["kost_source"],
             "ph": m.get("ph", ""),
+            "token_used": a_tok_used,
+            "token_status": TOKEN_USED_LABEL if a_tok_used else CARD_USED_LABEL,
+            "token_used_txns": int(a_tok_cnt),
+            "card_used_txns": int(a_card_cnt),
         }
 
     # 7. Customer drill-down records for all customers linked to sampled accounts
@@ -1544,6 +1680,8 @@ def _build_customer_structures(
         is_hidden = any(s["fp"] == "FULL" and s["pay"] in stress_pay for s in structures)
         is_out = any(s["out"] for s in structures)
 
+        cs_tok = cust_summary_by_cid.get(cid, {})
+        c_tok_flag = bool(cs_tok.get("token_used", False))
         customers_list.append({
             "cid": cid,
             "name": ci["name"],
@@ -1592,6 +1730,12 @@ def _build_customer_structures(
             "out": is_out,
             "all_closed": all(s["is_closed"] for s in structures),
             "has_closed": any(s["is_closed"] for s in structures),
+            "token_used": c_tok_flag,
+            "token_status": str(cs_tok.get("token_status", TOKEN_USED_LABEL if c_tok_flag else CARD_USED_LABEL)),
+            "token_used_txns": int(cs_tok.get("token_used_txns", 0)),
+            "card_used_txns": int(cs_tok.get("card_used_txns", 0)),
+            "token_used_spend_chf": float(cs_tok.get("token_used_spend_chf", 0.0)),
+            "card_used_spend_chf": float(cs_tok.get("card_used_spend_chf", 0.0)),
             "why": lead["why"],
             "structures": structures,
         })
@@ -2240,6 +2384,51 @@ def _build_segment_analytics(
                 "card_used_pct": cd_pct,
             })
 
+        seg_cids = sorted(cid_k for cid_k, s_val in primary_seg_by_cid.items() if s_val == seg)
+        tok_cust_cnt = 0
+        non_token_customers_all: list[dict[str, Any]] = []
+        for cid_k in seg_cids:
+            cs_item = (cust_summary_by_cid or {}).get(cid_k, {})
+            if bool(cs_item.get("token_used", False)):
+                tok_cust_cnt += 1
+            else:
+                non_token_customers_all.append({
+                    "cid": cid_k,
+                    "name": str(cs_item.get("name", cid_k)),
+                    "token_used": False,
+                    "token_status": CARD_USED_LABEL,
+                    "card_used_txns": int(cs_item.get("card_used_txns", 0)),
+                    "token_used_txns": 0,
+                    "card_used_spend_chf": round(float(cs_item.get("card_used_spend_chf", 0.0)), 1),
+                    "monthly_spend_chf": round(float(cs_item.get("spend", 0.0)), 1),
+                })
+        non_token_customers_all.sort(
+            key=lambda x: (
+                -int(x["card_used_txns"] > 0),
+                -x["card_used_spend_chf"],
+                -x["card_used_txns"],
+                -x["monthly_spend_chf"],
+                x["cid"],
+            )
+        )
+        non_tok_cust_cnt = len(non_token_customers_all)
+        card_only_active_cust_cnt = sum(
+            1 for x in non_token_customers_all if x["card_used_txns"] > 0
+        )
+        no_txn_cust_cnt = non_tok_cust_cnt - card_only_active_cust_cnt
+        if cust_cnt <= 0:
+            tok_cust_pct = 0.0
+            non_tok_cust_pct = 0.0
+        elif non_tok_cust_cnt == 0:
+            tok_cust_pct = 100.0
+            non_tok_cust_pct = 0.0
+        elif tok_cust_cnt == 0:
+            tok_cust_pct = 0.0
+            non_tok_cust_pct = 100.0
+        else:
+            tok_cust_pct = round(100.0 * tok_cust_cnt / cust_cnt, 1)
+            non_tok_cust_pct = round(max(0.0, 100.0 - tok_cust_pct), 1)
+
         seg_tok_cnt = sum(raw_ch_tok_cnts.values())
         seg_card_cnt = sum(raw_ch_card_cnts.values())
         seg_tok_spend = round(sum(raw_ch_tok_spends.values()), 1)
@@ -2254,6 +2443,15 @@ def _build_segment_analytics(
             "card_used_count": seg_card_cnt,
             "card_used_spend_chf": seg_card_spend,
             "card_used_pct": seg_card_pct,
+            "customer_count": cust_cnt,
+            "token_customer_count": tok_cust_cnt,
+            "token_customer_pct": tok_cust_pct,
+            "non_token_customer_count": non_tok_cust_cnt,
+            "non_token_customer_pct": non_tok_cust_pct,
+            "card_only_active_customer_count": card_only_active_cust_cnt,
+            "no_txn_customer_count": no_txn_cust_cnt,
+            # ponytail: cap inline serialized non-token customer list at 250 per segment; full filter lives in Customer Lookup
+            "non_token_customers": non_token_customers_all[:250],
             "breakdown": [
                 {
                     "field": TOKEN_USED_LABEL,
@@ -2366,7 +2564,6 @@ def _build_segment_analytics(
             else 0.0
         )
         rev_per_cust_chf = round(seg_rev_chf / cust_cnt, 2) if cust_cnt > 0 else 0.0
-        seg_cids = [cid_k for cid_k, s_val in primary_seg_by_cid.items() if s_val == seg]
         seg_churn_custs = (
             sum(
                 1
@@ -2450,6 +2647,10 @@ def _build_segment_analytics(
             "card_used_count": seg_card_cnt,
             "token_used_pct": seg_tok_pct,
             "card_used_pct": seg_card_pct,
+            "token_customer_count": tok_cust_cnt,
+            "token_customer_pct": tok_cust_pct,
+            "non_token_customer_count": non_tok_cust_cnt,
+            "non_token_customer_pct": non_tok_cust_pct,
             "tokens_used": tokens_used_out,
             "categories": categories_out,
             "card_products": card_products_out,
@@ -2484,6 +2685,8 @@ def _build_segment_analytics(
                 trv_arr = np.array([float(m["travel_spend_share"]) * 100.0 for m in c_mets], dtype=float)
                 trd_arr = np.array([float(m["spend_trend"]) * 100.0 for m in c_mets], dtype=float)
                 rec_m_arr = np.array([float(m["days_since_last_txn"]) for m in c_mets], dtype=float)
+                rev_flag_arr = np.array([1.0 if m.get("is_revolver") else 0.0 for m in c_mets], dtype=float)
+                rev_mo_arr = np.array([float(m.get("revolver_months_24m", 0.0)) for m in c_mets], dtype=float)
                 detail_entry.update({
                     "priority_rank": seg_idx,
                     "rule_formula": rule_formulas_map.get(seg, ""),
@@ -2496,6 +2699,8 @@ def _build_segment_analytics(
                     "median_spend_trend_pct": round(float(np.median(trd_arr)), 1),
                     "avg_recency_days": round(float(rec_m_arr.mean()), 1),
                     "median_recency_days": round(float(np.median(rec_m_arr)), 1),
+                    "revolver_customer_pct": round(float(rev_flag_arr.mean()) * 100.0, 1),
+                    "avg_revolver_months_24m": round(float(rev_mo_arr.mean()), 1),
                 })
             else:
                 detail_entry.update({
@@ -2508,6 +2713,8 @@ def _build_segment_analytics(
                     "avg_travel_spend_share_pct": 0.0,
                     "avg_spend_trend_pct": 0.0,
                     "median_spend_trend_pct": 0.0,
+                    "revolver_customer_pct": 0.0,
+                    "avg_revolver_months_24m": 0.0,
                 })
         segment_details[seg] = detail_entry
 
@@ -2734,6 +2941,10 @@ def _serialize_dataset(
             "kost_n": lm.get("kost_n", 0),
             "kost_source": lm.get("kost_source", "none"),
             "ph": lm.get("ph", ""),
+            "token_used": bool(lm.get("token_used", False)),
+            "token_status": str(lm.get("token_status", CARD_USED_LABEL)),
+            "token_used_txns": int(lm.get("token_used_txns", 0)),
+            "card_used_txns": int(lm.get("card_used_txns", 0)),
             "seg6": str(row["customer_segment"]),
             "seg6_c": round(float(row["segment_conf"]), 3),
             "sec6": str(row["secondary_segments"]),
@@ -3150,17 +3361,6 @@ main { max-width: 1360px; margin: 0 auto; padding: 20px 24px 64px; }
 .strip-seg { height: 100%; transition: width .25s; }
 .strip-jsd { text-align: right; font-size: 11.5px; color: var(--muted); white-space: nowrap; }
 
-.alluvial-kpis { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 12px; }
-.akpi {
-  flex: 1; min-width: 240px; background: var(--stat-bg); border: 1px solid var(--border);
-  border-radius: 10px; padding: 12px 14px; font-size: 12.5px; cursor: pointer;
-}
-.akpi:hover { border-color: var(--accent); }
-.akpi strong { display: block; font-size: 15.5px; margin-top: 3px; font-variant-numeric: tabular-nums; }
-.alluvial-svg { width: 100%; max-width: 680px; height: auto; display: block; margin: 0 auto; }
-.alluvial-ribbon { cursor: pointer; transition: opacity .15s; }
-.alluvial-ribbon:hover { opacity: 0.95 !important; }
-
 .preset-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
 .preset-btn {
   background: var(--surface2); color: var(--text); border: 1px solid var(--border);
@@ -3575,6 +3775,22 @@ tr.drill-row.is-active td { background: rgba(56,189,248,.12); }
   border: 1px solid var(--border); color: var(--muted); font-variant-numeric: tabular-nums;
 }
 .tokens-used-chip strong { color: var(--text); font-weight: 700; }
+.non-token-customers-section {
+  margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--border);
+}
+.non-token-cust-list {
+  display: flex; flex-direction: column; gap: 5px; margin-top: 6px; max-height: 220px; overflow-y: auto;
+}
+.non-token-cust-item {
+  width: 100%; display: flex; justify-content: space-between; align-items: center; gap: 8px;
+  flex-wrap: wrap; text-align: left; padding: 5px 8px; border-radius: 8px;
+  background: var(--stat-bg); border: 1px solid var(--border); color: var(--text);
+  font-size: 11px; font-family: inherit; cursor: pointer; font-variant-numeric: tabular-nums;
+}
+.non-token-cust-item:hover { border-color: var(--accent); background: var(--surface2); }
+.non-token-actions {
+  display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 7px;
+}
 .cmp-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; align-items: center; }
 .cmp-chip {
   display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border-radius: 999px;
@@ -3681,7 +3897,7 @@ __LIVE_CSS__
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
           <div class="toggle-group" id="overviewSegModeToggle" role="group" aria-label="Segmentation method">
             <button class="tbtn active" data-mode="clustering" type="button">AI Clustering (6)</button>
-            <button class="tbtn" data-mode="rules" type="button">Rule-Based (5)</button>
+            <button class="tbtn" data-mode="rules" type="button">Rule-Based (6)</button>
           </div>
           <span class="shift-tag" id="seg6ShiftTag" style="display:none"></span>
           <button class="btn-outline" id="openCompareSegmentsBtn" type="button">Compare Side by Side &rarr;</button>
@@ -3708,21 +3924,6 @@ __LIVE_CSS__
       <div id="shiftStripBox"></div>
       <div class="legend" id="stripLegend"></div>
     </section>
-
-    <section class="card">
-      <div class="card-head">
-        <div>
-          <h2>Contract vs Real Payment Behavior</h2>
-          <div class="hint">A customer's contract (Full Pay vs Minimum Pay) often differs from how they actually pay — click any flow to inspect those customers</div>
-        </div>
-        <div class="toggle-group" id="alluvialModeToggle">
-          <button class="tbtn active" data-mode="count">By Customers</button>
-          <button class="tbtn" data-mode="spend">By Monthly Spend</button>
-        </div>
-      </div>
-      <div class="alluvial-kpis" id="alluvialKpis"></div>
-      <div id="alluvialBox"></div>
-    </section>
   </div>
 
   <!-- ==================== TAB 1B: AI CUSTOMER SEGMENT PROFILES & COMPARISON ==================== -->
@@ -3748,7 +3949,7 @@ __LIVE_CSS__
           </div>
           <div class="seg-chart-card">
             <h3>Preferred Purchase Channels (Pie)</h3>
-            <div class="hint">Breakdown across In-Store POS, Online, TWINT Mobile &amp; Cross-Border · incl. Tokens Used (Token_used vs Card_used)</div>
+            <div class="hint">Breakdown across In-Store POS, Online, TWINT Mobile &amp; Cross-Border · incl. Tokens Used &amp; Non-Wallet/Token Customers</div>
             <div id="segChannelPieChart"></div>
           </div>
           <div class="seg-chart-card">
@@ -3786,13 +3987,13 @@ __LIVE_CSS__
     </section>
   </div>
 
-  <!-- ==================== TAB 1C: RULE-BASED CUSTOMER SEGMENTATION (ISSUE #21) ==================== -->
+  <!-- ==================== TAB 1C: RULE-BASED CUSTOMER SEGMENTATION (ISSUES #21 & #27) ==================== -->
   <div class="tab-panel" id="panel-rules">
     <section class="card">
       <div class="card-head">
         <div>
           <h2>Rule-Based Customer Segmentation — Select a Segment Profile</h2>
-          <div class="hint">Priority order: 1. High-Value / High-Engagement &gt; 2. Travel-Oriented &gt; 3. Frequent Shoppers &gt; 4. Declining Activity &gt; 5. Others · Each customer belongs to one primary segment</div>
+          <div class="hint">Priority order: 1. High-Value / High-Engagement &gt; 2. Travel-Oriented &gt; 3. Revolver &gt; 4. Frequent Shoppers &gt; 5. Declining Activity &gt; 6. Others · Each customer belongs to one primary segment</div>
         </div>
       </div>
       <div class="seg-picker-grid" id="ruleSegProfilePicker"></div>
@@ -3809,7 +4010,7 @@ __LIVE_CSS__
           </div>
           <div class="seg-chart-card">
             <h3>Preferred Purchase Channels (Pie)</h3>
-            <div class="hint">Breakdown across In-Store POS, Online, TWINT Mobile &amp; Cross-Border · incl. Tokens Used (Token_used vs Card_used)</div>
+            <div class="hint">Breakdown across In-Store POS, Online, TWINT Mobile &amp; Cross-Border · incl. Tokens Used &amp; Non-Wallet/Token Customers</div>
             <div id="ruleChannelPieChart"></div>
           </div>
           <div class="seg-chart-card">
@@ -3828,8 +4029,8 @@ __LIVE_CSS__
           <div class="hint">Compare customer size, 12m &amp; monthly spend, 6m purchase frequency, recency, travel share, spend trend, channels, categories, and AI actions</div>
         </div>
         <div class="toggle-group" id="ruleSegCompareModeToggle">
-          <button class="tbtn" data-mode="focus" type="button">Focus 4 Segments</button>
-          <button class="tbtn active" data-mode="all" type="button">All 5 Segments</button>
+          <button class="tbtn" data-mode="focus" type="button">Focus 5 Segments</button>
+          <button class="tbtn active" data-mode="all" type="button">All 6 Segments</button>
         </div>
       </div>
       <div class="cmp-chips" id="ruleSegCompareChips"></div>
@@ -3840,7 +4041,7 @@ __LIVE_CSS__
       <div class="card-head">
         <div>
           <h2>Rule-Based Segment Names, Priority Order &amp; Business Definitions</h2>
-          <div class="hint">Plain-English definitions and deterministic threshold rules evaluated in priority order (1 &rarr; 5) so every customer receives one primary segment</div>
+          <div class="hint">Plain-English definitions and deterministic threshold rules evaluated in priority order (1 &rarr; 6) so every customer receives one primary segment</div>
         </div>
       </div>
       <div class="def-grid" id="ruleDefinitionsGrid"></div>
@@ -3949,6 +4150,7 @@ __LIVE_CSS__
         <select id="fSp"><option value="">All Spending Habits</option></select>
         <select id="fTr"><option value="">All Trends</option></select>
         <select id="fFp"><option value="">All Contracts</option><option value="FULL">Full-Pay Contract</option><option value="MINP">Min-Pay Contract</option></select>
+        <select id="fTokenFlag"><option value="">All Wallet / Token Usage</option><option value="CARD_ONLY">Not Using Wallet / Token (Card_used)</option><option value="TOKEN_USED">Using Wallet / Token (Token_used)</option></select>
         <input type="checkbox" id="fOut" style="display:none" />
         <input type="checkbox" id="fWatch" style="display:none" />
         <input type="checkbox" id="fHidden" style="display:none" />
@@ -4116,7 +4318,6 @@ let stripAxis = "customer_segment";
 let pcaAxis = "seg6";
 let pcaHighlight = null;
 let selectedAccountId = null;
-let alluvialMode = "count";
 let hmMode = "count";
 let profileAxis = "customer_segment";
 let explorerView = "customers";
@@ -4548,6 +4749,10 @@ function applyFilter(patch, {jumpToCustomers = true} = {}) {
   if ("sp" in patch) document.getElementById("fSp").value = patch.sp || "";
   if ("tr" in patch) document.getElementById("fTr").value = patch.tr || "";
   if ("fp" in patch) document.getElementById("fFp").value = patch.fp || "";
+  if ("tokenFlag" in patch) {
+    const tfEl = document.getElementById("fTokenFlag");
+    if (tfEl) tfEl.value = patch.tokenFlag || "";
+  }
   if ("st" in patch) document.getElementById("fStructType").value = patch.st || "";
   if ("ast" in patch) document.getElementById("fAcctStatus").value = patch.ast || "";
   if ("out" in patch) document.getElementById("fOut").checked = !!patch.out;
@@ -4584,7 +4789,7 @@ function clearFilters() {
   const gInp = document.getElementById("globalCustomerSearchInput");
   if (gInp) gInp.value = "";
   closeGlobalSearchDropdown();
-  applyFilter({seg6:"", ruleSeg:"", pay:"", sp:"", tr:"", fp:"", st:"", ast:"", out:false, watch:false, hidden:false, multi:false, q:"", idQ:"", firstQ:"", lastQ:""}, {jumpToCustomers:false});
+  applyFilter({seg6:"", ruleSeg:"", pay:"", sp:"", tr:"", fp:"", tokenFlag:"", st:"", ast:"", out:false, watch:false, hidden:false, multi:false, q:"", idQ:"", firstQ:"", lastQ:""}, {jumpToCustomers:false});
   if (activeTab === "technical") renderPCA();
 }
 
@@ -4595,6 +4800,8 @@ function syncPresetButtons() {
   const fs = document.getElementById("fSp").value;
   const ft = document.getElementById("fTr").value;
   const fc = document.getElementById("fFp").value;
+  const ftokEl = document.getElementById("fTokenFlag");
+  const ftok = ftokEl ? ftokEl.value : "";
   const fst = document.getElementById("fStructType").value;
   const fast = document.getElementById("fAcctStatus").value;
   const fo = document.getElementById("fOut").checked;
@@ -4602,12 +4809,12 @@ function syncPresetButtons() {
   const fh = document.getElementById("fHidden").checked;
   const fm = document.getElementById("fMulti").checked;
   let active = "";
-  if (!f6 && !fr && !fp && !fs && !ft && !fc && !fst && !fast && !fo && !fw && !fh && !fm) active = "all";
-  else if (fm && !f6 && !fr && !fp && !fs && !ft && !fc && !fst && !fast && !fo && !fw && !fh) active = "multi";
-  else if (fw && !f6 && !fr && !fp && !fs && !ft && !fc && !fst && !fast && !fo && !fh && !fm) active = "watch";
-  else if (fh && !f6 && !fr && !fp && !fs && !ft && !fc && !fst && !fast && !fo && !fw && !fm) active = "hidden";
-  else if (fc === "MINP" && fp === "TRANSACTOR" && !f6 && !fr && !fs && !ft && !fst && !fast && !fo && !fw && !fh && !fm) active = "upgrade";
-  else if (fo && !f6 && !fr && !fp && !fs && !ft && !fc && !fst && !fast && !fw && !fh && !fm) active = "outlier";
+  if (!f6 && !fr && !fp && !fs && !ft && !fc && !ftok && !fst && !fast && !fo && !fw && !fh && !fm) active = "all";
+  else if (fm && !f6 && !fr && !fp && !fs && !ft && !fc && !ftok && !fst && !fast && !fo && !fw && !fh) active = "multi";
+  else if (fw && !f6 && !fr && !fp && !fs && !ft && !fc && !ftok && !fst && !fast && !fo && !fh && !fm) active = "watch";
+  else if (fh && !f6 && !fr && !fp && !fs && !ft && !fc && !ftok && !fst && !fast && !fo && !fw && !fm) active = "hidden";
+  else if (fc === "MINP" && fp === "TRANSACTOR" && !f6 && !fr && !fs && !ft && !ftok && !fst && !fast && !fo && !fw && !fh && !fm) active = "upgrade";
+  else if (fo && !f6 && !fr && !fp && !fs && !ft && !fc && !ftok && !fst && !fast && !fw && !fh && !fm) active = "outlier";
   document.querySelectorAll("#presetRow .preset-btn").forEach(b => b.classList.toggle("active", b.dataset.preset === active));
 }
 
@@ -4689,7 +4896,7 @@ function initControls() {
   document.querySelectorAll("#presetRow .preset-btn").forEach(btn => {
     btn.onclick = () => {
       const p = btn.dataset.preset;
-      if (p === "all") applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", st:"", out:false, watch:false, hidden:false, multi:false, q:"", idQ:"", firstQ:"", lastQ:""}, {jumpToCustomers:false});
+      if (p === "all") applyFilter({seg6:"", ruleSeg:"", pay:"", sp:"", tr:"", fp:"", tokenFlag:"", st:"", out:false, watch:false, hidden:false, multi:false, q:"", idQ:"", firstQ:"", lastQ:""}, {jumpToCustomers:false});
       else if (p === "multi") applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", st:"", out:false, watch:false, hidden:false, multi:true}, {jumpToCustomers:false});
       else if (p === "watch") applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", st:"", out:false, watch:true, hidden:false, multi:false}, {jumpToCustomers:false});
       else if (p === "hidden") applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", st:"", out:false, watch:false, hidden:true, multi:false}, {jumpToCustomers:false});
@@ -4709,6 +4916,8 @@ function initControls() {
   fillSel("fSp", DATA.axes.spend_persona);
   fillSel("fTr", DATA.axes.trajectory_class);
   document.getElementById("fFp").onchange = () => { currentPage = 1; syncPresetButtons(); renderExplorer(); };
+  const fTokEl = document.getElementById("fTokenFlag");
+  if (fTokEl) fTokEl.onchange = () => { currentPage = 1; syncPresetButtons(); renderExplorer(); };
   document.getElementById("fStructType").onchange = () => { currentPage = 1; syncPresetButtons(); renderExplorer(); };
   document.getElementById("fAcctStatus").onchange = () => { currentPage = 1; syncPresetButtons(); renderExplorer(); };
   document.getElementById("searchInput").oninput = () => { currentPage = 1; renderExplorer(); };
@@ -4734,7 +4943,6 @@ function initControls() {
   };
   bindToggle("stripAxisToggle", b => { stripAxis = b.dataset.axis; renderShiftStrip(); });
   bindToggle("pcaColorToggle", b => { pcaAxis = b.dataset.axis; pcaHighlight = null; renderPCA(); });
-  bindToggle("alluvialModeToggle", b => { alluvialMode = b.dataset.mode; renderAlluvial(DATA.datasets[currentDs]); });
   bindToggle("hmModeToggle", b => { hmMode = b.dataset.mode; renderHeatmap(DATA.datasets[currentDs]); });
   bindToggle("profileAxisToggle", b => { profileAxis = b.dataset.axis; renderProfiles(); });
   bindToggle("explorerViewToggle", b => { setExplorerView(b.dataset.view); });
@@ -4829,13 +5037,7 @@ function renderHeroAndKPIs(ds) {
   const churnCustPct = (p.churn_risk_pct ?? ((churnCustCnt / totCust) * 100)).toFixed(1);
   const churnDef = p.churn_risk_definition || "Sustained spend/frequency drop or >90 days inactive";
 
-  const custAlluv = ds.customer_alluvial || {};
-  const hiddenCustCnt = custAlluv.hidden_risk_customers ?? p.hidden_risk_customers ?? p.hidden_risk_count ?? 0;
-  const hiddenCustLim = custAlluv.hidden_risk_limit ?? p.hidden_risk_customer_limit ?? p.hidden_risk_limit ?? 0;
-  const silentCustCnt = custAlluv.silent_good_customers ?? p.silent_good_customers ?? p.silent_good_count ?? 0;
-  const silentCustSp = custAlluv.silent_good_spend ?? p.silent_good_customer_spend ?? p.silent_good_spend ?? 0;
-
-  // Segment summary bullet synced with #overviewSegModeToggle (AI Clustering 6 vs Rule-Based 5)
+  // Segment summary bullet synced with #overviewSegModeToggle (AI Clustering 6 vs Rule-Based 6)
   const segOrder = isRuleMode ? (DATA.ruleSegments || []) : (DATA.axes.customer_segment || []);
   const segDetails = isRuleMode ? (ds.rule_segment_details || {}) : (ds.segment_details || {});
   const sortedSegs = segOrder
@@ -4844,14 +5046,15 @@ function renderHeroAndKPIs(ds) {
   const topSegObj = sortedSegs[0] || { key: "", count: 0, share: 0 };
   const topSegTxt = topSegObj.key ? `${lbl(topSegObj.key)} (${topSegObj.count.toLocaleString()} customers, ${topSegObj.share.toFixed(1)}%)` : "—";
   const decObj = segDetails["DECLINING_ACTIVITY"];
-  const revObj = !isRuleMode ? segDetails["REVOLVER"] : null;
+  const revObj = segDetails["REVOLVER"];
   const hvObj = segDetails["HIGH_VALUE_HIGH_ENGAGEMENT"];
-  const modeTag = isRuleMode ? "Rule-Based (5)" : "AI Clustering (6)";
+  const modeTag = isRuleMode ? "Rule-Based (6)" : "AI Clustering (6)";
   let segWatchExtras = "";
   if (isRuleMode) {
     const hvTxt = hvObj ? `, <strong>${Number(hvObj.customer_count || 0).toLocaleString()} High-Value (${Number(hvObj.customer_share_pct || 0).toFixed(1)}%)</strong>` : "";
+    const rvTxt = revObj ? `, <strong>${Number(revObj.customer_count || 0).toLocaleString()} Revolvers (${Number(revObj.customer_share_pct || 0).toFixed(1)}%)</strong>` : "";
     const dcTxt = decObj ? ` and <strong>${Number(decObj.customer_count || 0).toLocaleString()} Declining Activity (${Number(decObj.customer_share_pct || 0).toFixed(1)}%)</strong>` : "";
-    segWatchExtras = `${hvTxt}${dcTxt}`;
+    segWatchExtras = `${hvTxt}${rvTxt}${dcTxt}`;
   } else {
     const rvTxt = revObj ? `, with <strong>${Number(revObj.customer_count || 0).toLocaleString()} Revolvers (${Number(revObj.customer_share_pct || 0).toFixed(1)}%)</strong>` : "";
     const dcTxt = decObj ? ` and <strong>${Number(decObj.customer_count || 0).toLocaleString()} Declining Activity (${Number(decObj.customer_share_pct || 0).toFixed(1)}%)</strong>` : "";
@@ -4882,7 +5085,6 @@ function renderHeroAndKPIs(ds) {
       <li><strong>Customers, Spend &amp; Revenue (${esc(periodLbl)}):</strong> <strong>${totCust.toLocaleString()} distinct customers</strong> generating <strong>${fmtChf(p.total_spend)}/mo</strong> spend and <strong>${fmtChf(totRev)}</strong> segment revenue (<strong>${fmtChfPrecise(revPerCust)}/customer</strong>; total revenue ÷ distinct customers in ${esc(currLbl)}).</li>
       <li><strong>Segment Mix (${esc(modeTag)}):</strong> Largest customer segment is <strong>${esc(topSegTxt)}</strong>${segWatchExtras}.</li>
       <li><strong>Payment Health &amp; Churn Risk (${esc(periodLbl)}):</strong> <strong>${fullCustPct}%</strong> of customers (${fullCustCnt.toLocaleString()}) pay in full, while <strong>${churnCustPct}%</strong> (<strong>${churnCustCnt.toLocaleString()} customers</strong>) are at risk of churn (<em>${esc(churnDef)}</em>).</li>
-      <li><strong>Contract vs. Behavior (${esc(currLbl)}):</strong> <strong>${hiddenCustCnt.toLocaleString()} Full-Pay customers</strong> show payment stress (<strong>${fmtChf(hiddenCustLim)}</strong> credit limit), while <strong>${silentCustCnt.toLocaleString()} Min-Pay customers</strong> consistently pay in full (<strong>${fmtChf(silentCustSp)}/mo</strong> upsell base).</li>
       ${compareLiHtml}
     </ul>
     <div class="hero-sub">${esc(ds.description || "")}</div>`;
@@ -4917,17 +5119,11 @@ function renderHeroAndKPIs(ds) {
       <div class="label">Customers at Risk of Churn (${esc(periodLbl)})</div>
       <div class="val">${churnCustPct}% ${churnDelta}</div>
       <div class="sub">${churnCustCnt.toLocaleString()} customers · ${esc(churnDef)}</div>
-    </div>
-    <div class="kpi warn clickable" id="kpiMismatch" role="button" tabindex="0">
-      <div class="label">Contract vs Behavior (Customers)</div>
-      <div class="val">${hiddenCustCnt} risk · ${silentCustCnt} upgrade</div>
-      <div class="sub">${fmtChf(hiddenCustLim)} limit on stressed Full-Pay customers · Click to view</div>
     </div>`;
 
   document.getElementById("kpiCustomers").onclick = () => applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", out:false, watch:false, hidden:false, multi:false, view:"customers"});
   document.getElementById("kpiHealthy").onclick = () => applyFilter({seg6:"", pay:"TRANSACTOR", sp:"", tr:"", fp:"", out:false, watch:false, hidden:false, multi:false, view:"customers"});
   document.getElementById("kpiWatch").onclick = () => applyFilter({seg6:"", pay:"", sp:"", tr:"SILENT_ATTRITION", fp:"", out:false, watch:false, hidden:false, multi:false, view:"customers"});
-  document.getElementById("kpiMismatch").onclick = () => applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", out:false, watch:false, hidden:true, multi:false, view:"customers"});
 
   // Technical tab trust strip
   const d = ds.diagnostics, q = ds.cluster_quality;
@@ -5190,11 +5386,107 @@ function renderTokensUsedSectionHtml(list, totalTxns, tokensUsed) {
   </div>`;
 }
 
+function renderNonTokenCustomersSectionHtml(tokensUsed) {
+  const tu = (tokensUsed && typeof tokensUsed === "object") ? tokensUsed : {};
+  const custTot = Number(tu.customer_count || 0);
+  const nonTokCnt = Number(tu.non_token_customer_count || 0);
+  const nonTokPct = Number(tu.non_token_customer_pct || 0);
+  const tokCustCnt = Number(tu.token_customer_count || Math.max(0, custTot - nonTokCnt));
+  const tokCustPct = Number(tu.token_customer_pct || (custTot > 0 ? Math.max(0, 100 - nonTokPct) : 0));
+  const activeCardCnt = Number(tu.card_only_active_customer_count || 0);
+  const noTxnCnt = Number(tu.no_txn_customer_count || 0);
+  const list = Array.isArray(tu.non_token_customers) ? tu.non_token_customers : [];
+
+  const renderCustRow = c => {
+    const cTx = Number(c.card_used_txns || 0);
+    const cSp = Number(c.card_used_spend_chf || 0);
+    const statTxt = cTx > 0
+      ? `${cTx.toLocaleString()} ${cTx === 1 ? "txn" : "txns"} &middot; ${fmtChf(cSp)}`
+      : `0 purchase txns`;
+    return `<button type="button" class="non-token-cust-item" data-non-token-cid="${esc(c.cid)}" title="Click to open Customer 360° drill-down for ${esc(c.name)} (${esc(c.cid)})">
+      <span style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap">
+        <strong>${esc(c.name || c.cid)}</strong>
+        <span class="mono" style="color:var(--accent);font-size:10.5px">${esc(c.cid)}</span>
+      </span>
+      <span class="tokens-used-chip"><strong>Card_used</strong> &middot; ${statTxt}</span>
+    </button>`;
+  };
+
+  let bodyHtml = "";
+  if (custTot <= 0) {
+    bodyHtml = `<div class="hint" style="font-size:11px">No customers assigned to this segment.</div>`;
+  } else if (nonTokCnt <= 0) {
+    bodyHtml = `<div class="hint" style="font-size:11px">0 of ${custTot.toLocaleString()} customers (0.0%) &mdash; every customer in this segment uses wallet/token (<strong>Token_used</strong>).</div>`;
+  } else {
+    const previewLimit = 6;
+    const headItems = list.slice(0, previewLimit).map(renderCustRow).join("");
+    const restItems = list.length > previewLimit ? list.slice(previewLimit).map(renderCustRow).join("") : "";
+    const splitNote = (noTxnCnt > 0 && activeCardCnt > 0)
+      ? `<div class="hint" style="font-size:10.5px;margin-bottom:4px">${activeCardCnt.toLocaleString()} w/ Card_used purchases &middot; ${noTxnCnt.toLocaleString()} w/ 0 purchase txns &middot; ${tokCustCnt.toLocaleString()} (${tokCustPct.toFixed(1)}%) use Wallet/Token</div>`
+      : `<div class="hint" style="font-size:10.5px;margin-bottom:4px">Token flag: <strong>Card_used</strong> (0 Token_used txns) &middot; ${tokCustCnt.toLocaleString()} (${tokCustPct.toFixed(1)}%) use Wallet/Token</div>`;
+    const moreBtn = restItems
+      ? `<button type="button" class="btn-outline" data-toggle-non-token-more="1" style="padding:2px 8px;font-size:10.5px">Show all ${list.length.toLocaleString()} customers</button>`
+      : `<span></span>`;
+    bodyHtml = `${splitNote}
+      <div class="non-token-cust-list">${headItems}</div>
+      ${restItems ? `<div class="non-token-cust-list" data-non-token-more-list="1" hidden style="margin-top:5px">${restItems}</div>` : ""}
+      <div class="non-token-actions">
+        ${moreBtn}
+        <button type="button" class="drill-link" data-filter-non-token="1" style="font-size:11px">Filter ${nonTokCnt.toLocaleString()} non-token ${nonTokCnt === 1 ? "customer" : "customers"} in Lookup &rarr;</button>
+      </div>`;
+  }
+
+  return `<div class="non-token-customers-section" data-section="non-token-customers">
+    <div class="tokens-used-head" style="margin-bottom:4px">
+      <span class="tokens-used-title">Customers Not Using Wallet / Token</span>
+      <span class="tokens-used-rule"><strong>${nonTokCnt.toLocaleString()}</strong> / ${custTot.toLocaleString()} customers (<strong>${nonTokPct.toFixed(1)}%</strong>)</span>
+    </div>
+    ${bodyHtml}
+  </div>`;
+}
+
+function bindPieNonTokenHandlers(pieEl, segOpts = {}) {
+  if (!pieEl) return;
+  pieEl.querySelectorAll("[data-non-token-cid]").forEach(btn => {
+    btn.onclick = () => {
+      const cid = btn.dataset.nonTokenCid;
+      if (cid) openCustomerDrilldown(cid, null, { jumpToCustomers: true });
+    };
+  });
+  const moreBtn = pieEl.querySelector("[data-toggle-non-token-more]");
+  const moreList = pieEl.querySelector("[data-non-token-more-list]");
+  if (moreBtn && moreList) {
+    const totalShown = pieEl.querySelectorAll("[data-non-token-cid]").length;
+    moreBtn.onclick = () => {
+      moreList.hidden = !moreList.hidden;
+      moreBtn.textContent = moreList.hidden
+        ? `Show all ${totalShown.toLocaleString()} customers`
+        : "Show top 6";
+    };
+  }
+  const filtBtn = pieEl.querySelector("[data-filter-non-token]");
+  if (filtBtn) {
+    filtBtn.onclick = () => applyFilter({
+      seg6: segOpts.seg6 || "",
+      ruleSeg: segOpts.ruleSeg || "",
+      tokenFlag: "CARD_ONLY",
+      pay: "",
+      sp: "",
+      tr: "",
+      fp: "",
+      out: false,
+      watch: false,
+      hidden: false,
+    });
+  }
+}
+
 function renderSegmentPieChartHtml(channels, totalTxns, tokensUsed) {
   const list = channels || [];
   if (!totalTxns || !list.some(c => c.share_pct > 0)) {
     return `<div class="hint" style="padding:18px 0">No channel transactions recorded for this segment.</div>` +
-      renderTokensUsedSectionHtml(list, 0, tokensUsed);
+      renderTokensUsedSectionHtml(list, 0, tokensUsed) +
+      renderNonTokenCustomersSectionHtml(tokensUsed);
   }
   const cx = 74, cy = 74, r = 60, innerR = 28;
   let angle = -Math.PI / 2;
@@ -5236,7 +5528,9 @@ function renderSegmentPieChartHtml(channels, totalTxns, tokensUsed) {
       <strong>${ch.share_pct.toFixed(1)}%</strong>
     </div>`;
   }).join("")}</div>`;
-  return `<div class="pie-layout">${svg}${legend}</div>` + renderTokensUsedSectionHtml(list, totalTxns, tokensUsed);
+  return `<div class="pie-layout">${svg}${legend}</div>` +
+    renderTokensUsedSectionHtml(list, totalTxns, tokensUsed) +
+    renderNonTokenCustomersSectionHtml(tokensUsed);
 }
 
 function renderSegmentLineChartSvg(trend, segColor) {
@@ -5327,6 +5621,7 @@ function renderSegmentComparison(ds) {
     ["Active Months & Digital Share", s => `${(details[s]?.active_cycle_pct || 0).toFixed(0)}% active · ${(details[s]?.digital_engagement_pct || 0).toFixed(0)}% digital`],
     ["Preferred Channel", s => esc(details[s]?.preferred_channel || "—")],
     ["Tokens Used (Token_used / Card_used)", s => `<strong>${Number(details[s]?.token_used_pct || 0).toFixed(1)}%</strong> Token_used · <span style="color:var(--muted)">${Number(details[s]?.card_used_pct || 0).toFixed(1)}% Card_used</span>`],
+    ["Customers Not Using Wallet / Token", s => `<strong>${Number(details[s]?.non_token_customer_count || 0).toLocaleString()}</strong> / ${Number(details[s]?.customer_count || 0).toLocaleString()} <span style="color:var(--muted)">(${Number(details[s]?.non_token_customer_pct || 0).toFixed(1)}% Card_used only)</span>`],
     ["Top Spend Category", s => esc(details[s]?.top_category || "—")],
     ["Card Mix (Classic/Silver/Gold/Plat.)", s => (details[s]?.card_tier_breakdown || []).map(t => `${esc(t.tier)} ${Number(t.share_pct || 0).toFixed(0)}%`).join(" · ") || "—"],
     ["Repayment & Limit Used", s => `${(details[s]?.full_pay_pct || 0).toFixed(0)}% full-pay · ${(details[s]?.avg_utilization_pct || 0).toFixed(0)}% used`],
@@ -5470,7 +5765,10 @@ function renderSegmentProfilesTab(ds) {
   const barEl = document.getElementById("segCategoryBarChart");
   if (barEl) barEl.innerHTML = renderSegmentBarChartSvg(d.categories || [], segCol);
   const pieEl = document.getElementById("segChannelPieChart");
-  if (pieEl) pieEl.innerHTML = renderSegmentPieChartHtml(d.channels || [], d.total_txns || 0, d.tokens_used);
+  if (pieEl) {
+    pieEl.innerHTML = renderSegmentPieChartHtml(d.channels || [], d.total_txns || 0, d.tokens_used);
+    bindPieNonTokenHandlers(pieEl, { seg6: activeSegmentProfile, ruleSeg: "" });
+  }
   const lineEl = document.getElementById("segTrendLineChart");
   if (lineEl) lineEl.innerHTML = renderSegmentLineChartSvg(d.monthly_trend || [], segCol);
 
@@ -5532,10 +5830,12 @@ function renderRuleSegmentComparison(ds) {
     ["6m Txns (txn_count_6m)", s => `<strong>${(details[s]?.avg_txn_count_6m || 0).toFixed(1)}</strong> txns <span style="color:var(--muted)">(${(details[s]?.avg_monthly_txns || 0).toFixed(1)}/mo)</span>`],
     ["Recency (days_since_last_txn)", s => `${(details[s]?.median_recency_days || 0).toFixed(0)} days <span style="color:var(--muted)">(avg ${(details[s]?.avg_recency_days || 0).toFixed(1)}d)</span>`],
     ["Travel Share (travel_spend_share)", s => `${(details[s]?.avg_travel_spend_share_pct || 0).toFixed(1)}%`],
+    ["Revolving History (payment_history)", s => `${(details[s]?.avg_revolver_months_24m || 0).toFixed(1)} / 24m <span style="color:var(--muted)">(${(details[s]?.revolver_customer_pct || 0).toFixed(0)}% M / 1–9)</span>`],
     ["Spend Trend vs Prior (spend_trend)", s => fmtTrend(details[s]?.median_spend_trend_pct || 0)],
     ["Active Months & Digital Share", s => `${(details[s]?.active_cycle_pct || 0).toFixed(0)}% active · ${(details[s]?.digital_engagement_pct || 0).toFixed(0)}% digital`],
     ["Preferred Channel", s => esc(details[s]?.preferred_channel || "—")],
     ["Tokens Used (Token_used / Card_used)", s => `<strong>${Number(details[s]?.token_used_pct || 0).toFixed(1)}%</strong> Token_used · <span style="color:var(--muted)">${Number(details[s]?.card_used_pct || 0).toFixed(1)}% Card_used</span>`],
+    ["Customers Not Using Wallet / Token", s => `<strong>${Number(details[s]?.non_token_customer_count || 0).toLocaleString()}</strong> / ${Number(details[s]?.customer_count || 0).toLocaleString()} <span style="color:var(--muted)">(${Number(details[s]?.non_token_customer_pct || 0).toFixed(1)}% Card_used only)</span>`],
     ["Top Product / Spend Category", s => esc(details[s]?.top_category || "—")],
     ["Risk or Opportunity", s => {
       const ins = details[s]?.ai_insights || {};
@@ -5685,7 +5985,10 @@ function renderRuleSegmentsTab(ds) {
   const barEl = document.getElementById("ruleCategoryBarChart");
   if (barEl) barEl.innerHTML = renderSegmentBarChartSvg(d.categories || [], segCol);
   const pieEl = document.getElementById("ruleChannelPieChart");
-  if (pieEl) pieEl.innerHTML = renderSegmentPieChartHtml(d.channels || [], d.total_txns || 0, d.tokens_used);
+  if (pieEl) {
+    pieEl.innerHTML = renderSegmentPieChartHtml(d.channels || [], d.total_txns || 0, d.tokens_used);
+    bindPieNonTokenHandlers(pieEl, { seg6: "", ruleSeg: activeRuleSegmentProfile });
+  }
   const lineEl = document.getElementById("ruleTrendLineChart");
   if (lineEl) lineEl.innerHTML = renderSegmentLineChartSvg(d.monthly_trend || [], segCol);
 
@@ -5794,113 +6097,6 @@ function renderShiftStrip() {
   document.getElementById("stripLegend").innerHTML = keys.map(k =>
     `<span class="leg-chip" style="cursor:default"><span class="dot" style="background:${colOf(k)}"></span>${esc(lbl(k))}</span>`
   ).join("");
-}
-
-function renderAlluvial(ds) {
-  const contracts = ["FULL", "MINP"];
-  const pays = DATA.axes.payment_class;
-  const pInfo = ds.portfolio;
-  const srcAlluv = ds.customer_alluvial || ds.alluvial;
-  const flows = alluvialMode === "spend" ? srcAlluv.spend : srcAlluv.counts;
-  const flowCounts = srcAlluv.counts;
-  const totalW = Object.values(flows).reduce((s, v) => s + v, 0);
-  const hidCnt = srcAlluv.hidden_risk_customers ?? pInfo.hidden_risk_customers ?? pInfo.hidden_risk_count ?? 0;
-  const hidLim = srcAlluv.hidden_risk_limit ?? pInfo.hidden_risk_customer_limit ?? pInfo.hidden_risk_limit ?? 0;
-  const silCnt = srcAlluv.silent_good_customers ?? pInfo.silent_good_customers ?? pInfo.silent_good_count ?? 0;
-  const silSp = srcAlluv.silent_good_spend ?? pInfo.silent_good_customer_spend ?? pInfo.silent_good_spend ?? 0;
-
-  document.getElementById("alluvialKpis").innerHTML = `
-    <div class="akpi" id="akHidden" style="border-left:4px solid var(--danger)" role="button" tabindex="0">
-      <span style="color:var(--danger);font-weight:700">Hidden Risk · On Full-Pay Contract, But Struggling</span>
-      <strong>${hidCnt.toLocaleString()} ${hidCnt===1?"customer":"customers"} · ${fmtChf(hidLim)} credit limit</strong>
-      <span style="color:var(--muted);font-size:11.5px">Click to inspect these customers in Customer Lookup</span>
-    </div>
-    <div class="akpi" id="akSilent" style="border-left:4px solid var(--ok)" role="button" tabindex="0">
-      <span style="color:var(--ok);font-weight:700">Upgrade Opportunity · On Min-Pay Contract, Always Pays Full</span>
-      <strong>${silCnt.toLocaleString()} ${silCnt===1?"customer":"customers"} · ${fmtChf(silSp)}/mo spend</strong>
-      <span style="color:var(--muted);font-size:11.5px">Click to inspect these customers in Customer Lookup</span>
-    </div>`;
-  document.getElementById("akHidden").onclick = () => applyFilter({seg6:"", fp:"", pay:"", sp:"", tr:"", out:false, watch:false, hidden:true, multi:false, view:"customers"});
-  document.getElementById("akSilent").onclick = () => applyFilter({seg6:"", fp:"MINP", pay:"TRANSACTOR", sp:"", tr:"", out:false, watch:false, hidden:false, multi:false, view:"customers"});
-
-  const W = 640, H = 290, leftX = 128, rightX = 365, barW = 14, padY = 16, gap = 10;
-  const leftTot = {}, rightTot = {}, leftCnt = {}, rightCnt = {};
-  contracts.forEach(c => { leftTot[c] = 0; leftCnt[c] = 0; });
-  pays.forEach(p => { rightTot[p] = 0; rightCnt[p] = 0; });
-  Object.entries(flows).forEach(([k, v]) => {
-    const [c, p] = k.split("|");
-    if (leftTot[c] !== undefined) { leftTot[c] += v; leftCnt[c] += (flowCounts[k] || 0); }
-    if (rightTot[p] !== undefined) { rightTot[p] += v; rightCnt[p] += (flowCounts[k] || 0); }
-  });
-
-  const usableH = H - 2 * padY;
-  const layNodes = (keys, totMap) => {
-    const active = keys.filter(k => totMap[k] > 0);
-    const minH = 12;
-    const rawH = active.map(k => Math.max(minH, (totMap[k] / Math.max(1, totalW)) * (usableH - gap * Math.max(0, active.length - 1))));
-    const sumH = rawH.reduce((s, v) => s + v, 0) + gap * Math.max(0, active.length - 1);
-    const compress = sumH > usableH ? usableH / sumH : 1;
-    let y = padY;
-    const pos = {};
-    active.forEach((k, i) => {
-      const h = rawH[i] * compress;
-      pos[k] = { y, h, cur: y };
-      y += h + gap * compress;
-    });
-    return { pos };
-  };
-  const L = layNodes(contracts, leftTot);
-  const R = layNodes(pays, rightTot);
-
-  let svg = `<svg class="alluvial-svg" viewBox="0 0 ${W} ${H}">`;
-  contracts.forEach(c => {
-    pays.forEach(p => {
-      const v = flows[c + "|" + p] || 0;
-      if (!v || !L.pos[c] || !R.pos[p]) return;
-      const lh = Math.max(2, (v / Math.max(1, leftTot[c])) * L.pos[c].h);
-      const rh = Math.max(2, (v / Math.max(1, rightTot[p])) * R.pos[p].h);
-      const y1 = L.pos[c].cur, y2 = R.pos[p].cur;
-      L.pos[c].cur += lh; R.pos[p].cur += rh;
-      const x1 = leftX + barW, x2 = rightX, mx = (x1 + x2) / 2;
-      let fill = "#64748b", op = 0.22;
-      if (c === "FULL" && STRESS_PAY.has(p)) { fill = colOf(p); op = 0.80; }
-      else if (c === "MINP" && p === "TRANSACTOR") { fill = colOf("TRANSACTOR"); op = 0.72; }
-      const d = `M${x1},${y1} C${mx},${y1} ${mx},${y2} ${x2},${y2} L${x2},${y2+rh} C${mx},${y2+rh} ${mx},${y1+lh} ${x1},${y1+lh} Z`;
-      const cntVal = flowCounts[c+"|"+p] || 0;
-      const valTxt = alluvialMode === "spend" ? fmtChf(v) + "/mo" : `${cntVal} ${cntVal===1?"customer":"customers"}`;
-      svg += `<path class="alluvial-ribbon" data-fp="${esc(c)}" data-pay="${esc(p)}" d="${d}" fill="${fill}" opacity="${op}">
-        <title>${esc(c)} contract → ${esc(lbl(p))}: ${esc(valTxt)} (click to inspect customers)</title></path>`;
-    });
-  });
-
-  const textCol = "var(--text)";
-  contracts.forEach(c => {
-    const n = L.pos[c]; if (!n) return;
-    const cLbl = c === "FULL" ? "Full-Pay" : "Min-Pay";
-    svg += `<rect x="${leftX}" y="${n.y}" width="${barW}" height="${n.h}" rx="3" fill="${c==='FULL'?'#38bdf8':'#f59e0b'}"/>`;
-    svg += `<text x="${leftX-8}" y="${n.y+n.h/2}" text-anchor="end" dominant-baseline="middle" fill="${textCol}" font-size="12" font-weight="700">${cLbl} (${leftCnt[c]})</text>`;
-  });
-
-  const rLabels = pays.filter(p => R.pos[p]).map(p => ({ p, y: R.pos[p].y + R.pos[p].h/2, oy: R.pos[p].y + R.pos[p].h/2 }));
-  for (let i = 1; i < rLabels.length; i++) {
-    if (rLabels[i].y - rLabels[i-1].y < 22) rLabels[i].y = rLabels[i-1].y + 22;
-  }
-  const over = rLabels.length ? (rLabels[rLabels.length-1].y - (H - 12)) : 0;
-  if (over > 0) rLabels.forEach(r => { r.y = Math.max(12, r.y - over); });
-
-  rLabels.forEach(({p, y, oy}) => {
-    const n = R.pos[p];
-    svg += `<rect x="${rightX}" y="${n.y}" width="${barW}" height="${n.h}" rx="3" fill="${colOf(p)}"/>`;
-    if (Math.abs(y - oy) > 2) {
-      svg += `<line x1="${rightX+barW+2}" y1="${oy}" x2="${rightX+barW+9}" y2="${y}" stroke="${colOf(p)}" stroke-width="1" opacity="0.7"/>`;
-    }
-    svg += `<text x="${rightX+barW+11}" y="${y}" text-anchor="start" dominant-baseline="middle" fill="${textCol}" font-size="12" font-weight="600">${esc(lbl(p))} (${rightCnt[p]})</text>`;
-  });
-  svg += "</svg>";
-  document.getElementById("alluvialBox").innerHTML = svg;
-  document.querySelectorAll(".alluvial-ribbon").forEach(el => {
-    el.onclick = () => applyFilter({seg6:"", fp: el.dataset.fp, pay: el.dataset.pay, sp:"", tr:"", out:false, watch:false, hidden:false, multi:false, view:"customers"});
-  });
 }
 
 function renderProfiles() {
@@ -6307,8 +6503,8 @@ function renderCustomerDetail() {
       <small>Peak used: ${((c.util || 0) * 100).toFixed(0)}% · Min pay ratio: ${((c.payr || 0) * 100).toFixed(0)}% · Late: ${((c.late || 0) * 100).toFixed(0)}%</small>
     </div>
     <div class="cd-kpi">
-      <span>Behavioral Profile</span>
-      <div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:4px">${segBadges} ${badge(c.pay)} ${badge(c.tr)}</div>
+      <span>Behavioral Profile &amp; Wallet Token Flag</span>
+      <div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:4px">${segBadges} ${badge(c.pay)} ${badge(c.tr)} <span class="struct-tag ${c.token_used ? "owner" : ""}" title="${c.token_used ? `${(c.token_used_txns || 0).toLocaleString()} Token_used / ${(c.card_used_txns || 0).toLocaleString()} Card_used txns` : `0 Token_used txns · ${(c.card_used_txns || 0).toLocaleString()} Card_used txns`}">${c.token_used ? "Token_used" : "Card_used"}</span></div>
     </div>`;
 
   const structs = c.structures || [];
@@ -6673,6 +6869,8 @@ function renderExplorer() {
   const fs = document.getElementById("fSp").value;
   const ft = document.getElementById("fTr").value;
   const fcon = document.getElementById("fFp").value;
+  const ftokEl = document.getElementById("fTokenFlag");
+  const ftok = ftokEl ? ftokEl.value : "";
   const fst = document.getElementById("fStructType").value;
   const fast = document.getElementById("fAcctStatus").value;
   const fo = document.getElementById("fOut").checked;
@@ -6702,6 +6900,7 @@ function renderExplorer() {
       const matchSp = !fs || c.sp === fs || structs.some(s => s.sp === fs);
       const matchTr = !ft || c.tr === ft || structs.some(s => s.tr === ft);
       const matchFp = !fcon || (c.fp_codes || []).includes(fcon);
+      const matchTok = !ftok || (ftok === "CARD_ONLY" ? !c.token_used : !!c.token_used);
       const matchSt = matchStructFilter(c.struct_types || [], c.card_counts, c.kost_n);
       const matchAst = !fast || (fast === "OPEN" ? !c.all_closed : !!c.has_closed);
       const matchOut = !fo || c.out;
@@ -6709,7 +6908,7 @@ function renderExplorer() {
       const matchHidden = !fh || c.hidden;
       const matchMulti = !fm || c.multi_struct;
       const matchQ = matchCustomerSearch(c, searchOpts);
-      return matchSeg6 && matchRuleSeg && matchPay && matchSp && matchTr && matchFp && matchSt && matchAst && matchOut && matchWatch && matchHidden && matchMulti && matchQ;
+      return matchSeg6 && matchRuleSeg && matchPay && matchSp && matchTr && matchFp && matchTok && matchSt && matchAst && matchOut && matchWatch && matchHidden && matchMulti && matchQ;
     });
   } else {
     filtered = ds.accounts.filter(a =>
@@ -6719,6 +6918,7 @@ function renderExplorer() {
       (!fs || a.sp === fs) &&
       (!ft || a.tr === ft) &&
       (!fcon || a.fp === fcon) &&
+      (!ftok || (ftok === "CARD_ONLY" ? !a.token_used : !!a.token_used)) &&
       matchStructFilter([a.struct_type || "PRIVATE"], a.card_counts, a.kost_n) &&
       (!fast || (fast === "OPEN" ? !a.is_closed : !!a.is_closed)) &&
       (!fo || a.out) &&
@@ -6779,6 +6979,7 @@ function renderExplorer() {
   if (fs) chips.push(["Spend: " + lbl(fs), {sp:""}]);
   if (ft) chips.push(["Trend: " + lbl(ft), {tr:""}]);
   if (fcon) chips.push(["Contract: " + (fcon === "FULL" ? "Full-Pay" : "Min-Pay"), {fp:""}]);
+  if (ftok) chips.push(["Token Flag: " + (ftok === "CARD_ONLY" ? "Not Using Wallet/Token (Card_used)" : "Using Wallet/Token (Token_used)"), {tokenFlag:""}]);
   if (fm) chips.push(["Multi-structure", {multi:false}]);
   if (fo) chips.push(["Unusual activity", {out:false}]);
   if (fw) chips.push(["Needs attention", {watch:false}]);
@@ -6848,6 +7049,7 @@ function renderExplorer() {
       const extraTags = [];
       if (c.acct_n > 1 && stTypes.length === 1) extraTags.push(`<span class="struct-tag multi">${c.acct_n} TLAs</span>`);
       if (c.has_virtual) extraTags.push(`<span class="struct-tag virt">Virtual</span>`);
+      extraTags.push(`<span class="struct-tag ${c.token_used ? "owner" : ""}" title="${c.token_used ? `${(c.token_used_txns || 0).toLocaleString()} Token_used txns` : `0 Token_used txns · ${(c.card_used_txns || 0).toLocaleString()} Card_used txns`}">${c.token_used ? "Token_used" : "Card_used"}</span>`);
       const extraSegs = (c.all_seg6 || []).slice(1).map(s => `<span class="sec-tag">+ ${esc(lbl(s))}</span>`).join(" ");
       const roleNote = c.owned_n === 0 && c.cohold_n > 0
         ? `<span class="struct-tag coholder">Co-Holder</span>`
@@ -6919,18 +7121,18 @@ function exportFilteredCsv() {
   };
   let lines = [];
   if (isCustView) {
-    const cols = ["customer_id","first_name","last_name","customer_name","branch_code","language_code","structure_types","owned_accounts","coholder_accounts","total_linked_accounts","kost_count","haka_count","second_card_count","zuka_count","own_cards","total_structure_cards","coholders","multi_structure","structure_tags","primary_segment","all_segments","worst_payment_class","spend_persona","worst_trajectory_class","monthly_spend_chf","credit_limit_chf","current_balance_chf","peak_utilization","min_pay_ratio","max_late_rate","plain_reason"];
+    const cols = ["customer_id","first_name","last_name","customer_name","branch_code","language_code","token_used","token_status","token_used_txns","card_used_txns","structure_types","owned_accounts","coholder_accounts","total_linked_accounts","kost_count","haka_count","second_card_count","zuka_count","own_cards","total_structure_cards","coholders","multi_structure","structure_tags","primary_segment","all_segments","worst_payment_class","spend_persona","worst_trajectory_class","monthly_spend_chf","credit_limit_chf","current_balance_chf","peak_utilization","min_pay_ratio","max_late_rate","plain_reason"];
     lines = [cols.join(",")];
     lastFiltered.forEach(c => {
       const cc = c.card_counts || {};
-      lines.push([c.cid,c.first_name||"",c.last_name||"",c.name,c.branch,c.lang,(c.struct_types||[]).join("; "),c.owned_n,c.cohold_n,c.acct_n,c.kost_n||0,cc.HAKA||0,cc["2.KA"]||0,cc.ZUKA||0,c.own_cards_n,c.struct_cards_n,c.coholders_n,c.multi_struct,(c.struct_tags||[]).join("; "),c.seg6,(c.all_seg6||[]).join("; "),c.pay,c.sp,c.tr,c.spend,c.limit,c.bal,c.util,c.payr,c.late,c.why||""].map(escCsv).join(","));
+      lines.push([c.cid,c.first_name||"",c.last_name||"",c.name,c.branch,c.lang,!!c.token_used,c.token_status||(c.token_used?"Token_used":"Card_used"),c.token_used_txns||0,c.card_used_txns||0,(c.struct_types||[]).join("; "),c.owned_n,c.cohold_n,c.acct_n,c.kost_n||0,cc.HAKA||0,cc["2.KA"]||0,cc.ZUKA||0,c.own_cards_n,c.struct_cards_n,c.coholders_n,c.multi_struct,(c.struct_tags||[]).join("; "),c.seg6,(c.all_seg6||[]).join("; "),c.pay,c.sp,c.tr,c.spend,c.limit,c.bal,c.util,c.payr,c.late,c.why||""].map(escCsv).join(","));
     });
   } else {
-    const cols = ["account_id","tla_id","structure_type","hierarchy_depth","kost_count","haka_count","second_card_count","zuka_count","customer_id","first_name","last_name","customer_name","account_type_code","cards_count","holders_count","customer_linked_accounts","multi_structure","customer_segment","segment_conf","secondary_segments","payment_class","payment_conf","spend_persona","spend_conf","trajectory_class","trajectory_conf","is_outlier","mean_cycle_spend_chf","credit_limit_chf","current_balance_chf","median_utilization","median_pay_ratio","full_pay_rate","missed_or_late_rate","pay_ratio_delta","spend_velocity_ratio","payment_history","fixed_payment_code","segment_code","product","plain_reason","top_drivers"];
+    const cols = ["account_id","tla_id","structure_type","hierarchy_depth","kost_count","haka_count","second_card_count","zuka_count","customer_id","first_name","last_name","customer_name","account_type_code","token_used","token_status","token_used_txns","card_used_txns","cards_count","holders_count","customer_linked_accounts","multi_structure","customer_segment","segment_conf","secondary_segments","payment_class","payment_conf","spend_persona","spend_conf","trajectory_class","trajectory_conf","is_outlier","mean_cycle_spend_chf","credit_limit_chf","current_balance_chf","median_utilization","median_pay_ratio","full_pay_rate","missed_or_late_rate","pay_ratio_delta","spend_velocity_ratio","payment_history","fixed_payment_code","segment_code","product","plain_reason","top_drivers"];
     lines = [cols.join(",")];
     lastFiltered.forEach(a => {
       const cc = a.card_counts || {};
-      lines.push([a.id,a.tla_id||a.id,a.struct_type||"PRIVATE",a.hierarchy_depth||2,a.kost_n||0,cc.HAKA||0,cc["2.KA"]||0,cc.ZUKA||0,a.cid||"",a.first_name||"",a.last_name||"",a.cname||"",a.atype||"",a.cards_n||0,a.holders_n||1,a.cust_accts_n||1,!!a.multi_struct,a.seg6,a.seg6_c,a.sec6||"",a.pay,a.pay_c,a.sp,a.sp_c,a.tr,a.tr_c,a.out,a.spend,a.limit,a.bal||0,a.util,a.payr,a.fpr,a.late,a.pdel,a.svel,a.ph||"",a.fp,a.seg,a.prod,a.why||"",a.drv].map(escCsv).join(","));
+      lines.push([a.id,a.tla_id||a.id,a.struct_type||"PRIVATE",a.hierarchy_depth||2,a.kost_n||0,cc.HAKA||0,cc["2.KA"]||0,cc.ZUKA||0,a.cid||"",a.first_name||"",a.last_name||"",a.cname||"",a.atype||"",!!a.token_used,a.token_status||(a.token_used?"Token_used":"Card_used"),a.token_used_txns||0,a.card_used_txns||0,a.cards_n||0,a.holders_n||1,a.cust_accts_n||1,!!a.multi_struct,a.seg6,a.seg6_c,a.sec6||"",a.pay,a.pay_c,a.sp,a.sp_c,a.tr,a.tr_c,a.out,a.spend,a.limit,a.bal||0,a.util,a.payr,a.fpr,a.late,a.pdel,a.svel,a.ph||"",a.fp,a.seg,a.prod,a.why||"",a.drv].map(escCsv).join(","));
     });
   }
   const blob = new Blob([lines.join("\n")], {type: "text/csv;charset=utf-8"});
@@ -7321,7 +7523,6 @@ function renderAll() {
   renderRuleSegmentsTab(ds);
   renderAxes(ds);
   renderShiftStrip();
-  renderAlluvial(ds);
   renderProfiles();
   renderCustomerDetail();
   renderExplorer();
