@@ -150,6 +150,7 @@ def create_app(
     runtime: LiveRuntime | None = None,
     *,
     config: ServerConfig | None = None,
+    local_synthetic_review: bool = False,
 ) -> Starlette:
     """Create the Starlette ASGI application wired to a LiveRuntime."""
     rt = runtime if runtime is not None else LiveRuntime(config=config)
@@ -242,6 +243,29 @@ def create_app(
     async def reference_mccs_endpoint(_request: Request) -> JSONResponse:
         ref = await anyio.to_thread.run_sync(rt.store.fetch_merchant_categories)
         return JSONResponse(ref)
+
+    pulse_lock = anyio.Lock()
+    pulse_cached = None
+    pulse_until = 0.0
+
+    async def pulse_endpoint(request: Request) -> JSONResponse:
+        from hackathon.eval.pulse import live_review
+        from hackathon.store import InMemoryEventStore
+
+        nonlocal pulse_cached, pulse_until
+        local_demo = (
+            local_synthetic_review and rt.config.demo_generator_enabled
+            and isinstance(rt.store, InMemoryEventStore)
+            and not rt.config.ingest_token and not rt.config.database_url
+            and request.client is not None and request.client.host in {"127.0.0.1", "::1"}
+        )
+        if not local_demo and _resolve_user(request) is None:
+            return JSONResponse({"error": "sign_in_required"}, status_code=401)
+        async with pulse_lock:
+            if pulse_cached is None or time.monotonic() >= pulse_until:
+                pulse_cached = await anyio.to_thread.run_sync(live_review, rt.store)
+                pulse_until = time.monotonic() + (10 if pulse_cached["status"] == "ready" else 0)
+            return JSONResponse(pulse_cached, headers={"Cache-Control": "no-store"})
 
     async def snapshot_endpoint(request: Request) -> JSONResponse:
         try:
@@ -1181,6 +1205,7 @@ def create_app(
         Route("/api/health", health_endpoint, methods=["GET"]),
         Route("/api/dataset/summary", dataset_summary_endpoint, methods=["GET"]),
         Route("/api/reference/mccs", reference_mccs_endpoint, methods=["GET"]),
+        Route("/api/pulse", pulse_endpoint, methods=["GET"]),
         Route("/api/snapshot", snapshot_endpoint, methods=["GET"]),
         Route("/api/series", series_endpoint, methods=["GET"]),
         Route("/api/stream", stream_endpoint, methods=["GET"]),

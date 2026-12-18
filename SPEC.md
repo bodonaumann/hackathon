@@ -347,6 +347,13 @@ The dashboard opens in the UCC prototype light theme from docs/design-system, wi
 ---
 
 
+### [FRAUD-PULSE] Fraud review & transaction anomalies in Live Monitor
+
+- Fraud signature detections preserve detector-generated explanations in payload.fraud_drivers. The suspect flag is a screening result. No ground truth enters the dashboard or model.
+- GET /api/pulse requires authentication. Only the explicitly opted-in local synthetic demo allows loopback access with an in-memory generator, no database and no ingest token. Cache a ready window per worker for 10 seconds to match the visible tab poll interval. Model fitting runs on a worker thread outside ingestion. Pause freezes this review only.
+- Show up to 30 recent flagged transactions (same cap as the fraud ticker) even during warm-up. Use the 4,600 newest events ordered by event time and sequence. Reuse EVAL-3 causal 12-feature behaviour and fit RobustScaler, Isolation Forest, novelty LOF and PCA on the oldest 3,000. Preserve the 1,500 event history gap. Rank the last 100 together for one-percentile resolution. Ties use average ranks. Require at least two models at or above the EVAL-3 90th percentile (median consensus). This live screening criterion replaces retrospective top-N selection only for the review panel. No anomaly affects alerts, fraud scores, GMM assignments or clearing.
+- Display window-relative percentile ranks, rule evidence and observed transaction context separately. Model ranks can change with each update. No rank is reported for transactions outside the scored sample.
+
 ### [FRAUD-UI-1] Live Fraud Surge Radar & Control-Chart Dashboard
 
 - **Cross-tab surge banner & tab awareness (`src/hackathon/report/live_ui.py`):** Sticky top alert banner (`#fraudSurgeBanner`, `role="alert"`, `aria-live="assertive"`, `hidden` by default in `NORMAL` and offline modes) hoisted to `main.firstChild` (`hoistFraudSurgeBanner()` at init and `enableLiveTab()`) so `position: sticky` sticks cleanly at the top across Tabs 1–4 without modifying `dashboard.py`. Displays `ELEVATED` (amber) or `SURGE` (pulsing crimson) plain-English headline (`rate_ratio`, `current_fraud_rate` vs `baseline_fraud_rate`, `window_fraud_chf` at risk), allowlisted signature breakdown chips (`FRAUD_SIGNATURE_LABELS` covering all 7 `ALLOWED_FRAUD_SIGNATURES`), and a one-click **"Filter Fraud Feed"** button (`#fraudSurgeFilterBtn`) that jumps to Tab 4 and filters to fraud. `#tab-live` embeds `#liveTabSurgeBadge` (`hidden` when `NORMAL`) and updates `#liveTabDot` so users on `Overview` or `Customer Lookup` see surges immediately.

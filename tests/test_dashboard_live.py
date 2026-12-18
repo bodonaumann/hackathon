@@ -542,3 +542,14 @@ if (children[0].id !== "fraudSurgeBanner" || children[1].id !== "panel-overview"
 
 
 
+
+
+def test_pulse_live_transaction_review(rendered_html: str) -> None:
+    assert 'id="pulseReview"' in rendered_html
+    assert "Fraud review &amp; transaction anomalies" in rendered_html
+    assert "Pulse Bank" not in rendered_html
+    assert "Pulse anomaly" not in rendered_html
+    assert 'id="pulseRows"' in rendered_html
+    assert 'fetch("/api/pulse"' in rendered_html
+    for label in ("Isolation Forest", "Local Outlier Factor", "PCA", "Rule flags", "Anomalies"):
+        assert label in rendered_html

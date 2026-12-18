@@ -70,6 +70,12 @@ See [`docs/architecture.md`](docs/architecture.md) for the full solution archite
   uv run python -m hackathon.eval.benchmark
   ```
 
+## Local Live Monitor and anomaly detection
+
+After generating a dashboard with the CLI, run `uv run python scripts/live_demo.py out/gmm/dashboard.html` and open `http://127.0.0.1:8766/#live`. Use a synthetic dashboard only. The local demo serves that single report and starts a separate in-memory transaction stream. External ingestion is disabled. Stop it with Ctrl+C.
+
+Under the timeline, **Fraud review & transaction anomalies** compares recent rule flags with Isolation Forest, Local Outlier Factor and PCA. The model scores rank the latest 100 transactions. They are review signals, not confirmed fraud. Use Pause updates to inspect one window. The standard server requires sign-in for this API.
+
 ## Live Dashboard & Screenshots
 
 Live public demo: **https://hackathon.naumann.cloud**

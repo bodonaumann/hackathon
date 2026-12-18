@@ -246,6 +246,12 @@ def render_live_css() -> str:
 }
 .live-slider-wrap label { font-size: 11.5px; font-weight: 600; color: var(--muted); white-space: nowrap; }
 #liveZoomSlider { flex: 1; accent-color: var(--accent); cursor: pointer; }
+#pulseReview { min-width: 0; }
+#pulseReview summary { cursor: pointer; color: var(--accent); }
+#pulseReview td { vertical-align: top; padding: 12px 10px; }
+#pulseReview th { position: sticky; top: 0; z-index: 1; }
+#pulseReview td:nth-child(3) { min-width: 240px; white-space: normal; }
+#pulseReview small { display: block; overflow-wrap: anywhere; max-width: 180px; color: var(--muted); }
 .live-jump-btn { border-color: var(--ok-border); color: var(--ok); }
 .live-jump-btn.has-unseen { background: var(--ok-bg); font-weight: 700; }
 
@@ -783,6 +789,38 @@ def render_live_panel_html() -> str:
         <div class="tooltip" id="liveTip"></div>
       </div>
       <div class="legend" id="liveSegmentLegend"></div>
+    </section>
+
+    <section class="card" id="pulseReview">
+      <div class="card-head">
+        <div>
+          <h2>Fraud review &amp; transaction anomalies</h2>
+          <div class="hint">Latest transactions, independent of chart zoom. Flags are for review, not confirmed fraud.</div>
+        </div>
+        <button type="button" id="pulsePause" class="btn-outline" aria-pressed="false">Pause updates</button>
+      </div>
+      <p id="pulseStatus" role="status" class="hint">Loading transaction analysis…</p>
+      <div id="pulseContent" hidden>
+        <div class="preset-row" id="pulseFilters" role="group" aria-label="Transaction review filters">
+          <button type="button" class="preset-btn active" aria-pressed="true" data-review="flags">Rule flags</button>
+          <button type="button" class="preset-btn" aria-pressed="false" data-review="pulse">Anomalies</button>
+          <button type="button" class="preset-btn" aria-pressed="false" data-review="both">Both</button>
+          <button type="button" class="preset-btn" aria-pressed="false" data-review="all">All scored</button>
+        </div>
+        <div id="pulseHint" class="hint"></div>
+        <div class="table-scroll" style="max-height:390px;margin:12px 0">
+          <table aria-label="Transaction review with model percentiles">
+            <thead><tr><th>Time / Account</th><th>Transaction</th><th>Reason for review</th>
+              <th>Isolation Forest</th><th>Local Outlier Factor</th><th>PCA</th><th>Median</th></tr></thead>
+            <tbody id="pulseRows"></tbody>
+          </table>
+        </div>
+        <details><summary>How to read these scores</summary>
+          <p>Rule flags use fraud signatures. The rule score measures evidence on a 0–1 scale. Anomaly detection uses 12 features describing amounts, purchase frequency, merchant history and calendar patterns.</p>
+          <p>Isolation Forest measures how easily a transaction is isolated. Local Outlier Factor compares it to nearby examples. PCA measures how poorly the usual patterns reconstruct it.</p>
+          <p>Scores are percentiles within the latest 100 transactions, not probabilities. At least two models must rank a transaction at the 90th percentile or above. Ranks can change as the window moves. A dash means the flag is outside the scored window. The amount ratio compares the transaction with prior transactions of this type on the same account, falling back to the account median or the current amount if no history exists. Counts use the current window. Context is descriptive, not a causal explanation.</p>
+        </details>
+      </div>
     </section>
 
     <section class="grid-2">
@@ -3029,6 +3067,15 @@ def render_live_js() -> str:
     };
 
     const syncAuthUi = () => {
+      reviewVersion++;
+      reviewPaused = false;
+      $("pulsePause").textContent = "Pause updates";
+      $("pulsePause").setAttribute("aria-pressed", "false");
+      reviewData = null;
+      $("pulseRows").textContent = "";
+      $("pulseContent").hidden = true;
+      $("pulseStatus").textContent = "Loading transaction analysis…";
+      refreshReview();
       const signedIn = Boolean(currentAuthUser);
       const canPresent = Boolean(currentAuthUser && currentAuthUser.can_present);
       const btn = $("authUserBtn");
@@ -5009,6 +5056,110 @@ def render_live_js() -> str:
     }
   }
 
+  let reviewData = null, reviewMode = "flags", reviewPaused = false, reviewBusy = false;
+  let reviewVersion = 0;
+
+  function renderReview() {
+    if (!reviewData) return;
+    const scored = reviewData.scored;
+    const byId = new Map(scored.map(row => [row.event_id, row]));
+    const groups = {
+      flags: reviewData.recent_flags.map(row => byId.get(row.event_id) || row),
+      pulse: scored.filter(row => row.anomaly),
+      both: scored.filter(row => row.anomaly && row.flagged),
+      all: scored
+    };
+    const labels = {flags:"Rule flags", pulse:"Anomalies", both:"Both", all:"All scored"};
+    $("pulseContent").hidden = false;
+    $("pulseStatus").textContent = reviewData.status === "ready"
+      ? `Latest scored event: ${new Date(scored[0].ts_ms).toLocaleString("en-GB")} · ${scored.filter(r => r.flagged).length} rule flags and ${groups.pulse.length} anomalies in 100 transactions · ${groups.both.length} overlap`
+      : reviewData.status === "constant" ? "Anomaly detection needs more varied transaction data."
+      : `Preparing anomaly detection · ${reviewData.available} / ${reviewData.required} transactions. Rule flags remain available.`;
+    $("pulseFilters").querySelectorAll("button").forEach(btn => {
+      const key = btn.dataset.review;
+      btn.textContent = labels[key] + " (" + groups[key].length + ")";
+      btn.classList.toggle("active", key === reviewMode);
+      btn.setAttribute("aria-pressed", String(key === reviewMode));
+    });
+    $("pulseHint").textContent = reviewMode === "flags"
+      ? "Latest 30 suspected fraud events, including earlier flags. Model columns show percentiles where available."
+      : "Model percentiles within the latest 100 transactions. Two or more at 90 or above indicate an anomaly.";
+    const body = $("pulseRows");
+    body.textContent = "";
+    const rows = groups[reviewMode];
+    if (!rows.length) {
+      const empty = body.insertRow().insertCell();
+      empty.colSpan = 7;
+      empty.textContent = "No matching transactions in this window.";
+    }
+    for (const ev of rows) {
+      const tr = body.insertRow();
+      function cell(title, note, color) {
+        const td = tr.insertCell();
+        td.textContent = title;
+        if (color) td.style.color = color;
+        if (note) {
+          const text = document.createElement("div");
+          text.className = "hint";
+          text.textContent = note;
+          td.appendChild(text);
+        }
+        return td;
+      }
+      const time = cell(new Date(ev.ts_ms).toLocaleString("en-GB"), ev.account_id);
+      const id = document.createElement("small");
+      id.textContent = ev.event_id;
+      time.appendChild(id);
+      cell("CHF " + Number(ev.amount_chf).toFixed(2), [ev.merchant, ev.city].filter(Boolean).join(" · "));
+      const title = [];
+      const why = [];
+      if (ev.flagged) {
+        title.push("Suspected fraud · " + ev.signatures.map(fraudSigLabel).join(", ") + " · score " + ev.score.toFixed(2));
+        for (const reason of ev.drivers) why.push(String(reason).replace(/^[A-Z_]+: /, ""));
+      }
+      if (ev.anomaly) {
+        title.push("Model anomaly");
+        why.push(ev.percentiles.filter(n => n >= 90).length + " of 3 models at ≥90th percentile");
+      }
+      if (ev.percentiles) {
+        why.push(`Today (UTC): ${ev.daily_count} events · ${ev.merchant_count} at this merchant · amount ${ev.amount_ratio}× reference median`);
+      }
+      cell(title.join(" · ") || "No flag", why.join(" · "), ev.flagged ? "var(--danger)" : ev.anomaly ? "var(--accent)" : "");
+      for (const value of [...(ev.percentiles || [null,null,null]), ev.consensus]) {
+        const td = cell(value == null ? "—" : value.toFixed(1));
+        td.className = "num";
+        if (value >= 90) { td.style.background = "var(--ok-bg)"; td.style.fontWeight = "700"; }
+      }
+    }
+  }
+
+  async function refreshReview() {
+    if (!liveEnabled || !liveTabActive || document.hidden || reviewPaused || reviewBusy) return;
+    const version = reviewVersion;
+    reviewBusy = true;
+    try {
+      const response = await fetch("/api/pulse", {cache:"no-store", signal:
+        typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(15000) : undefined});
+      if (version !== reviewVersion || reviewPaused) return;
+      if (!response.ok) {
+        reviewData = null;
+        $("pulseContent").hidden = true;
+        $("pulseRows").textContent = "";
+        $("pulseStatus").textContent = response.status === 401 ? "Sign in to review transactions." : "Transaction analysis unavailable.";
+        return;
+      }
+      const data = await response.json();
+      if (version !== reviewVersion || reviewPaused) return;
+      reviewData = data;
+      renderReview();
+    } catch (_) {
+      if (version === reviewVersion) $("pulseStatus").textContent = "Updates interrupted. Displayed results may be stale.";
+    } finally {
+      reviewBusy = false;
+      if (version !== reviewVersion) refreshReview();
+    }
+  }
+
   function enableLiveTab() {
     if (liveEnabled) return;
     liveEnabled = true;
@@ -5022,6 +5173,16 @@ def render_live_js() -> str:
     syncTabDotState();
     const panel = $("panel-live");
     if (panel) panel.classList.add("live-enabled");
+    $("pulseFilters").querySelectorAll("button").forEach(btn => {
+      btn.onclick = () => { reviewMode = btn.dataset.review; renderReview(); };
+    });
+    $("pulsePause").onclick = () => {
+      reviewPaused = !reviewPaused;
+      $("pulsePause").textContent = reviewPaused ? "Resume updates" : "Pause updates";
+      $("pulsePause").setAttribute("aria-pressed", String(reviewPaused));
+      if (!reviewPaused) refreshReview();
+    };
+    setInterval(refreshReview, 10000);
     bindLiveInteractions();
     bootstrapLiveSession();
     const reqTab = window.__requestedInitialTab;
@@ -5049,6 +5210,7 @@ def render_live_js() -> str:
     }
     if (opDrop) opDrop.hidden = true;
     if (liveTabActive && liveEnabled) {
+      refreshReview();
       bootstrapLiveSession();
       scheduleRender();
     } else if (liveEnabled && tabName === "tasks" && $("tasksRefreshBtn")) {

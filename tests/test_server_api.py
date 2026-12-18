@@ -2509,3 +2509,50 @@ def test_customer_db_endpoints_zero_orphans_snapshot_parity_and_ui_wiring(
 
 
 
+
+
+def test_live_pulse_window_auth_warmup_and_scores() -> None:
+    from hackathon.eval.pulse import stream_for
+
+    async def run():
+        async with _running_client() as (client, rt):
+            assert (await client.get("/api/pulse")).status_code == 401
+            headers = {"X-Admin-Token": ADMIN_SECRET}
+            events = stream_for(81).next_batch(4600)
+            rt.store.ingest_batch(events[:4500], notify=False)
+            warm = (await client.get("/api/pulse", headers=headers)).json()
+            assert warm["status"] == "warming" and warm["scored"] == []
+            rt.store.ingest_batch(events[4500:], notify=False)
+            response = await client.get("/api/pulse", headers=headers)
+            assert response.headers["cache-control"] == "no-store"
+            data = response.json()
+            assert data["status"] == "ready"
+            assert len(data["scored"]) == 100
+            assert data["scored"][0]["event_id"] == events[-1].event_id
+            for row in data["scored"]:
+                assert "payload" not in row and "is_fraud_truth" not in row
+                ranks = row["percentiles"]
+                assert len(ranks) == 3 and all(0 < x <= 100 for x in ranks)
+                assert row["consensus"] == sorted(ranks)[1]
+                assert row["anomaly"] == (sum(x >= 90 for x in ranks) >= 2)
+            assert (await client.get("/api/pulse", headers=headers)).json() == data
+
+    asyncio.run(run())
+
+
+def test_pulse_store_only_returns_latest_events_in_event_time_order() -> None:
+    st = InMemoryEventStore()
+    st.ingest_batch([_make_event(1), _make_event(3), _make_event(2)], notify=False)
+    assert hasattr(st, "recent_events")
+    assert [ev.ts_ms for _, ev in st.recent_events(2)] == [BASE_TS_MS+3000, BASE_TS_MS+2000]
+    assert st.recent_events(0) == []
+
+
+def test_local_pulse_demo_requires_explicit_opt_in() -> None:
+    async def run():
+        cfg = _make_config(demo_generator_enabled=True, ingest_token="")
+        app = create_app(config=cfg)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            assert (await client.get("/api/pulse")).status_code == 401
+
+    asyncio.run(run())

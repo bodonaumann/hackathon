@@ -890,7 +890,7 @@ class FraudSignatureDetector:
             signed_chf=ev.signed_chf,
             is_fx=ev.is_fx,
             is_stress=ev.is_stress,
-            payload=ev.payload,
+            payload={**ev.payload, "fraud_drivers": [drivers[sig] for sig in fired_sigs]},
             is_fraud_suspect=True,
             fraud_score=round(p_fraud, 6),
             fraud_signatures=fired_sigs,

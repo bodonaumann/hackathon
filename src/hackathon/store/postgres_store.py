@@ -1178,6 +1178,23 @@ class PostgresStore:
             return None
         return FraudSurgeEvent.from_dict(dict(row[0]))
 
+    def recent_events(self, limit: int) -> list[tuple[int, TxnEvent]]:
+        if limit <= 0:
+            return []
+        with self._pool.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT seq_id, event_id, ts_ms, event_type, scenario, account_id,
+                       txn_role, mcc_group, amount_chf, signed_chf, is_fx, is_stress, payload,
+                       is_fraud_suspect, fraud_score, fraud_signatures
+                FROM raw_events
+                ORDER BY ts_ms DESC, seq_id DESC
+                LIMIT %s
+                """,
+                (limit,),
+            ).fetchall()
+        return [(int(r[0]), _row_to_txn_event(r[1:])) for r in rows]
+
     def recent_fraud_events(self, limit: int = 50) -> list[tuple[int, TxnEvent]]:
         if limit <= 0:
             return []

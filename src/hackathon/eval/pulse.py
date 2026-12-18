@@ -37,8 +37,8 @@ def behaviour(events):
     for e in events:
         dt = datetime.fromtimestamp(e.ts_ms / 1000, UTC)
         a = e.account_id
-        m = (a, "merchant", e.payload.get("merchant_name"))
-        t = (a, "type", e.payload.get("txn_type_code"))
+        m = (a, "merchant", str(e.payload.get("merchant_name") or ""))
+        t = (a, "type", str(e.payload.get("txn_type_code") or ""))
         amount = abs(e.amount_chf)
         day = (a, dt.date())
         counter[day] += 1
@@ -97,7 +97,7 @@ def context(events):
     return np.asarray(rows)
 
 
-def scores(x):
+def _rank_window(x):
     train = RobustScaler().fit(x[:3000])
     a = train.transform(x[:3000])
     test = train.transform(x[4500:])
@@ -107,7 +107,69 @@ def scores(x):
     err = np.mean((test - pca.inverse_transform(pca.transform(test))) ** 2, axis=1)
     raw = np.column_stack([-forest.score_samples(test), -lof.score_samples(test), err])
     ranks = rankdata(raw, axis=0) / len(test)
-    return raw, consensus(raw), (ranks >= 0.9).sum(axis=1), int(pca.n_components_)
+    return raw, ranks, int(pca.n_components_)
+
+
+def scores(x):
+    raw, ranks, components = _rank_window(x)
+    return raw, consensus(raw), (ranks >= 0.9).sum(axis=1), components
+
+
+LIVE_WINDOW = 4600  # EVAL-3 fit + gap + latest 100 transactions
+
+
+def _review_row(event):
+    return {
+        "event_id": event.event_id,
+        "ts_ms": event.ts_ms,
+        "account_id": event.account_id,
+        "amount_chf": event.amount_chf,
+        "merchant": str(
+            event.payload.get("merchant_name")
+            or event.payload.get("txn_semantic")
+            or event.txn_role
+        ).replace("_", " "),
+        "city": str(event.payload.get("merchant_city") or ""),
+        "flagged": event.is_fraud_suspect,
+        "score": event.fraud_score,
+        "signatures": list(event.fraud_signatures),
+        "drivers": event.payload.get("fraud_drivers", []) if event.is_fraud_suspect else [],
+    }
+
+
+def live_review(store):
+    """Score a bounded snapshot away from the ingestion and SSE paths."""
+    events = store.recent_events(LIVE_WINDOW)
+    result = {
+        "status": "warming",
+        "available": len(events),
+        "required": LIVE_WINDOW,
+        "scored": [],
+        "recent_flags": [_review_row(ev) for _, ev in store.recent_fraud_events(limit=30)],
+    }
+    if len(events) < LIVE_WINDOW:
+        return result
+    ordered = [ev for _, ev in reversed(events)]
+    x = behaviour(ordered)
+    if not np.ptp(x[:3000], axis=0).any():
+        result["status"] = "constant"
+        return result
+    _, ranks, _ = _rank_window(x)
+    rows = []
+    for event, vector, rank in zip(ordered[4500:], x[4500:], ranks, strict=True):
+        percentiles = np.round(rank * 100, 2).tolist()
+        rows.append(
+            {
+                **_review_row(event),
+                "percentiles": percentiles,
+                "consensus": median(percentiles),
+                "anomaly": median(percentiles) >= 90,
+                "daily_count": int(vector[4]),
+                "merchant_count": int(vector[5]),
+                "amount_ratio": round(float(np.exp(vector[2])), 2),
+            }
+        )
+    return {**result, "status": "ready", "scored": rows[::-1]}
 
 
 def top(score, n, agreement=None):

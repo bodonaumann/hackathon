@@ -296,6 +296,14 @@ class InMemoryEventStore:
                 return None
             return max(self._fraud_surges.values(), key=lambda e: (e.ts_ms, e.surge_id))
 
+    def recent_events(self, limit: int) -> list[tuple[int, TxnEvent]]:
+        if limit <= 0:
+            return []
+        with self._lock:
+            return sorted(
+                self._events_by_seq.items(), key=lambda pair: (pair[1].ts_ms, pair[0]), reverse=True
+            )[:limit]
+
     def recent_fraud_events(self, limit: int = 50) -> list[tuple[int, TxnEvent]]:
         if limit <= 0:
             return []

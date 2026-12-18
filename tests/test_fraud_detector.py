@@ -136,6 +136,8 @@ def test_sig2_velocity_burst_rapid_and_fence() -> None:
     res_rapid = det.score_batch(rapid)
     assert res_rapid.events[3].is_fraud_suspect is True
     assert "VELOCITY_BURST" in res_rapid.events[3].fraud_signatures
+    assert res_rapid.events[3].payload.get("fraud_drivers") == list(res_rapid.detections[-1].drivers)
+    assert "fraud_drivers" not in rapid[3].payload
     assert any("VELOCITY_BURST" in d for d in res_rapid.detections[-1].drivers)
 
     # Case B: 10m count exceeding robust fence max(4, peer_median + 4*MAD) even when >=45s apart
