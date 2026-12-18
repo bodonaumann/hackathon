@@ -383,6 +383,136 @@ def test_compose_hardening_isolation_and_zero_secrets() -> None:
         assert default_match is None, f"Secret env {key} must not have a hardcoded default: {val!r}"
 
 
+def test_pgadmin_bootstrap_fresh_volume_passes_distro_log_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib.util
+    import sqlite3
+    import sys
+    import types
+
+    if "cryptography.fernet" not in sys.modules:
+        crypto_mod = types.ModuleType("cryptography")
+        fernet_mod = types.ModuleType("cryptography.fernet")
+
+        class _StubFernet:
+            def __init__(self, _key: bytes) -> None:
+                pass
+
+            def encrypt(self, payload: bytes) -> bytes:
+                return payload
+
+        fernet_mod.Fernet = _StubFernet  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "cryptography", crypto_mod)
+        monkeypatch.setitem(sys.modules, "cryptography.fernet", fernet_mod)
+
+    spec = importlib.util.spec_from_file_location(
+        "pgadmin_bootstrap_under_test", DOCKER_DIR / "pgadmin-bootstrap.py"
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    data_dir = tmp_path / "pgadmin_data"
+    tmp_dir = tmp_path / "tmp"
+    data_dir.mkdir()
+    tmp_dir.mkdir()
+
+    orig_path = mod.pathlib.Path
+
+    def _redirect_path(raw: str | Path) -> Path:
+        s = str(raw)
+        if s.startswith("/var/lib/pgadmin"):
+            suffix = s.removeprefix("/var/lib/pgadmin").lstrip("/")
+            return orig_path(data_dir / suffix) if suffix else orig_path(data_dir)
+        if s.startswith("/tmp/"):
+            return orig_path(tmp_dir / s.removeprefix("/tmp/"))
+        return orig_path(raw)
+
+    monkeypatch.setattr(mod.pathlib, "Path", _redirect_path)
+    monkeypatch.setattr(mod, "_query_postgres_oids", lambda *_a, **_kw: (16384, 2200))
+    monkeypatch.setenv("POSTGRES_PASSWORD", "test-pg-pass")
+    monkeypatch.setenv("INTERNAL_BPMN_TOKEN", "test-bpmn-token")
+    monkeypatch.setenv("PGADMIN_DEFAULT_EMAIL", "pgadmin-internal@naumann.cloud")
+    monkeypatch.delenv("PGADMIN_DEFAULT_PASSWORD", raising=False)
+    monkeypatch.delenv("CONFIG_DISTRO_FILE_PATH", raising=False)
+
+    recorded_runs: list[tuple[list[str], dict[str, str]]] = []
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> Any:
+        env = dict(kwargs.get("env") or {})
+        recorded_runs.append((list(cmd), env))
+        if cmd[1].endswith("run_pgadmin.py"):
+            with sqlite3.connect(str(data_dir / "pgadmin4.db")) as con:
+                con.executescript(
+                    """
+                    CREATE TABLE keys (name TEXT PRIMARY KEY, value TEXT);
+                    INSERT INTO keys VALUES ('SECRET_KEY', '0123456789abcdef0123456789abcdef');
+                    CREATE TABLE user (id INTEGER PRIMARY KEY, username TEXT, auth_source TEXT);
+                    CREATE TABLE servergroup (id INTEGER PRIMARY KEY, user_id INTEGER, name TEXT);
+                    CREATE TABLE server (
+                        id INTEGER PRIMARY KEY, user_id INTEGER, servergroup_id INTEGER,
+                        name TEXT, host TEXT, maintenance_db TEXT, username TEXT
+                    );
+                    CREATE TABLE module_preference (id INTEGER PRIMARY KEY, name TEXT);
+                    CREATE TABLE preference_category (id INTEGER PRIMARY KEY, mid INTEGER, name TEXT);
+                    CREATE TABLE preferences (id INTEGER PRIMARY KEY, cid INTEGER, name TEXT);
+                    CREATE TABLE user_preferences (pid INTEGER, uid INTEGER, value TEXT, PRIMARY KEY (pid, uid));
+                    CREATE TABLE user_macros (id INTEGER PRIMARY KEY, mid INTEGER, uid INTEGER, name TEXT, sql TEXT);
+                    CREATE TABLE setting (user_id INTEGER, setting TEXT, value TEXT);
+                    CREATE TABLE application_state (uid INTEGER, id INTEGER, connection_info TEXT, tool_data TEXT);
+                    """
+                )
+        elif len(cmd) >= 3 and cmd[2] == "add-external-user":
+            uname = cmd[3]
+            with sqlite3.connect(str(data_dir / "pgadmin4.db")) as con:
+                cur = con.execute(
+                    "INSERT INTO user (username, auth_source) VALUES (?, 'webserver')", (uname,)
+                )
+                con.execute(
+                    "INSERT INTO servergroup (user_id, name) VALUES (?, 'Servers')",
+                    (cur.lastrowid,),
+                )
+        elif len(cmd) >= 3 and cmd[2] == "load-servers":
+            uname = cmd[cmd.index("--user") + 1]
+            with sqlite3.connect(str(data_dir / "pgadmin4.db")) as con:
+                urow = con.execute("SELECT id FROM user WHERE username = ?", (uname,)).fetchone()
+                grow = con.execute(
+                    "SELECT id FROM servergroup WHERE user_id = ? AND name = 'Servers'", (urow[0],)
+                ).fetchone()
+                con.execute(
+                    "INSERT INTO server (user_id, servergroup_id, name, host, maintenance_db, username) "
+                    "VALUES (?, ?, 'Hackathon PostgreSQL 17', 'db', 'hackathon', 'hackathon')",
+                    (urow[0], grow[0]),
+                )
+        return types.SimpleNamespace(returncode=0)
+
+    execv_calls: list[tuple[str, list[str], dict[str, str]]] = []
+    monkeypatch.setattr(mod.subprocess, "run", _fake_run)
+    monkeypatch.setattr(
+        mod.os,
+        "execv",
+        lambda path, argv: execv_calls.append((path, list(argv), dict(os.environ))),
+    )
+
+    mod.main()
+
+    assert len(recorded_runs) == 5, f"Expected 1 run_pgadmin + 4 setup.py calls, got {len(recorded_runs)}"
+    for cmd, sub_env in recorded_runs:
+        distro_path = sub_env.get("CONFIG_DISTRO_FILE_PATH", "")
+        assert distro_path, f"Subprocess {cmd} missing CONFIG_DISTRO_FILE_PATH override"
+        distro_text = orig_path(distro_path).read_text(encoding="utf-8")
+        assert "LOG_FILE = '/dev/null'" in distro_text
+        assert "CHECK_EMAIL_DELIVERABILITY = False" in distro_text
+
+    assert len(execv_calls) == 1
+    assert execv_calls[0][0] == "/entrypoint.sh"
+    assert "CONFIG_DISTRO_FILE_PATH" not in execv_calls[0][2], (
+        "Must not leak CONFIG_DISTRO_FILE_PATH into /entrypoint.sh os.environ"
+    )
+
+
+
 def test_postgres_init_sql_and_dockerfile_api_hardening() -> None:
     init_sql_path = DOCKER_DIR / "postgres-init" / "01-flowable-schema.sql"
     assert init_sql_path.is_file(), f"Missing {init_sql_path}"

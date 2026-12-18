@@ -403,9 +403,21 @@ def main() -> None:
         encoding="utf-8",
     )
 
+    bootstrap_distro = pathlib.Path("/tmp/pgadmin_bootstrap_distro.py")
+    bootstrap_distro.write_text(
+        "LOG_FILE = '/dev/null'\n"
+        "MASTER_PASSWORD_REQUIRED = False\n"
+        "CHECK_EMAIL_DELIVERABILITY = False\n"
+        "SERVER_MODE = True\n"
+        "AUTHENTICATION_SOURCES = ['webserver']\n",
+        encoding="utf-8",
+    )
+    sub_env = dict(os.environ)
+    sub_env["CONFIG_DISTRO_FILE_PATH"] = str(bootstrap_distro)
+
     db_file = pathlib.Path("/var/lib/pgadmin/pgadmin4.db")
     if not db_file.exists():
-        init_env = dict(os.environ)
+        init_env = dict(sub_env)
         init_env["PGADMIN_SETUP_EMAIL"] = os.environ["PGADMIN_DEFAULT_EMAIL"]
         init_env["PGADMIN_SETUP_PASSWORD"] = pw
         subprocess.run(
@@ -445,6 +457,7 @@ def main() -> None:
                 "--admin",
             ],
             cwd="/pgadmin4",
+            env=sub_env,
             check=False,
         )
         subprocess.run(
@@ -460,6 +473,7 @@ def main() -> None:
                 "--replace",
             ],
             cwd="/pgadmin4",
+            env=sub_env,
             check=True,
         )
 
