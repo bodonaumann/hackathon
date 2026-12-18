@@ -3511,3 +3511,195 @@ def test_classic_and_silver_merged_into_classic_tier_across_dashboard(tmp_path: 
         assert tot_by_tier["Gold"] == expected_gold_cards
         assert tot_by_tier["Platinum"] == expected_plat_cards
 
+
+def test_overview_pie_chart_and_simplified_selected_segment(tmp_path: Path) -> None:
+    """Overview shows segment pie chart between quick filters & segmentation filters and a single simplified selected segment card."""
+    ds_dir = tmp_path / "ov_pie_ds"
+    generate_dataset(
+        customers_n=45, months=6, end_ym="2026-11", seed=2035, out_dir=ds_dir, scenario="baseline"
+    )
+    bundle = load_dataset(ds_dir)
+    res = CustomerClassifier(seed=2035).fit_predict(bundle)
+    html = render_dashboard_html(datasets={"OverviewPie": (bundle, res)})
+    payload = _extract_embedded_data(html)
+    ds = payload["datasets"]["OverviewPie"]
+
+    # 1. DOM order on #panel-overview: #kpiGrid (quick filters) -> #overviewSegPieCard -> #customerSegmentsCard
+    ov_start = html.index('id="panel-overview"')
+    ov_end = html.index('id="panel-segments"')
+    ov_html = html[ov_start:ov_end]
+    assert 'id="overviewSegPieCard"' in ov_html
+    kpi_idx = ov_html.index('id="kpiGrid"')
+    pie_idx = ov_html.index('id="overviewSegPieCard"')
+    seg_card_idx = ov_html.index('id="customerSegmentsCard"')
+    assert kpi_idx < pie_idx < seg_card_idx
+    assert 'id="overviewSegPieChart"' in ov_html
+
+    # 2. Simplified plain-English action text across all AI & Rule segments (no corporate jargon)
+    banned_jargon = (
+        "top-of-wallet",
+        "cross-sell",
+        "upsell",
+        "proactive limit care",
+        "median recency",
+        "fx share",
+        "graduate ",
+    )
+    for details_key in ("segment_details", "rule_segment_details"):
+        for seg_key, d in ds[details_key].items():
+            strat = str(d["ai_insights"]["retention_upsell_strategy"]).strip()
+            assert strat, f"Empty strategy for {details_key}.{seg_key}"
+            low = strat.lower()
+            for term in banned_jargon:
+                assert term not in low, f"Jargon {term!r} still in {seg_key} action text: {strat}"
+
+    # 3. Real JS execution verifying pie chart, single selected segment, simplified card, Card Type header, and action callout
+    node_bin = shutil.which("node")
+    assert node_bin is not None
+    m = re.search(r"<script>(.*)</script>", html, flags=re.DOTALL)
+    assert m is not None
+    js_harness = f"""
+const elements = {{}};
+function makeEl(id) {{
+  return {{
+    id,
+    innerHTML: "",
+    textContent: "",
+    value: "",
+    checked: false,
+    hidden: false,
+    style: {{}},
+    dataset: {{}},
+    classList: {{ toggle() {{}}, add() {{}}, remove() {{}}, contains() {{ return false; }} }},
+    setAttribute() {{}},
+    getAttribute() {{ return null; }},
+    appendChild() {{}},
+    insertBefore() {{}},
+    addEventListener() {{}},
+    removeEventListener() {{}},
+    getBoundingClientRect() {{ return {{ width: 640, height: 420, left: 0, top: 0 }}; }},
+    getContext() {{ return new Proxy({{}}, {{ get: () => () => ({{ width: 24 }}) }}); }},
+    scrollIntoView() {{}},
+    querySelector() {{ return null; }},
+    querySelectorAll() {{ return []; }},
+  }};
+}}
+global.window = {{
+  addEventListener() {{}},
+  location: {{ protocol: "file:", hash: "", search: "", pathname: "/dashboard.html" }},
+  history: {{ pushState() {{}}, replaceState() {{}} }},
+}};
+global.location = global.window.location;
+global.history = global.window.history;
+global.requestAnimationFrame = () => {{}};
+global.document = {{
+  hidden: false,
+  documentElement: {{ getAttribute() {{ return "dark"; }}, setAttribute() {{}} }},
+  getElementById(id) {{
+    if (!elements[id]) elements[id] = makeEl(id);
+    return elements[id];
+  }},
+  querySelector() {{ return makeEl("qs"); }},
+  querySelectorAll() {{ return []; }},
+  createElement(tag) {{ return makeEl(tag); }},
+  addEventListener() {{}},
+}};
+{m.group(1)}
+
+// A. Pie chart renders SVG slices & legend for all 6 AI segments
+const pieHtml = elements["overviewSegPieChart"].innerHTML;
+if (!pieHtml.includes("<svg") || !pieHtml.includes("data-select-seg=")) {{
+  throw new Error("Expected interactive SVG pie chart in #overviewSegPieChart: " + pieHtml);
+}}
+for (const seg of DATA.axes.customer_segment) {{
+  if (!pieHtml.includes('data-select-seg="' + seg + '"')) {{
+    throw new Error("Missing segment " + seg + " in overview pie chart");
+  }}
+}}
+
+// B. Only the 1 selected segment is rendered in #seg6Grid (not all 6)
+const segHtml1 = elements["seg6Grid"].innerHTML;
+const tileCount1 = (segHtml1.match(/class="seg6-tile\\b/g) || []).length;
+if (tileCount1 !== 1) {{
+  throw new Error("Expected exactly 1 selected segment tile in #seg6Grid, got " + tileCount1);
+}}
+const firstSeg = DATA.axes.customer_segment[0];
+if (!segHtml1.includes('data-seg6="' + firstSeg + '"')) {{
+  throw new Error("Expected default selected segment " + firstSeg + " in #seg6Grid");
+}}
+
+// C. Simplified content: Monthly Spend, Revenue, Churn Risk kept; next section reduced to Revenue per Customer only
+for (const kpiLbl of ["Monthly Spend", "Revenue", "Churn Risk"]) {{
+  if (!segHtml1.includes(kpiLbl)) throw new Error("Missing KPI " + kpiLbl + " in selected segment card");
+}}
+if (!segHtml1.includes("seg-rev-box") || !segHtml1.includes("/ customer")) {{
+  throw new Error("Missing revenue per customer box in selected segment card");
+}}
+if (segHtml1.includes("Total spend") || segHtml1.includes("seg-rev-note") || segHtml1.includes("Churn def:") || segHtml1.includes("seg-narrative-mini")) {{
+  throw new Error("Cluttered revenue calc / total spend / narrative remained in selected segment card: " + segHtml1);
+}}
+
+// D. Card Type naming simplified, no repeated tier list in header, pills kept under bar
+if (!segHtml1.includes("<span>Card Type</span>")) {{
+  throw new Error("Expected simplified 'Card Type' heading: " + segHtml1);
+}}
+if (segHtml1.includes("Card-Type Mix") || segHtml1.includes("Classic ·")) {{
+  throw new Error("Repeated Card-Type Mix definition remained in header: " + segHtml1);
+}}
+const barPos = segHtml1.indexOf("seg-tier-bar");
+const pillsPos = segHtml1.indexOf("seg-tier-pills");
+if (barPos < 0 || pillsPos <= barPos) {{
+  throw new Error("Expected .seg-tier-pills descriptions under .seg-tier-bar");
+}}
+
+// E. Suggested campaign replaced with simplified action text (formerly grey text under box), not repeated under box
+const d0 = DATA.datasets[currentDs].segment_details[firstSeg];
+const expectedAction = d0.ai_insights.retention_upsell_strategy;
+const oldOffer = d0.ai_insights.campaign_offer;
+if (!segHtml1.includes(expectedAction)) {{
+  throw new Error("Expected simplified action text inside callout box: " + expectedAction);
+}}
+if (segHtml1.includes(oldOffer)) {{
+  throw new Error("Old promo campaign_offer still rendered on Overview tile: " + oldOffer);
+}}
+const actionOccurrences = segHtml1.split(expectedAction).length - 1;
+if (actionOccurrences !== 1) {{
+  throw new Error("Expected action text once (inside box, not repeated under box), got " + actionOccurrences);
+}}
+
+// F. Selecting another segment updates the single card, and switching to Rule-Based updates pie + falls back cleanly
+selectOverviewSegment("DINING_EVERYDAY");
+const segHtmlDining = elements["seg6Grid"].innerHTML;
+if ((segHtmlDining.match(/class="seg6-tile\\b/g) || []).length !== 1 || !segHtmlDining.includes('data-seg6="DINING_EVERYDAY"')) {{
+  throw new Error("Selecting DINING_EVERYDAY failed to render single DINING_EVERYDAY tile");
+}}
+overviewSegMode = "rules";
+renderCustomerSegments(DATA.datasets[currentDs]);
+const segHtmlRules = elements["seg6Grid"].innerHTML;
+if ((segHtmlRules.match(/class="seg6-tile\\b/g) || []).length !== 1 || segHtmlRules.includes('data-seg6="DINING_EVERYDAY"')) {{
+  throw new Error("Switching to rules mode did not fall back from DINING_EVERYDAY to valid rule segment");
+}}
+if (!elements["overviewSegPieChart"].innerHTML.includes('data-select-seg="OTHERS"')) {{
+  throw new Error("Rule-Based overview pie chart missing OTHERS segment");
+}}
+
+// G. Boundary cases: single non-empty segment (100% circle) and zero-customer dataset
+const oneActive = renderOverviewSegPieHtml([
+  {{ seg: "REVOLVER", label: "Revolver", count: 12, share: 100.0, color: "#f87171", deltaBadge: "" }},
+  {{ seg: "OTHERS", label: "Others", count: 0, share: 0.0, color: "#94a3b8", deltaBadge: "" }},
+], "REVOLVER", 12);
+if (!oneActive.includes('<circle') || oneActive.includes("NaN")) {{
+  throw new Error("Single-segment pie boundary failed: " + oneActive);
+}}
+const zeroActive = renderOverviewSegPieHtml([
+  {{ seg: "OTHERS", label: "Others", count: 0, share: 0.0, color: "#94a3b8", deltaBadge: "" }},
+], "OTHERS", 0);
+if (zeroActive.includes("NaN")) {{
+  throw new Error("Zero-customer pie boundary produced NaN: " + zeroActive);
+}}
+"""
+    harness_p = tmp_path / "ov_pie_dom.js"
+    harness_p.write_text(js_harness, encoding="utf-8")
+    proc = subprocess.run([node_bin, str(harness_p)], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"Overview pie & simplified card JS check failed:\n{proc.stderr}"
+

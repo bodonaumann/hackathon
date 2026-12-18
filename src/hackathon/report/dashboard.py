@@ -62,13 +62,13 @@ SEGMENT_DESCRIPTIONS: dict[str, str] = {
 }
 
 SEGMENT_ACTIONS: dict[str, str] = {
-    "HIGH_VALUE_HIGH_ENGAGEMENT": "VIP retention & premium tier perks",
-    "FREQUENT_SHOPPERS": "Retail/e-com cashback & purchase protection",
-    "TRAVEL_ORIENTED": "Travel lounge, insurance & zero-FX perks",
-    "DINING_EVERYDAY": "Everyday supermarket & TWINT rewards",
-    "DECLINING_ACTIVITY": "Proactive win-back offer before churn",
-    "REVOLVER": "Repayment support & credit-risk review",
-    "OTHERS": "Nurture engagement & build monthly habit",
+    "HIGH_VALUE_HIGH_ENGAGEMENT": "Offer Platinum card upgrade and partner perks",
+    "FREQUENT_SHOPPERS": "Offer Gold card with shopping cashback",
+    "TRAVEL_ORIENTED": "Offer travel card perks and no foreign fees",
+    "DINING_EVERYDAY": "Encourage mobile wallet payments and card rewards",
+    "DECLINING_ACTIVITY": "Send win-back bonus or waive annual fee",
+    "REVOLVER": "Set up automatic payments and review credit limit",
+    "OTHERS": "Encourage regular monthly card use",
     "TRANSACTOR": "Retain & reward loyalty",
     "CONVENIENCE_REVOLVER": "Monitor balance trend",
     "CHRONIC_REVOLVER": "Offer structured repayment plan",
@@ -2068,24 +2068,21 @@ def _compose_segment_narrative_and_insights(
 
     spend_share_pct = round(100.0 * total_spend_chf / max(1.0, portfolio_total_spend_chf))
     if seg == "HIGH_VALUE_HIGH_ENGAGEMENT":
-        opp_txt = f"High Premium Upsell Potential — drives {spend_share_pct}% of portfolio spend"
+        opp_txt = f"High Premium Potential — drives {spend_share_pct}% of portfolio spend"
         insights = {
             "campaign_offer": f"VIP Platinum Concierge & 2x Points on {cat_lbl}",
-            "retention_upsell_strategy": (
-                f"Upgrade eligible Classic/Gold holders to Platinum and bundle partner perks "
-                f"({round(full_pay_pct)}% full-pay)"
-            ),
+            "retention_upsell_strategy": "Offer Platinum card upgrade and partner perks",
             "risk": "Low credit risk; premium competitor poaching or annual-fee sensitivity if VIP perks underdeliver",
             "opportunity": opp_txt,
             "risk_or_opportunity": opp_txt,
             "risk_level": "opportunity",
         }
     elif seg == "FREQUENT_SHOPPERS":
-        opp_txt = "High Cross-Sell & Basket-Expansion Potential — frequent repeat habit primed for tier upgrade"
+        opp_txt = "Strong Shopping Habit — frequent repeat purchases ready for card tier upgrade"
         insights = {
             "campaign_offer": f"3% Retail & E-Commerce Cashback Booster on {cat_lbl}",
             "retention_upsell_strategy": (
-                f"Cross-sell Gold shopping tier with purchase protection ({round(digital_engagement_pct)}% digital)"
+                "Offer Gold card with shopping cashback and purchase protection"
             ),
             "risk": "Low credit risk; wallet fragmentation across rival retail cashback or BNPL cards",
             "opportunity": opp_txt,
@@ -2093,11 +2090,11 @@ def _compose_segment_narrative_and_insights(
             "risk_level": "opportunity",
         }
     elif seg == "TRAVEL_ORIENTED":
-        opp_txt = "High Travel & Tier Upsell Potential — capture international wallet share ahead of peak travel"
+        opp_txt = "Strong Travel Spend — grow international card use before peak travel"
         insights = {
             "campaign_offer": "Zero-FX Travel Pass, Airport Lounge & Bonus Miles Bundle",
             "retention_upsell_strategy": (
-                f"Upsell Gold/Platinum travel tier and annual travel insurance ({round(fx_channel_pct)}% FX share)"
+                "Offer Gold or Platinum travel card with travel insurance and no foreign fees"
             ),
             "risk": "Low credit risk; FX-fee leakage to multi-currency fintech cards during abroad trips",
             "opportunity": opp_txt,
@@ -2105,11 +2102,11 @@ def _compose_segment_narrative_and_insights(
             "risk_level": "opportunity",
         }
     elif seg == "DINING_EVERYDAY":
-        opp_txt = "High Everyday Loyalty & Cross-Sell Potential — expand daily cardholders into broader retail spend"
+        opp_txt = "Steady Daily Spend — expand daily cardholders into wider retail purchases"
         insights = {
             "campaign_offer": "Everyday Spend & TWINT 2x Points Booster",
             "retention_upsell_strategy": (
-                "Lock in top-of-wallet mobile usage and graduate Classic cardholders to Gold rewards"
+                "Encourage mobile wallet payments and offer card rewards"
             ),
             "risk": "Low credit risk; debit or cash substitution on small everyday domestic tickets",
             "opportunity": opp_txt,
@@ -2121,7 +2118,7 @@ def _compose_segment_narrative_and_insights(
         insights = {
             "campaign_offer": f"60-Day Win-Back Offer — CHF 25 Credit After 5 Purchases in {cat_lbl}",
             "retention_upsell_strategy": (
-                f"Trigger retention outreach and fee-waiver value check (median recency {round(median_recency_days)}d)"
+                "Reach out early with a win-back bonus or annual fee waiver"
             ),
             "risk": risk_txt,
             "opportunity": f"Win-Back & Wallet Reactivation — recover dormant cardholders via targeted {cat_lbl} incentives",
@@ -2129,11 +2126,11 @@ def _compose_segment_narrative_and_insights(
             "risk_level": "watch",
         }
     elif seg == "OTHERS":
-        opp_txt = "Moderate Cross-Sell Opportunity — graduate steady mid-tier base into Frequent Shoppers"
+        opp_txt = "Steady Mid-Tier Base — grow regular monthly spend into Frequent Shoppers"
         insights = {
             "campaign_offer": f"Habit Builder Bonus — CHF 20 Cashback After 6 Purchases in {cat_lbl}",
             "retention_upsell_strategy": (
-                "Nudge occasional cardholders into monthly mobile-wallet usage and Gold tier benefits"
+                "Encourage regular monthly card use and mobile wallet setup"
             ),
             "risk": "Moderate dormancy drift if occasional cardholders lack recurring monthly billing habits",
             "opportunity": opp_txt,
@@ -2145,7 +2142,7 @@ def _compose_segment_narrative_and_insights(
         insights = {
             "campaign_offer": "Flexible Fixed-Installment Plan — Lower-Rate Monthly Balance Conversion",
             "retention_upsell_strategy": (
-                f"Enable auto-minimum direct debit and proactive limit care ({round(avg_utilization_pct)}% limit used)"
+                "Set up automatic payments, review credit limit, and offer an installment plan"
             ),
             "risk": risk_txt,
             "opportunity": "Repayment Stabilization — convert high-interest revolving balances into predictable installments",
@@ -3554,6 +3551,29 @@ main { max-width: 1360px; margin: 0 auto; padding: 20px 24px 64px; }
 
 .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(340px, 100%), 1fr)); gap: 16px; margin-bottom: 20px; }
 .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(460px, 100%), 1fr)); gap: 16px; margin-bottom: 20px; }
+.ov-pie-row { display: flex; flex-wrap: wrap; align-items: center; gap: 20px; }
+.ov-pie-legend {
+  flex: 1; min-width: 240px; display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 8px;
+}
+.ov-pie-item {
+  display: flex; justify-content: space-between; align-items: center; gap: 8px;
+  padding: 8px 10px; border-radius: 9px; background: var(--surface2);
+  border: 1px solid var(--border); border-left: 4px solid var(--accent);
+  cursor: pointer; font-size: 12.5px; font-variant-numeric: tabular-nums;
+  transition: border-color .15s, transform .12s, background .15s; text-align: left; color: var(--text);
+}
+.ov-pie-item:hover { transform: translateY(-1px); border-color: var(--accent); }
+.ov-pie-item.active { background: var(--surface); border-color: var(--accent); box-shadow: 0 0 0 2px rgba(56,189,248,.22); }
+.ov-seg-filters { display: flex; flex-wrap: wrap; gap: 7px; margin-bottom: 12px; }
+.ov-seg-chip {
+  display: inline-flex; align-items: center; gap: 6px; padding: 5px 11px;
+  border-radius: 999px; background: var(--surface2); border: 1px solid var(--border);
+  color: var(--muted); font-size: 12px; font-weight: 600; cursor: pointer;
+  font-variant-numeric: tabular-nums; transition: border-color .15s, color .15s, background .15s;
+}
+.ov-seg-chip:hover { color: var(--text); border-color: var(--accent); }
+.ov-seg-chip.active { color: var(--text); background: var(--surface); border-color: var(--accent); box-shadow: 0 0 0 2px rgba(56,189,248,.20); }
 .seg6-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(360px, 100%), 1fr)); gap: 12px; }
 .seg6-tile {
   background: var(--surface2); border: 1px solid var(--border); border-left: 4px solid var(--accent);
@@ -4244,11 +4264,21 @@ __LIVE_CSS__
     __GMM_PANEL__
     <section class="kpi-grid" id="kpiGrid"></section>
 
+    <section class="card" id="overviewSegPieCard">
+      <div class="card-head">
+        <div>
+          <h2>Customer Segments</h2>
+          <div class="hint" id="overviewPieHint">Click any slice or segment to view its details below</div>
+        </div>
+      </div>
+      <div id="overviewSegPieChart"></div>
+    </section>
+
     <section class="card" id="customerSegmentsCard">
       <div class="card-head">
         <div>
           <h2>Customer Segmentation (Core &amp; Rule-Based Segments)</h2>
-          <div class="hint" id="overviewSegHint">Each customer belongs to one primary segment showing size, total &amp; average spend, and engagement — click any segment to open its detailed AI profile &amp; charts</div>
+          <div class="hint" id="overviewSegHint">Select a segment from the pie chart or filters to inspect spend, revenue, churn risk, card type, and actions</div>
         </div>
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
           <div class="toggle-group" id="overviewSegModeToggle" role="group" aria-label="Segmentation method">
@@ -4259,6 +4289,7 @@ __LIVE_CSS__
           <button class="btn-outline" id="openCompareSegmentsBtn" type="button">Compare Side by Side &rarr;</button>
         </div>
       </div>
+      <div class="ov-seg-filters" id="overviewSegFilterBar" role="group" aria-label="Select customer segment"></div>
       <div class="seg6-grid" id="seg6Grid"></div>
     </section>
 
@@ -4727,6 +4758,7 @@ let comparedSegments = new Set(DATA.axes.customer_segment || []);
 let activeRuleSegmentProfile = (DATA.ruleSegments && DATA.ruleSegments[0]) || "HIGH_VALUE_HIGH_ENGAGEMENT";
 let comparedRuleSegments = new Set(DATA.ruleSegments || []);
 let overviewSegMode = "clustering";
+let selectedOverviewSeg = (DATA.axes.customer_segment && DATA.axes.customer_segment[0]) || "HIGH_VALUE_HIGH_ENGAGEMENT";
 let sortCol = "risk";
 let sortDir = -1;
 const PAGE_SIZE = 100;
@@ -5476,7 +5508,7 @@ function renderCardTierBreakdownHtml(tiers) {
     return `<span class="seg-tier-pill" title="${esc(t.tier)}: ${t.count || 0} cards"><span class="dot" style="width:7px;height:7px;background:${col}"></span>${esc(t.tier)} <strong>${Number(t.share_pct || 0).toFixed(0)}%</strong></span>`;
   }).join("");
   return `<div class="seg-tier-wrap">
-    <div class="seg-tier-head"><span>Card-Type Mix (Cross-Sell / Upsell)</span><span>Classic · Gold · Platinum</span></div>
+    <div class="seg-tier-head"><span>Card Type</span></div>
     <div class="seg-tier-bar">${barSegs}</div>
     <div class="seg-tier-pills">${pills}</div>
   </div>`;
@@ -5636,10 +5668,61 @@ function openRuleSegmentProfile(seg, { jumpToTab = true } = {}) {
 }
 window.openRuleSegmentProfile = openRuleSegmentProfile;
 
+function selectOverviewSegment(seg) {
+  selectedOverviewSeg = seg;
+  renderCustomerSegments(DATA.datasets[currentDs]);
+}
+window.selectOverviewSegment = selectOverviewSegment;
+
+function renderOverviewSegPieHtml(items, selectedSeg, totalCust) {
+  const sumCnt = items.reduce((acc, it) => acc + Math.max(0, Number(it.count || 0)), 0);
+  const cx = 86, cy = 86, r = 68, innerR = 32;
+  let slices = "";
+  const active = items.filter(it => Number(it.count || 0) > 0);
+  if (!active.length || sumCnt <= 0) {
+    slices += `<circle cx="${cx}" cy="${cy}" r="${r}" fill="var(--surface2)"/>`;
+  } else if (active.length === 1) {
+    const only = active[0];
+    const isSel = only.seg === selectedSeg;
+    slices += `<circle cx="${cx}" cy="${cy}" r="${isSel ? r + 4 : r}" fill="${only.color}" stroke="${isSel ? "var(--text)" : "var(--surface)"}" stroke-width="${isSel ? 2 : 1.5}" data-select-seg="${esc(only.seg)}" style="cursor:pointer"><title>${esc(only.label)}: ${only.count.toLocaleString()} customers (${Number(only.share || 0).toFixed(1)}%)</title></circle>`;
+  } else {
+    let angle = -Math.PI / 2;
+    active.forEach(it => {
+      const frac = Math.max(0, Math.min(1, Number(it.count || 0) / sumCnt));
+      const sweep = frac * Math.PI * 2;
+      const isSel = it.seg === selectedSeg;
+      const rad = isSel ? r + 4 : r;
+      const x1 = cx + rad * Math.cos(angle);
+      const y1 = cy + rad * Math.sin(angle);
+      const nextAngle = angle + sweep;
+      const x2 = cx + rad * Math.cos(nextAngle);
+      const y2 = cy + rad * Math.sin(nextAngle);
+      const largeArc = sweep > Math.PI ? 1 : 0;
+      slices += `<path d="M${cx},${cy} L${x1.toFixed(2)},${y1.toFixed(2)} A${rad},${rad} 0 ${largeArc},1 ${x2.toFixed(2)},${y2.toFixed(2)} Z" fill="${it.color}" stroke="${isSel ? "var(--text)" : "var(--surface)"}" stroke-width="${isSel ? 2 : 1.5}" data-select-seg="${esc(it.seg)}" style="cursor:pointer"><title>${esc(it.label)}: ${it.count.toLocaleString()} customers (${Number(it.share || 0).toFixed(1)}%)</title></path>`;
+      angle = nextAngle;
+    });
+  }
+  slices += `<circle cx="${cx}" cy="${cy}" r="${innerR}" fill="var(--surface)"/>`;
+  slices += `<text x="${cx}" y="${cy - 4}" text-anchor="middle" dominant-baseline="middle" fill="var(--text)" font-size="13" font-weight="800">${totalCust.toLocaleString()}</text>`;
+  slices += `<text x="${cx}" y="${cy + 10}" text-anchor="middle" dominant-baseline="middle" fill="var(--muted)" font-size="9.5">customers</text>`;
+  const svg = `<svg width="172" height="172" viewBox="0 0 172 172" role="img" aria-label="Customer segments pie chart" style="flex-shrink:0">${slices}</svg>`;
+  const legend = `<div class="ov-pie-legend">${items.map(it => {
+    const isSel = it.seg === selectedSeg;
+    return `<button type="button" class="ov-pie-item${isSel ? " active" : ""}" data-select-seg="${esc(it.seg)}" style="border-left-color:${it.color}">
+      <span style="display:inline-flex;align-items:center;gap:6px;font-weight:700"><span class="dot" style="background:${it.color}"></span>${esc(it.label)}</span>
+      <span><strong>${it.count.toLocaleString()}</strong> (${Number(it.share || 0).toFixed(1)}%)${it.deltaBadge}</span>
+    </button>`;
+  }).join("")}</div>`;
+  return `<div class="ov-pie-row">${svg}${legend}</div>`;
+}
+
 function renderCustomerSegments(ds) {
   const ref = (refDs && refDs !== currentDs) ? DATA.datasets[refDs] : null;
   const isRuleMode = overviewSegMode === "rules";
   const order = isRuleMode ? (DATA.ruleSegments || []) : (DATA.axes.customer_segment || []);
+  if (!order.includes(selectedOverviewSeg)) {
+    selectedOverviewSeg = order[0] || "";
+  }
   const details = isRuleMode ? (ds.rule_segment_details || {}) : (ds.segment_details || {});
   const refDetails = isRuleMode ? ((ref && ref.rule_segment_details) || {}) : ((ref && ref.segment_details) || {});
   const curM = {};
@@ -5649,11 +5732,17 @@ function renderCustomerSegments(ds) {
 
   const periodLbl = (ds.portfolio && ds.portfolio.reporting_period) || "Reporting Period";
   const currLbl = (ds.portfolio && ds.portfolio.currency) || "CHF";
+  const totCust = Math.max(1, (ds.portfolio && (ds.portfolio.segmented_customers || ds.portfolio.total_customers)) || dsTotalAccounts(ds));
+  const modeLbl = isRuleMode ? "Rule-Based (6)" : "AI Clustering (6)";
+  const pieHintEl = document.getElementById("overviewPieHint");
+  if (pieHintEl) {
+    pieHintEl.textContent = `${modeLbl} · ${currLbl} · ${periodLbl} — click any slice or segment to inspect its details below`;
+  }
   const hintEl = document.getElementById("overviewSegHint");
   if (hintEl) {
     hintEl.textContent = isRuleMode
-      ? `Customer-only view (${currLbl} · ${periodLbl}) · Rule priority: 1. High-Value > 2. Travel > 3. Frequent Shoppers > 4. Declining > 5. Others · Revenue = segment revenue ÷ distinct customers`
-      : `Customer-only view (${currLbl} · ${periodLbl}) · Churn risk %, Classic/Gold/Platinum card mix, CHF revenue (segment revenue ÷ distinct customers), and campaign recommendations`;
+      ? `Selected segment (${currLbl} · ${periodLbl}) · Rule priority: 1. High-Value > 2. Travel > 3. Revolver > 4. Frequent Shoppers > 5. Declining > 6. Others`
+      : `Selected segment (${currLbl} · ${periodLbl}) · Monthly spend, revenue, churn risk, card type, and suggested action`;
   }
 
   const shiftEl = document.getElementById("seg6ShiftTag");
@@ -5676,7 +5765,44 @@ function renderCustomerSegments(ds) {
     shiftEl.style.display = "none";
   }
 
-  document.getElementById("seg6Grid").innerHTML = order.map(seg => {
+  const segItems = order.map(seg => {
+    const p = curM[seg] || { count: 0, share_pct: 0, median_cycle_spend_chf: 0 };
+    const d = details[seg] || {};
+    const custCnt = Number(d.customer_count ?? p.count ?? 0);
+    const custShare = Number(d.customer_share_pct ?? p.share_pct ?? 0);
+    const rp = ref ? (refDetails[seg] ? { share_pct: refDetails[seg].customer_share_pct } : (refM[seg] || { share_pct: 0 })) : null;
+    let deltaBadge = "";
+    if (rp) {
+      const dpp = custShare - rp.share_pct;
+      const dc = Math.abs(dpp) < 1.0 ? "var(--muted)" : (dpp > 0 ? "var(--accent)" : "var(--warn)");
+      deltaBadge = `<span style="color:${dc};font-weight:700;margin-left:4px">(${dpp>=0?"+":""}${dpp.toFixed(0)}pp)</span>`;
+    }
+    return { seg, label: lbl(seg), count: custCnt, share: custShare, color: colOf(seg), deltaBadge, rp };
+  });
+
+  const pieEl = document.getElementById("overviewSegPieChart");
+  if (pieEl) {
+    pieEl.innerHTML = renderOverviewSegPieHtml(segItems, selectedOverviewSeg, totCust);
+    pieEl.querySelectorAll("[data-select-seg]").forEach(el => {
+      el.onclick = () => selectOverviewSegment(el.dataset.selectSeg);
+    });
+  }
+
+  const filterBarEl = document.getElementById("overviewSegFilterBar");
+  if (filterBarEl) {
+    filterBarEl.innerHTML = segItems.map(it => {
+      const isSel = it.seg === selectedOverviewSeg;
+      return `<button type="button" class="ov-seg-chip${isSel ? " active" : ""}" data-select-seg="${esc(it.seg)}">
+        <span class="dot" style="background:${it.color}"></span>${esc(it.label)} <span>(${it.count.toLocaleString()})</span>
+      </button>`;
+    }).join("");
+    filterBarEl.querySelectorAll("[data-select-seg]").forEach(el => {
+      el.onclick = () => selectOverviewSegment(el.dataset.selectSeg);
+    });
+  }
+
+  const visibleOrder = selectedOverviewSeg ? [selectedOverviewSeg] : [];
+  document.getElementById("seg6Grid").innerHTML = visibleOrder.map(seg => {
     const p = curM[seg] || { count: 0, share_pct: 0, median_cycle_spend_chf: 0 };
     const d = details[seg] || {};
     const custCnt = d.customer_count ?? p.count;
@@ -5696,7 +5822,6 @@ function renderCustomerSegments(ds) {
     const focusBadge = isRuleMode
       ? `<span class="focus-pill" title="${esc(d.rule_formula || "")}">P${d.priority_rank || ""}</span>`
       : (d.is_focus ? `<span class="focus-pill" title="Initial business focus segment">Focus</span>` : "");
-    const totSpTxt = (d.account_count ?? p.count) > 0 ? fmtChf(d.total_spend_chf || 0) : "CHF 0";
     const avgSpTxt = (d.account_count ?? p.count) > 0 ? `${fmtChf(d.avg_monthly_spend_chf || p.median_cycle_spend_chf)}/mo` : "CHF 0/mo";
     const segRev = Number(d.segment_revenue_chf || 0);
     const revPerCust = Number(d.revenue_per_customer_chf || 0);
@@ -5707,8 +5832,7 @@ function renderCustomerSegments(ds) {
     const churnDef = d.churn_risk_definition || "Sustained spend/frequency drop or >90 days inactive";
     const churnCol = churnPct >= 25 ? "var(--danger)" : (churnPct >= 10 ? "var(--warn)" : "var(--ok)");
     const ins = d.ai_insights || {};
-    const campTxt = ins.campaign_offer || act;
-    const narrTxt = d.narrative_summary || "";
+    const actionTxt = ins.retention_upsell_strategy || act;
     const tierHtml = renderCardTierBreakdownHtml(d.card_tier_breakdown);
     return `<div class="seg6-tile" data-seg6="${seg}" title="${esc(lbl(seg))}: ${esc(defTxt + ruleTip)} (Click to open segment profile)" style="border-left-color:${c}" role="button" tabindex="0">
       <div class="seg6-meta">
@@ -5723,17 +5847,14 @@ function renderCustomerSegments(ds) {
         <div class="seg6-kpi-box" title="${esc(churnDef)} (${esc(segPeriod)})"><span>Churn Risk (${esc(segPeriod)})</span><strong style="color:${churnCol}">${churnPct.toFixed(1)}% (${churnCnt})</strong></div>
       </div>
       <div class="seg-rev-box" title="${esc(d.revenue_formula || "")}">
-        <div><strong>${fmtChfPrecise(revPerCust)} / customer</strong> · Total spend ${totSpTxt} · <strong>${esc(segCurr)} · ${esc(segPeriod)}</strong></div>
-        <div class="seg-rev-note">Calc: ${fmtChf(segRev)} segment revenue ÷ ${custCnt.toLocaleString()} distinct customers · Churn def: ${esc(churnDef)}</div>
+        <span>Revenue per Customer:</span> <strong>${fmtChfPrecise(revPerCust)} / customer</strong>
       </div>
       ${tierHtml}
-      ${narrTxt ? `<p class="seg-narrative-mini">${esc(narrTxt)}</p>` : ""}
       <div class="seg-campaign-callout">
-        <span class="seg-campaign-badge">&#9733; Suggested Campaign / Offer</span>
-        <div class="seg-campaign-title">${esc(campTxt)}</div>
+        <span class="seg-campaign-badge">&#9733; Suggested Action</span>
+        <div class="seg-campaign-title">${esc(actionTxt)}</div>
       </div>
-      <div class="seg6-foot">
-        <span style="color:var(--muted);font-weight:600">${esc(ins.retention_upsell_strategy || act)}</span>
+      <div class="seg6-foot" style="justify-content:flex-end">
         <span style="display:inline-flex;gap:10px;align-items:center;flex-shrink:0">
           <span style="color:var(--accent);font-weight:700">Profile &rarr;</span>
           <button type="button" class="drill-link" data-lookup-seg="${seg}" title="Filter individual customers in Customer Lookup">Customers (${custCnt})</button>
