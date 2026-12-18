@@ -864,6 +864,7 @@ def test_foundry_vlm_gate_managed_identity_workspace_and_operator_flow(tmp_path:
     assert "location /_foundry/" in nginx_conf.read_text(encoding="utf-8")
     assert "location /_vlm_cluster/" in nginx_conf.read_text(encoding="utf-8")
     assert "default: gpt-4.1" in (hermes_home / "config.yaml").read_text(encoding="utf-8")
+    assert "context_length: 128000" in (hermes_home / "config.yaml").read_text(encoding="utf-8")
 
     # 3. operator.sh h100-up with V100 SKU (`Standard_NC12s_v3`) alongside Azure AI Foundry:
     #    - uses proprietary non-open NVIDIA driver + `--tensor-parallel-size 2 --dtype float16` + VLM HF model (not `gpt-4.1`)

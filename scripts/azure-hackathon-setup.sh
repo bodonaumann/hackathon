@@ -313,6 +313,7 @@ render_hermes_config() {
 model:
   default: ${model_id}
   provider: vlm-gate
+  context_length: 128000
 providers:
   vlm-gate:
     name: Hackathon VLM Gate Cluster

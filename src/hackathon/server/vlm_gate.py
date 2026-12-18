@@ -421,6 +421,7 @@ def _ensure_hermes_home(
             f"model:\n"
             f"  default: {default_model}\n"
             f"  provider: {provider}\n"
+            f"  context_length: 128000\n"
             f"providers:\n"
             f"  {provider}:\n"
             f"    name: Hackathon VLM Gate Cluster\n"
