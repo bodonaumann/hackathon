@@ -104,6 +104,18 @@ elif args[:2] == ["vm", "delete"]:
     save_vms(vms)
 elif args[:2] == ["vm", "list"]:
     print(json.dumps(list(load_vms().values())))
+elif args[:3] == ["network", "vnet", "show"]:
+    vnet_flag = log_path.parent / "vnet-created.flag"
+    if not vnet_flag.is_file():
+        sys.stderr.write("ERROR: (ResourceNotFound) VNet not found\\n")
+        sys.exit(3)
+    print(json.dumps({{"name": "vnet-hackathon"}}))
+elif args[:3] == ["network", "vnet", "create"]:
+    vnet_flag = log_path.parent / "vnet-created.flag"
+    if vnet_flag.is_file() and "--subnet-name" in args:
+        sys.stderr.write("ERROR: (InUseSubnetCannotBeDeleted) Subnet AzureBastionSubnet is in use\\n")
+        sys.exit(1)
+    vnet_flag.write_text("1", encoding="utf-8")
 elif args[:2] == ["vm", "list-ip-addresses"]:
     vm_name = args[args.index("--name") + 1]
     query = args[args.index("--query") + 1] if "--query" in args else ""

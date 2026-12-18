@@ -847,14 +847,23 @@ EOF
 ensure_network() {
   local cidr="$1"
   log "Ensuring VNet ($VNET_NAME) and tight NSGs (SSH allowed from $cidr; VLM gate & workspace agent VNet-only)..."
-  az_cmd network vnet create \
-    --resource-group "$AZURE_RESOURCE_GROUP" \
-    --name "$VNET_NAME" \
-    --location "$AZURE_LOCATION" \
-    --address-prefixes 10.42.0.0/16 \
-    --subnet-name "$SUBNET_NAME" \
-    --subnet-prefixes 10.42.1.0/24 \
-    --output none
+  if [ "$DRY_RUN" != "true" ] && "$(resolve_az)" network vnet show --resource-group "$AZURE_RESOURCE_GROUP" --name "$VNET_NAME" --output none >/dev/null 2>&1; then
+    az_cmd network vnet subnet create \
+      --resource-group "$AZURE_RESOURCE_GROUP" \
+      --vnet-name "$VNET_NAME" \
+      --name "$SUBNET_NAME" \
+      --address-prefixes 10.42.1.0/24 \
+      --output none
+  else
+    az_cmd network vnet create \
+      --resource-group "$AZURE_RESOURCE_GROUP" \
+      --name "$VNET_NAME" \
+      --location "$AZURE_LOCATION" \
+      --address-prefixes 10.42.0.0/16 \
+      --subnet-name "$SUBNET_NAME" \
+      --subnet-prefixes 10.42.1.0/24 \
+      --output none
+  fi
 
   az_cmd network nsg create --resource-group "$AZURE_RESOURCE_GROUP" --name nsg-workspace --location "$AZURE_LOCATION" --output none
   az_cmd network nsg rule create --resource-group "$AZURE_RESOURCE_GROUP" --nsg-name nsg-workspace \
