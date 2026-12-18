@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
 import pandas as pd
@@ -1279,6 +1281,190 @@ def test_dashboard_exposes_24m_payment_history_strip_on_accounts_and_structures(
     )
     assert "renderPaymentHistoryStrip" in html
     assert "ph_min_pay_rate" in payload["featureBlocks"]["payment_discipline"]
+
+
+def test_customer_search_by_ids_name_first_name_last_name(tmp_path: Path) -> None:
+    """Pin customer search across IDs (customer/contact/account/TLA/card/plastic), full name, first name, and last name."""
+    ds_dir = tmp_path / "cust_search_ds"
+    generate_dataset(customers_n=18, months=12, end_ym="2026-11", seed=612, out_dir=ds_dir)
+
+    custs_p = ds_dir / "customers.csv"
+    accts_p = ds_dir / "accounts.csv"
+    cards_p = ds_dir / "cards.csv"
+    custs_df = pd.read_csv(custs_p, dtype=str, keep_default_na=False)
+    accts_df = pd.read_csv(accts_p, dtype=str, keep_default_na=False)
+    cards_df = pd.read_csv(cards_p, dtype=str, keep_default_na=False)
+
+    # Customer 0: Swiss umlaut names + distinct main_contact_id
+    cid_umlaut = accts_df.loc[0, "customer_id"]
+    aid_umlaut = accts_df.loc[0, "account_id"]
+    custs_df.loc[custs_df["customer_id"] == cid_umlaut, "first_name"] = "Jörg"
+    custs_df.loc[custs_df["customer_id"] == cid_umlaut, "family_name"] = "Müller-Kägi"
+    custs_df.loc[custs_df["customer_id"] == cid_umlaut, "main_contact_id"] = "CNT-CH-9901"
+    cards_df.loc[(cards_df["account_id"] == aid_umlaut) & (cards_df["customer_id"] == cid_umlaut), "holder_first_name"] = "Jörg"
+    cards_df.loc[(cards_df["account_id"] == aid_umlaut) & (cards_df["customer_id"] == cid_umlaut), "holder_family_name"] = "Müller-Kägi"
+    aid_umlaut_holders = sorted(
+        {cid_umlaut} | set(cards_df.loc[cards_df["account_id"] == aid_umlaut, "customer_id"])
+    )
+
+    # Customer 1 (Anna Zürcher-Search) owns aid_shared with co-holder Customer 2 (Petervo Keller-Search)
+    cid_anna = accts_df.loc[1, "customer_id"]
+    aid_shared = accts_df.loc[1, "account_id"]
+    cid_peter = accts_df.loc[2, "customer_id"]
+    custs_df.loc[custs_df["customer_id"] == cid_anna, "first_name"] = "Annavo"
+    custs_df.loc[custs_df["customer_id"] == cid_anna, "family_name"] = "Zürcher-Search"
+    cards_df.loc[cards_df["customer_id"] == cid_anna, "holder_first_name"] = "Annavo"
+    cards_df.loc[cards_df["customer_id"] == cid_anna, "holder_family_name"] = "Zürcher-Search"
+    custs_df.loc[custs_df["customer_id"] == cid_peter, "first_name"] = "Petervo"
+    custs_df.loc[custs_df["customer_id"] == cid_peter, "family_name"] = "Keller-Search"
+    cards_df.loc[cards_df["customer_id"] == cid_peter, "holder_first_name"] = "Petervo"
+    cards_df.loc[cards_df["customer_id"] == cid_peter, "holder_family_name"] = "Keller-Search"
+
+    # Attach a partner card for Petervo Keller-Search onto Annavo Zürcher-Search's account
+    base_card = cards_df[cards_df["account_id"] == aid_shared].iloc[0].copy()
+    base_card["card_id"] = "CRD-SEARCH-7788"
+    base_card["plastic_id"] = "PLS-SEARCH-4455"
+    base_card["card_number_hash"] = "HASH_SEARCH_PARTNER_7788"
+    base_card["pan"] = "499988******7788"
+    base_card["customer_id"] = cid_peter
+    base_card["holder_first_name"] = "Petervo"
+    base_card["holder_family_name"] = "Keller-Search"
+    cards_df = pd.concat([cards_df, pd.DataFrame([base_card])], ignore_index=True)
+
+    # Customer 3: First name equals Customer 1's last name ("Zürcher-Search" as first_name, "Berset-Search" as family_name)
+    cid_swap = accts_df.loc[3, "customer_id"]
+    custs_df.loc[custs_df["customer_id"] == cid_swap, "first_name"] = "Zürcher-Search"
+    custs_df.loc[custs_df["customer_id"] == cid_swap, "family_name"] = "Berset-Search"
+    cards_df.loc[cards_df["customer_id"] == cid_swap, "holder_first_name"] = "Zürcher-Search"
+    cards_df.loc[cards_df["customer_id"] == cid_swap, "holder_family_name"] = "Berset-Search"
+
+    custs_df.to_csv(custs_p, index=False)
+    accts_df.to_csv(accts_p, index=False)
+    cards_df.to_csv(cards_p, index=False)
+
+    bundle = load_dataset(ds_dir)
+    res = CustomerClassifier(seed=612).fit_predict(bundle)
+    html = render_dashboard_html(datasets={"SearchDS": (bundle, res)})
+    payload = _extract_embedded_data(html)
+    ds = payload["datasets"]["SearchDS"]
+
+    # 1. Serialized first_name, last_name, contact_id on customers & accounts
+    cust_by_id = {c["cid"]: c for c in ds["customers"]}
+    c_um = cust_by_id[cid_umlaut]
+    assert c_um["first_name"] == "Jörg"
+    assert c_um["last_name"] == "Müller-Kägi"
+    assert c_um["name"] == "Jörg Müller-Kägi"
+    assert c_um["contact_id"] == "CNT-CH-9901"
+
+    acct_by_id = {a["id"]: a for a in ds["accounts"]}
+    a_um = acct_by_id[aid_umlaut]
+    assert a_um["first_name"] == "Jörg"
+    assert a_um["last_name"] == "Müller-Kägi"
+    assert "CRD-SEARCH-7788" in acct_by_id[aid_shared]["card_ids"]
+    assert "PLS-SEARCH-4455" in acct_by_id[aid_shared]["plastic_ids"]
+
+    # 2. UI exposes global header customer search + dedicated ID / Name / First Name / Last Name inputs
+    for elem_id in (
+        "globalCustomerSearchWrap",
+        "globalCustomerSearchInput",
+        "globalCustomerSearchResults",
+        "searchInput",
+        "fSearchId",
+        "fFirstName",
+        "fLastName",
+    ):
+        assert f'id="{elem_id}"' in html, f"Missing customer search UI element #{elem_id}"
+
+    # 3. Runtime JS matching checks in Node (exact/partial IDs, reversed full name, Swiss umlauts, strict first/last pair)
+    node_bin = shutil.which("node")
+    if node_bin is not None:
+        m = re.search(
+            r"/\* === CUSTOMER SEARCH ENGINE START === \*/(.*?)/\* === CUSTOMER SEARCH ENGINE END === \*/",
+            html,
+            flags=re.DOTALL,
+        )
+        assert m is not None, "Missing CUSTOMER SEARCH ENGINE block in dashboard JS"
+
+        harness = f"""
+const DATA = {json.dumps(payload)};
+let currentDs = "SearchDS";
+function lbl(code) {{ return (DATA.labels && DATA.labels[code]) || code || ""; }}
+{m.group(1)}
+
+const ds = DATA.datasets.SearchDS;
+const assertEq = (actual, expected, msg) => {{
+  const a = JSON.stringify(actual), e = JSON.stringify(expected);
+  if (a !== e) throw new Error(msg + ": got " + a + ", expected " + e);
+}};
+
+// A. Search by IDs (customer_id, contact_id, account_id, card_id, plastic_id)
+let hits = searchCustomers({{ idQ: {json.dumps(cid_umlaut)} }}, ds).map(h => h.customer.cid);
+assertEq(hits, [{json.dumps(cid_umlaut)}], "customer_id lookup");
+
+hits = searchCustomers({{ idQ: "cnt-ch-9901" }}, ds).map(h => h.customer.cid);
+assertEq(hits, [{json.dumps(cid_umlaut)}], "contact_id lookup");
+
+let acctHits = searchCustomers({{ idQ: {json.dumps(aid_umlaut)} }}, ds);
+assertEq(acctHits[0].customer.cid, {json.dumps(cid_umlaut)}, "account_id ranks account owner #1");
+assertEq(acctHits.map(h => h.customer.cid).sort(), {json.dumps(aid_umlaut_holders)}, "account_id finds owner & co-holders");
+assertEq(acctHits[0].focusAid, {json.dumps(aid_umlaut)}, "account_id focusAid");
+
+let cardHits = searchCustomers({{ idQ: "CRD-SEARCH-7788" }}, ds);
+assertEq(cardHits[0].customer.cid, {json.dumps(cid_peter)}, "card_id ranks cardholder #1");
+const cardCids = cardHits.map(h => h.customer.cid).sort();
+assertEq(cardCids, [{json.dumps(cid_anna)}, {json.dumps(cid_peter)}].sort(), "card_id finds owner & holder");
+assertEq(cardHits[0].focusAid, {json.dumps(aid_shared)}, "card_id focusAid");
+
+let plasHits = searchCustomers({{ idQ: "pls-search-4455" }}, ds).map(h => h.customer.cid).sort();
+assertEq(plasHits, [{json.dumps(cid_anna)}, {json.dumps(cid_peter)}].sort(), "plastic_id lookup");
+
+// idQ must NOT false-match names
+assertEq(searchCustomers({{ idQ: "Müller-Kägi" }}, ds).length, 0, "idQ must not match last_name");
+
+// B. Search by Full Name (First Last, Last First, Last, First, and Swiss umlaut transliteration)
+for (const q of ["Jörg Müller-Kägi", "Müller-Kägi Jörg", "Müller-Kägi, Jörg", "Joerg Mueller-Kaegi", "Mueller-Kaegi Joerg", "Jorg Muller-Kagi"]) {{
+  const r = searchCustomers({{ q }}, ds).map(h => h.customer.cid);
+  if (!r.includes({json.dumps(cid_umlaut)})) throw new Error("Failed full-name query: " + q);
+}}
+
+// C. Strict First Name vs Last Name separation ("Zürcher-Search" as first_name vs "Zürcher-Search" as last_name)
+const firstZ = searchCustomers({{ firstQ: "Zuercher-Search" }}, ds).map(h => h.customer.cid);
+assertEq(firstZ, [{json.dumps(cid_swap)}], "firstQ must match only first_name");
+
+const lastZ = searchCustomers({{ lastQ: "Zuercher-Search" }}, ds).map(h => h.customer.cid);
+assertEq(lastZ, [{json.dumps(cid_anna)}], "lastQ must match only last_name");
+
+// D. Combined First + Last Name must match SAME person (must NOT false-match Annavo Zürcher-Search + co-holder Petervo Keller-Search)
+const crossPerson = searchCustomers({{ firstQ: "Petervo", lastQ: "Zürcher-Search" }}, ds);
+assertEq(crossPerson.length, 0, "First + Last across different people on shared account must not match");
+
+const peterKeller = searchCustomers({{ firstQ: "Petervo", lastQ: "Keller-Search" }}, ds);
+assertEq(peterKeller.map(h => h.customer.cid), [{json.dumps(cid_peter)}], "Customer View first+last matches exact customer without co-holder pollution");
+
+// E. Account View matching by card_id, plastic_id, first_name, last_name (including co-holder cards on shared account)
+const acctMatchesCard = ds.accounts.filter(a => matchAccountSearch(a, {{ idQ: "PLS-SEARCH-4455" }}));
+assertEq(acctMatchesCard.map(a => a.id), [{json.dumps(aid_shared)}], "Account View plastic_id search");
+const acctMatchesCoholder = ds.accounts.filter(a => matchAccountSearch(a, {{ firstQ: "Petervo", lastQ: "Keller-Search" }})).map(a => a.id);
+if (!acctMatchesCoholder.includes({json.dumps(aid_shared)})) throw new Error("Account View must find shared account by co-holder first+last");
+const acctMatchesUmlaut = ds.accounts.filter(a => matchAccountSearch(a, {{ firstQ: "Joerg", lastQ: "Mueller-Kaegi" }}));
+assertEq(acctMatchesUmlaut.map(a => a.id), [{json.dumps(aid_umlaut)}], "Account View umlaut first+last search");
+"""
+        js_file = tmp_path / "customer_search_check.js"
+        js_file.write_text(harness, encoding="utf-8")
+        proc = subprocess.run(
+            [node_bin, str(js_file)], capture_output=True, text=True, check=False
+        )
+        assert proc.returncode == 0, f"Customer search JS runtime test failed:\n{proc.stderr}"
+
+        full_script = re.search(r"<script>(.*)</script>", html, flags=re.DOTALL)
+        assert full_script is not None
+        syntax_js = tmp_path / "full_dashboard_syntax.js"
+        syntax_js.write_text(full_script.group(1), encoding="utf-8")
+        sproc = subprocess.run(
+            [node_bin, "--check", str(syntax_js)], capture_output=True, text=True, check=False
+        )
+        assert sproc.returncode == 0, f"Full dashboard JS syntax error:\n{sproc.stderr}"
+
 
 
 

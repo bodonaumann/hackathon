@@ -762,6 +762,9 @@ def _build_customer_structures(
             )
             cust_info[cid] = {
                 "name": full_name,
+                "first_name": fn,
+                "last_name": ln,
+                "contact_id": str(getattr(row, "main_contact_id", "") or "").strip(),
                 "branch": str(getattr(row, "branch_code", "") or "").strip(),
                 "lang": str(getattr(row, "language_code", "") or "").strip(),
                 "gender": str(getattr(row, "gender_code", "") or "").strip(),
@@ -860,7 +863,16 @@ def _build_customer_structures(
             if cid:
                 owned_by_cust.setdefault(cid, []).append(aid)
                 if cid not in cust_info:
-                    cust_info[cid] = {"name": cid, "branch": "", "lang": "", "gender": "", "dob": ""}
+                    cust_info[cid] = {
+                        "name": cid,
+                        "first_name": "",
+                        "last_name": "",
+                        "contact_id": "",
+                        "branch": "",
+                        "lang": "",
+                        "gender": "",
+                        "dob": "",
+                    }
 
     # 4. Cards grouped by account & customer
     cards_by_acct: dict[str, list[dict[str, Any]]] = {}
@@ -883,6 +895,9 @@ def _build_customer_structures(
             if cid and cid not in cust_info:
                 cust_info[cid] = {
                     "name": holder_name or cid,
+                    "first_name": h_fn,
+                    "last_name": h_ln,
+                    "contact_id": "",
                     "branch": str(getattr(row, "branch_code", "") or "").strip(),
                     "lang": "",
                     "gender": "",
@@ -939,6 +954,8 @@ def _build_customer_structures(
                 "aid": aid,
                 "cid": cid,
                 "holder": holder_name or cid,
+                "holder_first": h_fn or cust_info.get(cid, {}).get("first_name", ""),
+                "holder_last": h_ln or cust_info.get(cid, {}).get("last_name", ""),
                 "role": role,
                 "card_type": explicit_ct if explicit_ct in _VALID_CARD_TYPES else "",
                 "prod": str(getattr(row, "product", "") or "").strip(),
@@ -1186,12 +1203,24 @@ def _build_customer_structures(
     for aid, m in acct_meta.items():
         cid = m["cid"]
         c_linked = len(owned_by_cust.get(cid, [])) + len(cohold_accts_by_cust.get(cid, [])) if cid else 0
-        c_cards = len(cards_by_acct.get(aid, []))
+        acards_for_meta = cards_by_acct.get(aid, [])
+        c_cards = len(acards_for_meta)
         c_holders = len(holders_by_acct.get(aid, set()))
         ah = acct_hier[aid]
+        owner_ci = cust_info.get(cid, {})
         acct_link_meta[aid] = {
             "cid": cid,
-            "cname": cust_info.get(cid, {}).get("name", cid),
+            "cname": owner_ci.get("name", cid),
+            "first_name": owner_ci.get("first_name", ""),
+            "last_name": owner_ci.get("last_name", ""),
+            "contact_id": owner_ci.get("contact_id", ""),
+            "card_ids": [c["id"] for c in acards_for_meta if c.get("id")],
+            "plastic_ids": [c["plastic_id"] for c in acards_for_meta if c.get("plastic_id")],
+            "holder_pairs": [
+                [c.get("holder_first", ""), c.get("holder_last", "")]
+                for c in acards_for_meta
+                if c.get("holder_first") or c.get("holder_last")
+            ],
             "atype": m["atype"],
             "atype_role": ah["atype_role"],
             "bal": m["bal"],
@@ -1268,7 +1297,19 @@ def _build_customer_structures(
         }
 
     for cid in sorted(selected_cids):
-        ci = cust_info.get(cid, {"name": cid, "branch": "", "lang": "", "gender": "", "dob": ""})
+        ci = cust_info.get(
+            cid,
+            {
+                "name": cid,
+                "first_name": "",
+                "last_name": "",
+                "contact_id": "",
+                "branch": "",
+                "lang": "",
+                "gender": "",
+                "dob": "",
+            },
+        )
         o_aids = owned_by_cust.get(cid, [])
         c_aids = cohold_accts_by_cust.get(cid, [])
         linked_pairs: list[tuple[str, str]] = [(aid, "OWNER") for aid in o_aids] + [
@@ -1456,6 +1497,9 @@ def _build_customer_structures(
         customers_list.append({
             "cid": cid,
             "name": ci["name"],
+            "first_name": ci.get("first_name", ""),
+            "last_name": ci.get("last_name", ""),
+            "contact_id": ci.get("contact_id", ""),
             "branch": ci["branch"],
             "lang": ci["lang"],
             "gender": ci["gender"],
@@ -2366,6 +2410,12 @@ def _serialize_dataset(
             "id": aid_s,
             "cid": lm.get("cid", ""),
             "cname": lm.get("cname", ""),
+            "first_name": lm.get("first_name", ""),
+            "last_name": lm.get("last_name", ""),
+            "contact_id": lm.get("contact_id", ""),
+            "card_ids": lm.get("card_ids", []),
+            "plastic_ids": lm.get("plastic_ids", []),
+            "holder_pairs": lm.get("holder_pairs", []),
             "atype": lm.get("atype", ""),
             "atype_role": lm.get("atype_role", ""),
             "bal": lm.get("bal", 0.0),
@@ -2594,6 +2644,57 @@ header {
 .brand h1 { margin: 0; font-size: 17px; font-weight: 700; letter-spacing: -0.01em; }
 .brand small { color: var(--muted); font-size: 12.5px; display: block; }
 .header-right { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+
+.global-search-wrap {
+  position: relative; flex: 1 1 290px; max-width: 430px; min-width: 220px;
+}
+.global-search-input {
+  width: 100%; background: var(--surface2); color: var(--text); border: 1px solid var(--border);
+  padding: 7px 12px; border-radius: 999px; font-size: 12.5px; font-family: inherit;
+}
+.global-search-input:focus { border-color: var(--accent); outline: none; box-shadow: 0 0 0 2px rgba(56,189,248,.22); }
+.global-search-dropdown {
+  position: absolute; top: calc(100% + 6px); left: 0; right: 0; z-index: 60;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+  box-shadow: 0 14px 32px rgba(0,0,0,.42); max-height: 410px; overflow-y: auto; padding: 6px;
+}
+.global-search-dropdown[hidden] { display: none !important; }
+.gsearch-item {
+  width: 100%; text-align: left; background: transparent; color: var(--text);
+  border: 1px solid transparent; border-radius: 8px; padding: 8px 10px; cursor: pointer;
+  display: flex; flex-direction: column; gap: 3px; font-family: inherit;
+}
+.gsearch-item:hover, .gsearch-item.is-active {
+  background: var(--surface2); border-color: var(--accent);
+}
+.gsearch-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 12.5px; font-weight: 700; }
+.gsearch-sub { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 11px; color: var(--muted); }
+.gsearch-match-tag {
+  font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 999px;
+  background: rgba(56,189,248,.16); color: var(--accent); border: 1px solid rgba(56,189,248,.4);
+}
+.gsearch-empty { padding: 10px 12px; font-size: 12px; color: var(--muted); }
+.gsearch-footer {
+  width: 100%; margin-top: 4px; padding: 7px 10px; border-radius: 8px;
+  border: 1px dashed var(--border); background: var(--stat-bg); color: var(--accent);
+  font-size: 11.5px; font-weight: 700; cursor: pointer; text-align: center; font-family: inherit;
+}
+.gsearch-footer:hover { border-color: var(--accent); }
+
+.customer-search-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr));
+  gap: 8px; margin-bottom: 10px; padding: 10px 12px;
+  background: var(--stat-bg); border: 1px solid var(--border); border-radius: 10px;
+}
+.csearch-field { display: flex; flex-direction: column; gap: 3px; }
+.csearch-field span {
+  font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; color: var(--muted);
+}
+.csearch-field input {
+  background: var(--surface2); color: var(--text); border: 1px solid var(--border);
+  padding: 6px 10px; border-radius: 8px; font-size: 12px; font-family: inherit; width: 100%;
+}
+.csearch-field input:focus { border-color: var(--accent); outline: none; }
 
 .subbar {
   background: var(--surface); border-bottom: 1px solid var(--border);
@@ -3136,7 +3237,7 @@ tr.drill-row.is-active td { background: rgba(56,189,248,.12); }
 
   @media print {
   header { position: static; }
-  .subbar, .header-right, .toggle-group, .filter-bar, .preset-row, .active-chips, .pager, #cdBackBtn, .explorer-head-actions, .cmp-chips, #segProfileJumpBtn, #ruleSegProfileJumpBtn { display: none !important; }
+  .subbar, .header-right, #globalCustomerSearchWrap, .customer-search-grid, .toggle-group, .filter-bar, .preset-row, .active-chips, .pager, #cdBackBtn, .explorer-head-actions, .cmp-chips, #segProfileJumpBtn, #ruleSegProfileJumpBtn { display: none !important; }
   .print-meta { display: block !important; }
   .tab-panel { display: block !important; }
   .card { break-inside: avoid; box-shadow: none; }
@@ -3156,6 +3257,19 @@ __LIVE_CSS__
       <h1>__TITLE__</h1>
       <small>6 Customer Segments · Payment Health, Spending Habits &amp; Early Risk Warnings</small>
     </div>
+  </div>
+  <div class="global-search-wrap" id="globalCustomerSearchWrap" role="search">
+    <input
+      id="globalCustomerSearchInput"
+      class="global-search-input"
+      type="search"
+      autocomplete="off"
+      placeholder="Search customer by ID, name, first or last name... (/)"
+      aria-label="Search customer by ID, name, first name, or last name"
+      aria-expanded="false"
+      aria-controls="globalCustomerSearchResults"
+    />
+    <div class="global-search-dropdown" id="globalCustomerSearchResults" role="listbox" hidden></div>
   </div>
   <div class="header-right">
     <button class="btn-outline" id="authUserBtn" type="button" hidden>Sign In</button>
@@ -3430,8 +3544,25 @@ __LIVE_CSS__
         <button class="preset-btn" data-preset="outlier">Unusual Activity</button>
       </div>
       <div class="hier-summary-bar" id="hierarchySummaryBar"></div>
+      <div class="customer-search-grid" role="search" aria-label="Customer search by IDs, name, first name, and last name">
+        <label class="csearch-field" for="searchInput">
+          <span>Name / Keyword</span>
+          <input id="searchInput" type="search" autocomplete="off" placeholder="Full name, ID, KOST, HAKA/2.KA/ZUKA..." />
+        </label>
+        <label class="csearch-field" for="fSearchId">
+          <span>ID (Customer / Account / Card / Plastic)</span>
+          <input id="fSearchId" type="search" autocomplete="off" placeholder="Customer, contact, account, card or plastic ID..." />
+        </label>
+        <label class="csearch-field" for="fFirstName">
+          <span>First Name</span>
+          <input id="fFirstName" type="search" autocomplete="off" placeholder="First name..." />
+        </label>
+        <label class="csearch-field" for="fLastName">
+          <span>Last Name</span>
+          <input id="fLastName" type="search" autocomplete="off" placeholder="Last / family name..." />
+        </label>
+      </div>
       <div class="filter-bar">
-        <input id="searchInput" type="search" placeholder="Search customer, name, TLA/account, KOST, HAKA/2.KA/ZUKA, card, plastic ID..." />
         <select id="fAcctStatus">
           <option value="">All Accounts (Open &amp; Closed)</option>
           <option value="OPEN">Active / Open Only</option>
@@ -3636,6 +3767,261 @@ let currentPage = 1;
 let plottedPoints = [];
 let lastFiltered = [];
 
+/* === CUSTOMER SEARCH ENGINE START === */
+function foldAscii(v) {
+  return String(v || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim();
+}
+
+function foldSwiss(v) {
+  return String(v || "")
+    .toLowerCase()
+    .replace(/ä/g, "ae")
+    .replace(/ö/g, "oe")
+    .replace(/ü/g, "ue")
+    .replace(/ß/g, "ss")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .trim();
+}
+
+function textHasToken(hay, tok) {
+  if (!hay || !tok) return false;
+  if (tok.asc && foldAscii(hay).includes(tok.asc)) return true;
+  if (tok.sw && foldSwiss(hay).includes(tok.sw)) return true;
+  return false;
+}
+
+function textExactOrPrefix(hay, tok) {
+  if (!hay || !tok) return 0;
+  const ha = foldAscii(hay), hs = foldSwiss(hay);
+  if ((tok.asc && ha === tok.asc) || (tok.sw && hs === tok.sw)) return 2;
+  if ((tok.asc && ha.startsWith(tok.asc)) || (tok.sw && hs.startsWith(tok.sw))) return 1;
+  return 0;
+}
+
+function tokenizeQuery(raw) {
+  return String(raw || "")
+    .trim()
+    .split(/[\s,;]+/)
+    .filter(Boolean)
+    .map(t => ({ raw: t.toLowerCase(), asc: foldAscii(t), sw: foldSwiss(t) }));
+}
+
+function fieldsMatchAllTokens(fields, tokens) {
+  if (!tokens || !tokens.length) return true;
+  return tokens.every(tok => fields.some(f => textHasToken(f, tok)));
+}
+
+function getCustomerSearchMeta(c) {
+  // ponytail: cached per-customer search index; datasets are immutable after page load
+  if (!c._searchMeta) {
+    const ids = [{ val: c.cid || "", kind: "Customer ID", aid: null, primary: true }];
+    if (c.contact_id) ids.push({ val: c.contact_id, kind: "Contact ID", aid: null, primary: true });
+    const people = [{
+      first: c.first_name || "",
+      last: c.last_name || "",
+      full: c.name || "",
+      isSelf: true,
+      aid: null,
+    }];
+    const extra = [
+      c.name || "",
+      c.first_name || "",
+      c.last_name || "",
+      c.branch || "",
+      lbl(c.seg6),
+      lbl(c.rule_seg || ""),
+      c.why || "",
+      ...(c.struct_tags || []),
+    ];
+    (c.structures || []).forEach(s => {
+      const isOwner = s.rel === "OWNER";
+      if (s.aid) ids.push({ val: s.aid, kind: "Account ID", aid: s.aid, primary: isOwner });
+      if (s.tla_id && s.tla_id !== s.aid) ids.push({ val: s.tla_id, kind: "TLA ID", aid: s.aid, primary: isOwner });
+      extra.push(s.atype || "", s.atype_role || "", s.ph || "", s.struct_type || "");
+      (s.cards || []).forEach(card => {
+        const isSelfCard = card.cid === c.cid;
+        if (card.id) ids.push({ val: card.id, kind: "Card ID", aid: s.aid, primary: isSelfCard });
+        if (card.plastic_id) ids.push({ val: card.plastic_id, kind: "Plastic ID", aid: s.aid, primary: isSelfCard });
+        if ((!card.cid || isSelfCard) && (card.holder_first || card.holder_last || card.holder)) {
+          people.push({
+            first: card.holder_first || "",
+            last: card.holder_last || "",
+            full: card.holder || "",
+            isSelf: true,
+            aid: s.aid,
+          });
+        }
+        extra.push(
+          card.card_type || "",
+          card.kost_path || "",
+          (!card.cid || isSelfCard) ? (card.holder || "") : "",
+          (!card.cid || isSelfCard) ? (card.holder_first || "") : "",
+          (!card.cid || isSelfCard) ? (card.holder_last || "") : "",
+          card.prod || ""
+        );
+      });
+    });
+    const idVals = ids.map(x => x.val).filter(Boolean);
+    c._searchMeta = { ids, idVals, people, allFields: [...idVals, ...extra].filter(Boolean) };
+  }
+  return c._searchMeta;
+}
+
+function evaluateCustomerSearch(c, opts = {}) {
+  const qToks = tokenizeQuery(opts.q);
+  const idToks = tokenizeQuery(opts.idQ);
+  const firstToks = tokenizeQuery(opts.firstQ);
+  const lastToks = tokenizeQuery(opts.lastQ);
+  if (!qToks.length && !idToks.length && !firstToks.length && !lastToks.length) {
+    return { customer: c, score: 0, matchLabel: "", focusAid: null };
+  }
+  const meta = getCustomerSearchMeta(c);
+  if (idToks.length && !fieldsMatchAllTokens(meta.idVals, idToks)) return null;
+  if (firstToks.length || lastToks.length) {
+    const pairHit = meta.people.some(p =>
+      fieldsMatchAllTokens([p.first], firstToks) && fieldsMatchAllTokens([p.last], lastToks)
+    );
+    if (!pairHit) return null;
+  }
+  if (qToks.length && !fieldsMatchAllTokens(meta.allFields, qToks)) return null;
+
+  let score = 30;
+  let matchLabel = "Match";
+  let focusAid = null;
+  const primaryToks = idToks.length ? idToks : qToks;
+
+  if (primaryToks.length === 1) {
+    const tok = primaryToks[0];
+    for (const idObj of meta.ids) {
+      const ep = textExactOrPrefix(idObj.val, tok);
+      const pBonus = idObj.primary ? 2 : 0;
+      if (ep === 2) {
+        const base = idObj.kind === "Customer ID" ? 100 : (idObj.kind === "Contact ID" ? 98 : 94);
+        const s = base + pBonus;
+        if (s > score) { score = s; matchLabel = idObj.kind; focusAid = idObj.aid; }
+      } else if (ep === 1 && (83 + pBonus) > score) {
+        score = 83 + pBonus; matchLabel = idObj.kind; focusAid = idObj.aid;
+      } else if (textHasToken(idObj.val, tok) && (67 + pBonus) > score) {
+        score = 67 + pBonus; matchLabel = idObj.kind; focusAid = idObj.aid;
+      }
+    }
+  } else if (idToks.length > 1) {
+    const hitId = meta.ids.find(idObj => idToks.some(t => textHasToken(idObj.val, t)));
+    score = 82 + (hitId && hitId.primary ? 2 : 0);
+    matchLabel = hitId ? hitId.kind : "ID";
+    focusAid = hitId ? hitId.aid : null;
+  }
+
+  for (const p of meta.people) {
+    const bonus = p.isSelf ? 4 : 0;
+    if (firstToks.length || lastToks.length) {
+      if (fieldsMatchAllTokens([p.first], firstToks) && fieldsMatchAllTokens([p.last], lastToks)) {
+        const s = 88 + bonus;
+        if (s > score) {
+          score = s;
+          matchLabel = firstToks.length && lastToks.length
+            ? (p.isSelf ? "First & Last Name" : "Cardholder Name")
+            : (firstToks.length ? (p.isSelf ? "First Name" : "Cardholder First Name") : (p.isSelf ? "Last Name" : "Cardholder Last Name"));
+          if (!p.isSelf && p.aid) focusAid = p.aid;
+        }
+      }
+    }
+    if (qToks.length) {
+      const allNameHit = fieldsMatchAllTokens([p.first, p.last, p.full], qToks);
+      if (allNameHit) {
+        const single = qToks.length === 1 ? qToks[0] : null;
+        const lastEp = single ? textExactOrPrefix(p.last, single) : 0;
+        const firstEp = single ? textExactOrPrefix(p.first, single) : 0;
+        let s = 72 + bonus;
+        let lblTxt = p.isSelf ? "Full Name" : "Cardholder";
+        if (lastEp === 2) { s = 90 + bonus; lblTxt = p.isSelf ? "Last Name" : "Cardholder Last Name"; }
+        else if (firstEp === 2) { s = 89 + bonus; lblTxt = p.isSelf ? "First Name" : "Cardholder First Name"; }
+        else if (lastEp === 1) { s = 80 + bonus; lblTxt = p.isSelf ? "Last Name" : "Cardholder Last Name"; }
+        else if (firstEp === 1) { s = 79 + bonus; lblTxt = p.isSelf ? "First Name" : "Cardholder First Name"; }
+        else if (single && textHasToken(p.last, single)) { lblTxt = p.isSelf ? "Last Name" : "Cardholder Last Name"; }
+        else if (single && textHasToken(p.first, single)) { lblTxt = p.isSelf ? "First Name" : "Cardholder First Name"; }
+        if (s > score) {
+          score = s;
+          matchLabel = lblTxt;
+          if (!p.isSelf && p.aid) focusAid = p.aid;
+        }
+      }
+    }
+  }
+  return { customer: c, score, matchLabel, focusAid };
+}
+
+function matchCustomerSearch(c, opts = {}) {
+  return evaluateCustomerSearch(c, opts) !== null;
+}
+
+function searchCustomers(opts = {}, dsObj = null) {
+  const ds = dsObj || DATA.datasets[currentDs];
+  if (!ds || !Array.isArray(ds.customers)) return [];
+  const results = [];
+  for (const c of ds.customers) {
+    const hit = evaluateCustomerSearch(c, opts);
+    if (hit) results.push(hit);
+  }
+  results.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    const ca = a.customer.all_closed ? 1 : 0;
+    const cb = b.customer.all_closed ? 1 : 0;
+    if (ca !== cb) return ca - cb;
+    return (b.customer.spend || 0) - (a.customer.spend || 0);
+  });
+  return results;
+}
+if (typeof window !== "undefined") window.searchCustomers = searchCustomers;
+
+function matchAccountSearch(a, opts = {}) {
+  const qToks = tokenizeQuery(opts.q);
+  const idToks = tokenizeQuery(opts.idQ);
+  const firstToks = tokenizeQuery(opts.firstQ);
+  const lastToks = tokenizeQuery(opts.lastQ);
+  if (!qToks.length && !idToks.length && !firstToks.length && !lastToks.length) return true;
+
+  const idVals = [
+    a.id || "",
+    a.tla_id || "",
+    a.cid || "",
+    a.contact_id || "",
+    ...(a.card_ids || []),
+    ...(a.plastic_ids || []),
+  ].filter(Boolean);
+  if (idToks.length && !fieldsMatchAllTokens(idVals, idToks)) return false;
+
+  const people = [[a.first_name || "", a.last_name || ""], ...(a.holder_pairs || [])];
+  if (firstToks.length || lastToks.length) {
+    const pairOk = people.some(pair =>
+      fieldsMatchAllTokens([pair[0]], firstToks) && fieldsMatchAllTokens([pair[1]], lastToks)
+    );
+    if (!pairOk) return false;
+  }
+
+  if (qToks.length) {
+    const flatPeople = [];
+    people.forEach(pair => { if (pair[0]) flatPeople.push(pair[0]); if (pair[1]) flatPeople.push(pair[1]); });
+    const allFields = [
+      ...idVals,
+      a.cname || "",
+      ...flatPeople,
+      a.atype || "",
+      a.atype_role || "",
+      a.ph || "",
+      a.struct_type || "",
+      lbl(a.seg6),
+      lbl(a.rule_seg || ""),
+      a.why || "",
+      a.drv || "",
+    ].filter(Boolean);
+    if (!fieldsMatchAllTokens(allFields, qToks)) return false;
+  }
+  return true;
+}
+/* === CUSTOMER SEARCH ENGINE END === */
+
 function getCustomerIndex(ds) {
   if (!ds._custMap) {
     const cm = new Map();
@@ -3769,6 +4155,12 @@ function switchDataset(name) {
   activeCustomerId = null;
   highlightAccountId = null;
   document.getElementById("searchInput").value = "";
+  document.getElementById("fSearchId").value = "";
+  document.getElementById("fFirstName").value = "";
+  document.getElementById("fLastName").value = "";
+  const gInp = document.getElementById("globalCustomerSearchInput");
+  if (gInp) gInp.value = "";
+  closeGlobalSearchDropdown();
   currentPage = 1;
   renderAll();
 }
@@ -3796,6 +4188,9 @@ function applyFilter(patch, {jumpToCustomers = true} = {}) {
   if ("hidden" in patch) document.getElementById("fHidden").checked = !!patch.hidden;
   if ("multi" in patch) document.getElementById("fMulti").checked = !!patch.multi;
   if ("q" in patch) document.getElementById("searchInput").value = patch.q || "";
+  if ("idQ" in patch) document.getElementById("fSearchId").value = patch.idQ || "";
+  if ("firstQ" in patch) document.getElementById("fFirstName").value = patch.firstQ || "";
+  if ("lastQ" in patch) document.getElementById("fLastName").value = patch.lastQ || "";
   if ("view" in patch) {
     explorerView = patch.view === "accounts" ? "accounts" : "customers";
     document.querySelectorAll("#explorerViewToggle .tbtn").forEach(b => {
@@ -3819,7 +4214,10 @@ window.applyFilter = applyFilter;
 
 function clearFilters() {
   selectedAccountId = null;
-  applyFilter({seg6:"", ruleSeg:"", pay:"", sp:"", tr:"", fp:"", st:"", ast:"", out:false, watch:false, hidden:false, multi:false, q:""}, {jumpToCustomers:false});
+  const gInp = document.getElementById("globalCustomerSearchInput");
+  if (gInp) gInp.value = "";
+  closeGlobalSearchDropdown();
+  applyFilter({seg6:"", ruleSeg:"", pay:"", sp:"", tr:"", fp:"", st:"", ast:"", out:false, watch:false, hidden:false, multi:false, q:"", idQ:"", firstQ:"", lastQ:""}, {jumpToCustomers:false});
   if (activeTab === "technical") renderPCA();
 }
 
@@ -3896,11 +4294,20 @@ function initControls() {
   });
 
   document.addEventListener("keydown", e => {
+    const gDrop = document.getElementById("globalCustomerSearchResults");
+    if (e.key === "Escape" && gDrop && !gDrop.hidden) {
+      closeGlobalSearchDropdown();
+      return;
+    }
     if (e.key === "Escape" && activeCustomerId) {
       closeCustomerDrilldown();
       return;
     }
-    if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
+    if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT" || e.target.tagName === "TEXTAREA" || e.target.isContentEditable) return;
+    if (e.key === "/") {
+      const gInp = document.getElementById("globalCustomerSearchInput");
+      if (gInp) { e.preventDefault(); gInp.focus(); gInp.select(); return; }
+    }
     if ((e.key === "Enter" || e.key === " ") && e.target.getAttribute("role") === "button") {
       e.preventDefault(); e.target.click(); return;
     }
@@ -3908,12 +4315,14 @@ function initControls() {
     if (n >= 1 && n <= DATA.datasetOrder.length) switchDataset(DATA.datasetOrder[n - 1]);
   });
 
+  initGlobalCustomerSearch();
+
   document.getElementById("cdBackBtn").onclick = closeCustomerDrilldown;
 
   document.querySelectorAll("#presetRow .preset-btn").forEach(btn => {
     btn.onclick = () => {
       const p = btn.dataset.preset;
-      if (p === "all") applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", st:"", out:false, watch:false, hidden:false, multi:false, q:""}, {jumpToCustomers:false});
+      if (p === "all") applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", st:"", out:false, watch:false, hidden:false, multi:false, q:"", idQ:"", firstQ:"", lastQ:""}, {jumpToCustomers:false});
       else if (p === "multi") applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", st:"", out:false, watch:false, hidden:false, multi:true}, {jumpToCustomers:false});
       else if (p === "watch") applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", st:"", out:false, watch:true, hidden:false, multi:false}, {jumpToCustomers:false});
       else if (p === "hidden") applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", st:"", out:false, watch:false, hidden:true, multi:false}, {jumpToCustomers:false});
@@ -3936,6 +4345,9 @@ function initControls() {
   document.getElementById("fStructType").onchange = () => { currentPage = 1; syncPresetButtons(); renderExplorer(); };
   document.getElementById("fAcctStatus").onchange = () => { currentPage = 1; syncPresetButtons(); renderExplorer(); };
   document.getElementById("searchInput").oninput = () => { currentPage = 1; renderExplorer(); };
+  document.getElementById("fSearchId").oninput = () => { currentPage = 1; renderExplorer(); };
+  document.getElementById("fFirstName").oninput = () => { currentPage = 1; renderExplorer(); };
+  document.getElementById("fLastName").oninput = () => { currentPage = 1; renderExplorer(); };
 
   document.getElementById("exportCsvBtn").onclick = exportFilteredCsv;
   document.getElementById("prevPageBtn").onclick = () => { if (currentPage > 1) { currentPage--; renderExplorer(); } };
@@ -5328,6 +5740,9 @@ function renderCustomerDetail() {
   document.getElementById("cdTitle").innerHTML = `${esc(c.name)} ${roleHtml.join(" ")}`;
   const metaParts = [
     `<span>Customer ID: <strong class="mono">${esc(c.cid)}</strong></span>`,
+    c.contact_id && c.contact_id !== c.cid ? `<span>Contact ID: <strong class="mono">${esc(c.contact_id)}</strong></span>` : "",
+    c.first_name ? `<span>First Name: <strong>${esc(c.first_name)}</strong></span>` : "",
+    c.last_name ? `<span>Last Name: <strong>${esc(c.last_name)}</strong></span>` : "",
     c.branch ? `<span>Branch: <strong>${esc(c.branch)}</strong></span>` : "",
     c.lang ? `<span>Language: <strong>${esc(c.lang)}</strong></span>` : "",
     c.dob ? `<span>Birth Date: <strong>${esc(c.dob)}</strong></span>` : "",
@@ -5520,6 +5935,129 @@ function renderCustomerDetail() {
   bindJumps(listEl);
 }
 
+let globalSearchHits = [];
+let globalSearchActiveIdx = -1;
+
+function closeGlobalSearchDropdown() {
+  const drop = document.getElementById("globalCustomerSearchResults");
+  const inp = document.getElementById("globalCustomerSearchInput");
+  if (drop) drop.hidden = true;
+  if (inp) inp.setAttribute("aria-expanded", "false");
+  globalSearchActiveIdx = -1;
+}
+
+function selectGlobalSearchHit(hit) {
+  if (!hit) return;
+  if (hit.dsName && hit.dsName !== currentDs) {
+    switchDataset(hit.dsName);
+  }
+  closeGlobalSearchDropdown();
+  openCustomerDrilldown(hit.customer.cid, hit.focusAid || null, { jumpToCustomers: true });
+}
+
+function initGlobalCustomerSearch() {
+  const wrap = document.getElementById("globalCustomerSearchWrap");
+  const inp = document.getElementById("globalCustomerSearchInput");
+  const drop = document.getElementById("globalCustomerSearchResults");
+  if (!wrap || !inp || !drop) return;
+
+  const renderDropdown = () => {
+    const raw = inp.value.trim();
+    if (!raw) {
+      globalSearchHits = [];
+      closeGlobalSearchDropdown();
+      return;
+    }
+    let hits = searchCustomers({ q: raw }, DATA.datasets[currentDs]).map(h => ({ ...h, dsName: currentDs }));
+    let totalMatches = hits.length;
+    if (!hits.length && DATA.datasetOrder.length > 1) {
+      for (const dsName of DATA.datasetOrder) {
+        if (dsName === currentDs) continue;
+        const other = searchCustomers({ q: raw }, DATA.datasets[dsName]);
+        if (other.length) {
+          totalMatches += other.length;
+          other.slice(0, 4).forEach(h => hits.push({ ...h, dsName }));
+        }
+      }
+    }
+    globalSearchHits = hits.slice(0, 8);
+    globalSearchActiveIdx = globalSearchHits.length === 1 ? 0 : -1;
+
+    if (!globalSearchHits.length) {
+      drop.innerHTML = `<div class="gsearch-empty">No customer matching "<strong>${esc(raw)}</strong>" by ID, name, first or last name.</div>`;
+    } else {
+      const itemsHtml = globalSearchHits.map((h, idx) => {
+        const c = h.customer;
+        const nameParts = (c.first_name || c.last_name)
+          ? `${esc(c.first_name || "")} <strong>${esc(c.last_name || "")}</strong>`.trim()
+          : `<strong>${esc(c.name)}</strong>`;
+        const dsPill = h.dsName !== currentDs ? `<span class="struct-tag warn">${esc(h.dsName)}</span>` : "";
+        const aidPill = h.focusAid ? `<span class="mono">acct ${esc(h.focusAid)}</span>` : "";
+        return `<button type="button" class="gsearch-item ${idx === globalSearchActiveIdx ? "is-active" : ""}" role="option" data-gidx="${idx}">
+          <div class="gsearch-top">
+            <span>${nameParts}</span>
+            <span class="gsearch-match-tag">${esc(h.matchLabel)}</span>
+          </div>
+          <div class="gsearch-sub">
+            <span class="mono">${esc(c.cid)}</span>
+            ${aidPill}
+            ${dsPill}
+            <span>&middot; ${c.acct_n} ${c.acct_n === 1 ? "acct" : "accts"} &middot; ${fmtChf(c.spend)}/mo</span>
+            <span>&middot; ${esc(lbl(c.seg6))}</span>
+          </div>
+        </button>`;
+      }).join("");
+      const footerHtml = `<button type="button" class="gsearch-footer" id="globalSearchFilterAllBtn">Filter all ${totalMatches.toLocaleString()} matching in Customer Lookup &rarr;</button>`;
+      drop.innerHTML = itemsHtml + footerHtml;
+      drop.querySelectorAll(".gsearch-item").forEach(btn => {
+        btn.onclick = () => selectGlobalSearchHit(globalSearchHits[Number(btn.dataset.gidx)]);
+      });
+      const allBtn = document.getElementById("globalSearchFilterAllBtn");
+      if (allBtn) {
+        allBtn.onclick = () => {
+          const targetDs = globalSearchHits[0] && globalSearchHits[0].dsName;
+          if (targetDs && targetDs !== currentDs) switchDataset(targetDs);
+          closeGlobalSearchDropdown();
+          applyFilter({ q: raw, idQ: "", firstQ: "", lastQ: "", view: "customers" }, { jumpToCustomers: true });
+        };
+      }
+    }
+    drop.hidden = false;
+    inp.setAttribute("aria-expanded", "true");
+  };
+
+  inp.addEventListener("input", renderDropdown);
+  inp.addEventListener("focus", () => { if (inp.value.trim()) renderDropdown(); });
+  inp.addEventListener("keydown", e => {
+    if (e.key === "ArrowDown" && globalSearchHits.length) {
+      e.preventDefault();
+      globalSearchActiveIdx = (globalSearchActiveIdx + 1) % globalSearchHits.length;
+      drop.querySelectorAll(".gsearch-item").forEach((el, i) => el.classList.toggle("is-active", i === globalSearchActiveIdx));
+    } else if (e.key === "ArrowUp" && globalSearchHits.length) {
+      e.preventDefault();
+      globalSearchActiveIdx = (globalSearchActiveIdx - 1 + globalSearchHits.length) % globalSearchHits.length;
+      drop.querySelectorAll(".gsearch-item").forEach((el, i) => el.classList.toggle("is-active", i === globalSearchActiveIdx));
+    } else if (e.key === "Enter") {
+      const raw = inp.value.trim();
+      if (!raw) return;
+      e.preventDefault();
+      if (globalSearchActiveIdx >= 0 && globalSearchHits[globalSearchActiveIdx]) {
+        selectGlobalSearchHit(globalSearchHits[globalSearchActiveIdx]);
+      } else if (globalSearchHits.length === 1 || (globalSearchHits[0] && globalSearchHits[0].score >= 95)) {
+        selectGlobalSearchHit(globalSearchHits[0]);
+      } else {
+        const targetDs = globalSearchHits[0] && globalSearchHits[0].dsName;
+        if (targetDs && targetDs !== currentDs) switchDataset(targetDs);
+        closeGlobalSearchDropdown();
+        applyFilter({ q: raw, idQ: "", firstQ: "", lastQ: "", view: "customers" }, { jumpToCustomers: true });
+      }
+    }
+  });
+  document.addEventListener("click", e => {
+    if (!drop.hidden && !wrap.contains(e.target)) closeGlobalSearchDropdown();
+  });
+}
+
 function openCustomerDrilldown(cid, focusAid = null, { jumpToCustomers = true } = {}) {
   const ds = DATA.datasets[currentDs];
   const { custMap } = getCustomerIndex(ds);
@@ -5591,7 +6129,11 @@ function renderExplorer() {
       </div>`;
   }
 
-  const q = document.getElementById("searchInput").value.trim().toLowerCase();
+  const qRaw = document.getElementById("searchInput").value.trim();
+  const idRaw = document.getElementById("fSearchId").value.trim();
+  const firstRaw = document.getElementById("fFirstName").value.trim();
+  const lastRaw = document.getElementById("fLastName").value.trim();
+  const searchOpts = { q: qRaw, idQ: idRaw, firstQ: firstRaw, lastQ: lastRaw };
   const f6 = document.getElementById("fSeg6").value;
   const fr = document.getElementById("fRuleSeg").value;
   const fp = document.getElementById("fPay").value;
@@ -5633,29 +6175,7 @@ function renderExplorer() {
       const matchWatch = !fw || c.watch;
       const matchHidden = !fh || c.hidden;
       const matchMulti = !fm || c.multi_struct;
-      const matchQ = !q ||
-        c.cid.toLowerCase().includes(q) ||
-        (c.name || "").toLowerCase().includes(q) ||
-        (c.branch || "").toLowerCase().includes(q) ||
-        lbl(c.seg6).toLowerCase().includes(q) ||
-        (c.why || "").toLowerCase().includes(q) ||
-        (c.struct_tags || []).some(t => t.toLowerCase().includes(q)) ||
-        structs.some(s =>
-          s.aid.toLowerCase().includes(q) ||
-          (s.atype || "").toLowerCase().includes(q) ||
-          (s.atype_role || "").toLowerCase().includes(q) ||
-          (s.ph || "").toLowerCase().includes(q) ||
-          (s.tla_id || "").toLowerCase().includes(q) ||
-          (s.struct_type || "").toLowerCase().includes(q) ||
-          (s.cards || []).some(card =>
-            card.id.toLowerCase().includes(q) ||
-            (card.plastic_id || "").toLowerCase().includes(q) ||
-            (card.card_type || "").toLowerCase().includes(q) ||
-            (card.kost_path || "").toLowerCase().includes(q) ||
-            (card.holder || "").toLowerCase().includes(q) ||
-            (card.prod || "").toLowerCase().includes(q)
-          )
-        );
+      const matchQ = matchCustomerSearch(c, searchOpts);
       return matchSeg6 && matchRuleSeg && matchPay && matchSp && matchTr && matchFp && matchSt && matchAst && matchOut && matchWatch && matchHidden && matchMulti && matchQ;
     });
   } else {
@@ -5672,7 +6192,7 @@ function renderExplorer() {
       (!fw || isWatch(a)) &&
       (!fh || isHiddenRisk(a)) &&
       (!fm || a.multi_struct) &&
-      (!q || a.id.toLowerCase().includes(q) || (a.atype || "").toLowerCase().includes(q) || (a.atype_role || "").toLowerCase().includes(q) || (a.ph || "").toLowerCase().includes(q) || (a.tla_id || "").toLowerCase().includes(q) || (a.struct_type || "").toLowerCase().includes(q) || (a.cid || "").toLowerCase().includes(q) || (a.cname || "").toLowerCase().includes(q) || lbl(a.seg6).toLowerCase().includes(q) || (a.why || "").toLowerCase().includes(q) || a.drv.toLowerCase().includes(q))
+      matchAccountSearch(a, searchOpts)
     );
   }
   lastFiltered = filtered;
@@ -5730,7 +6250,10 @@ function renderExplorer() {
   if (fo) chips.push(["Unusual activity", {out:false}]);
   if (fw) chips.push(["Needs attention", {watch:false}]);
   if (fh) chips.push(["Full-Pay struggling", {hidden:false}]);
-  if (q) chips.push([`Search: "${q}"`, {q:""}]);
+  if (qRaw) chips.push([`Search: "${qRaw}"`, {q:""}]);
+  if (idRaw) chips.push([`ID: "${idRaw}"`, {idQ:""}]);
+  if (firstRaw) chips.push([`First Name: "${firstRaw}"`, {firstQ:""}]);
+  if (lastRaw) chips.push([`Last Name: "${lastRaw}"`, {lastQ:""}]);
 
   const chipBox = document.getElementById("activeChips");
   chipBox.innerHTML = chips.map(([txt], i) => `<span class="fchip" data-idx="${i}">${esc(txt)} &times;</span>`).join("") +
@@ -5863,18 +6386,18 @@ function exportFilteredCsv() {
   };
   let lines = [];
   if (isCustView) {
-    const cols = ["customer_id","customer_name","branch_code","language_code","structure_types","owned_accounts","coholder_accounts","total_linked_accounts","kost_count","haka_count","second_card_count","zuka_count","own_cards","total_structure_cards","coholders","multi_structure","structure_tags","primary_segment","all_segments","worst_payment_class","spend_persona","worst_trajectory_class","monthly_spend_chf","credit_limit_chf","current_balance_chf","peak_utilization","min_pay_ratio","max_late_rate","plain_reason"];
+    const cols = ["customer_id","first_name","last_name","customer_name","branch_code","language_code","structure_types","owned_accounts","coholder_accounts","total_linked_accounts","kost_count","haka_count","second_card_count","zuka_count","own_cards","total_structure_cards","coholders","multi_structure","structure_tags","primary_segment","all_segments","worst_payment_class","spend_persona","worst_trajectory_class","monthly_spend_chf","credit_limit_chf","current_balance_chf","peak_utilization","min_pay_ratio","max_late_rate","plain_reason"];
     lines = [cols.join(",")];
     lastFiltered.forEach(c => {
       const cc = c.card_counts || {};
-      lines.push([c.cid,c.name,c.branch,c.lang,(c.struct_types||[]).join("; "),c.owned_n,c.cohold_n,c.acct_n,c.kost_n||0,cc.HAKA||0,cc["2.KA"]||0,cc.ZUKA||0,c.own_cards_n,c.struct_cards_n,c.coholders_n,c.multi_struct,(c.struct_tags||[]).join("; "),c.seg6,(c.all_seg6||[]).join("; "),c.pay,c.sp,c.tr,c.spend,c.limit,c.bal,c.util,c.payr,c.late,c.why||""].map(escCsv).join(","));
+      lines.push([c.cid,c.first_name||"",c.last_name||"",c.name,c.branch,c.lang,(c.struct_types||[]).join("; "),c.owned_n,c.cohold_n,c.acct_n,c.kost_n||0,cc.HAKA||0,cc["2.KA"]||0,cc.ZUKA||0,c.own_cards_n,c.struct_cards_n,c.coholders_n,c.multi_struct,(c.struct_tags||[]).join("; "),c.seg6,(c.all_seg6||[]).join("; "),c.pay,c.sp,c.tr,c.spend,c.limit,c.bal,c.util,c.payr,c.late,c.why||""].map(escCsv).join(","));
     });
   } else {
-    const cols = ["account_id","tla_id","structure_type","hierarchy_depth","kost_count","haka_count","second_card_count","zuka_count","customer_id","customer_name","account_type_code","cards_count","holders_count","customer_linked_accounts","multi_structure","customer_segment","segment_conf","secondary_segments","payment_class","payment_conf","spend_persona","spend_conf","trajectory_class","trajectory_conf","is_outlier","mean_cycle_spend_chf","credit_limit_chf","current_balance_chf","median_utilization","median_pay_ratio","full_pay_rate","missed_or_late_rate","pay_ratio_delta","spend_velocity_ratio","payment_history","fixed_payment_code","segment_code","product","plain_reason","top_drivers"];
+    const cols = ["account_id","tla_id","structure_type","hierarchy_depth","kost_count","haka_count","second_card_count","zuka_count","customer_id","first_name","last_name","customer_name","account_type_code","cards_count","holders_count","customer_linked_accounts","multi_structure","customer_segment","segment_conf","secondary_segments","payment_class","payment_conf","spend_persona","spend_conf","trajectory_class","trajectory_conf","is_outlier","mean_cycle_spend_chf","credit_limit_chf","current_balance_chf","median_utilization","median_pay_ratio","full_pay_rate","missed_or_late_rate","pay_ratio_delta","spend_velocity_ratio","payment_history","fixed_payment_code","segment_code","product","plain_reason","top_drivers"];
     lines = [cols.join(",")];
     lastFiltered.forEach(a => {
       const cc = a.card_counts || {};
-      lines.push([a.id,a.tla_id||a.id,a.struct_type||"PRIVATE",a.hierarchy_depth||2,a.kost_n||0,cc.HAKA||0,cc["2.KA"]||0,cc.ZUKA||0,a.cid||"",a.cname||"",a.atype||"",a.cards_n||0,a.holders_n||1,a.cust_accts_n||1,!!a.multi_struct,a.seg6,a.seg6_c,a.sec6||"",a.pay,a.pay_c,a.sp,a.sp_c,a.tr,a.tr_c,a.out,a.spend,a.limit,a.bal||0,a.util,a.payr,a.fpr,a.late,a.pdel,a.svel,a.ph||"",a.fp,a.seg,a.prod,a.why||"",a.drv].map(escCsv).join(","));
+      lines.push([a.id,a.tla_id||a.id,a.struct_type||"PRIVATE",a.hierarchy_depth||2,a.kost_n||0,cc.HAKA||0,cc["2.KA"]||0,cc.ZUKA||0,a.cid||"",a.first_name||"",a.last_name||"",a.cname||"",a.atype||"",a.cards_n||0,a.holders_n||1,a.cust_accts_n||1,!!a.multi_struct,a.seg6,a.seg6_c,a.sec6||"",a.pay,a.pay_c,a.sp,a.sp_c,a.tr,a.tr_c,a.out,a.spend,a.limit,a.bal||0,a.util,a.payr,a.fpr,a.late,a.pdel,a.svel,a.ph||"",a.fp,a.seg,a.prod,a.why||"",a.drv].map(escCsv).join(","));
     });
   }
   const blob = new Blob([lines.join("\n")], {type: "text/csv;charset=utf-8"});
