@@ -34,7 +34,11 @@ def test_render_dashboard_html_embeds_profiles_pca_weights_and_accounts(tmp_path
 
     html = render_dashboard_html(datasets={"baseline": (bundle, result)})
     assert html.startswith("<!DOCTYPE html>")
-    assert "Swiss Card Behavioral" in html
+    assert "<title>Segment X Behavioral &amp; Payment Intelligence</title>" in html
+    assert "<h1>Segment X Behavioral &amp; Payment Intelligence</h1>" in html
+    assert "Sign In — Segment X Intelligence" in html
+    assert "Swiss Card Behavioral" not in html
+    assert "Swiss Card Intelligence" not in html
     assert "pcaCanvas" in html
     assert "pca_poles" in html
     assert "alluvialBox" in html

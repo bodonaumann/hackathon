@@ -3128,7 +3128,7 @@ def render_live_js() -> str:
         if ($("profSpeedup")) $("profSpeedup").value = String(p.default_speedup || 1);
         if ($("profNotes")) $("profNotes").value = p.notes || "";
       } else {
-        if (title) title.textContent = "Sign In — Swiss Card Intelligence";
+        if (title) title.textContent = "Sign In — Segment X Intelligence";
         if (loginView) loginView.hidden = false;
         if (profView) profView.hidden = true;
         if ($("authLoginError")) $("authLoginError").textContent = "";
