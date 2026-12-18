@@ -31,11 +31,17 @@ from hackathon.store.protocol import (
     RETENTION_MS,
     MutableRollup,
     WalletIdAssigner,
+    assemble_customer_detail_dict,
+    assemble_customer_list_and_counts,
+    build_customer_account_record,
+    build_customer_record_from_row,
     cycle_ym_to_ts_ms,
     encode_notify_payload,
     iter_canonical_csv_tables,
     preaggregate_rollups,
+    synthesize_customer_contact,
     ts_to_cycle_ym,
+    validate_customer_list_args,
     validate_query_args,
 )
 
@@ -91,6 +97,8 @@ class InMemoryEventStore:
                 self._seen_event_ids.add(ev.event_id)
                 self._events_by_seq[seq] = ev
                 inserted.append((seq, ev))
+            if inserted:
+                self.ensure_live_accounts_registered([ev.account_id for _, ev in inserted])
 
             if inserted:
                 new_events = [ev for _, ev in inserted]
@@ -300,11 +308,348 @@ class InMemoryEventStore:
 
     def upsert_account_states(self, states: Sequence[dict[str, Any]]) -> None:
         with self._lock:
+            acct_ids: list[str] = []
             for st in states:
                 acct_id = st.get("account_id")
                 if not isinstance(acct_id, str) or not acct_id.strip():
                     raise ValueError("account state must contain non-empty 'account_id'")
+                acct_ids.append(acct_id)
                 self._account_states[acct_id] = copy.deepcopy(dict(st))
+            if acct_ids:
+                self.ensure_live_accounts_registered(acct_ids)
+
+    def ensure_live_accounts_registered(self, account_ids: Sequence[str]) -> int:
+        created = 0
+        with self._lock:
+            accts_tbl = self._canonical_tables["accounts"]
+            custs_tbl = self._canonical_tables["customers"]
+            for raw_aid in account_ids:
+                aid = str(raw_aid or "").strip()
+                if not aid or aid in accts_tbl:
+                    continue
+                cid = f"CUST-{aid}"
+                if cid not in custs_tbl:
+                    synth = synthesize_customer_contact(customer_id=cid)
+                    custs_tbl[cid] = {
+                        "customer_id": cid,
+                        "first_name": synth["first_name"],
+                        "family_name": synth["family_name"],
+                        "birth_date": "1985-06-15",
+                        "language_code": synth["language_code"],
+                        "gender_code": "",
+                        "branch_code": synth["branch_code"],
+                        "main_contact_id": f"CNT-{aid}",
+                        "email": synth["email"],
+                        "phone": synth["phone"],
+                        "city": synth["city"],
+                        "country_code": synth["country_code"],
+                        "is_synthetic": "1",
+                    }
+                st = self._account_states.get(aid, {})
+                lim = float(st.get("credit_limit_amt") or 10_000.0)
+                if lim <= 0.0:
+                    lim = 10_000.0
+                accts_tbl[aid] = {
+                    "institution_code": "ABC1",
+                    "account_type_code": "0001",
+                    "account_id": aid,
+                    "customer_id": cid,
+                    "credit_limit_amt": f"{lim:.2f}",
+                    "cash_limit_amt": f"{round(lim * 0.2, 2):.2f}",
+                    "current_cycle_nbr": "1",
+                    "preferred_cycle_day": "15",
+                    "number_active_cards": "1",
+                    "current_balance_amt": "0",
+                    "auto_status_code": "",
+                    "manual_status_code": "",
+                    "direct_debit_flag": "1",
+                    "open_date": "2024-01-15",
+                    "payment_history": "BBBBBBBBBBBBZZZZZZZZZZZZ",
+                    "highest_payment_date": "",
+                    "highest_payment_amt": "0",
+                    "guarantee_type_code": "",
+                    "fixed_payment_code": str(st.get("fixed_payment_code") or "FULL"),
+                    "travel_insurance_flag": "0",
+                    "segment_code": "PRIVATE",
+                }
+                created += 1
+        return created
+
+    def upsert_customers(
+        self,
+        customers: Sequence[dict[str, Any]],
+        accounts: Sequence[dict[str, Any]] = (),
+    ) -> dict[str, int]:
+        c_cnt = 0
+        a_cnt = 0
+        with self._lock:
+            custs_tbl = self._canonical_tables["customers"]
+            accts_tbl = self._canonical_tables["accounts"]
+            for c in customers:
+                cid = str(c.get("customer_id") or "").strip()
+                if not cid:
+                    raise ValueError("customer record must contain non-empty 'customer_id'")
+                synth = synthesize_customer_contact(
+                    customer_id=cid,
+                    first_name=str(c.get("first_name") or ""),
+                    family_name=str(c.get("family_name") or ""),
+                    branch_code=str(c.get("branch_code") or ""),
+                    language_code=str(c.get("language_code") or ""),
+                    email=str(c.get("email") or ""),
+                    phone=str(c.get("phone") or ""),
+                    city=str(c.get("city") or ""),
+                    country_code=str(c.get("country_code") or ""),
+                    is_synthetic=bool(c.get("is_synthetic", True)),
+                )
+                custs_tbl[cid] = {
+                    "customer_id": cid,
+                    "first_name": synth["first_name"],
+                    "family_name": synth["family_name"],
+                    "birth_date": str(c.get("birth_date") or ""),
+                    "language_code": synth["language_code"],
+                    "gender_code": str(c.get("gender_code") or ""),
+                    "branch_code": synth["branch_code"],
+                    "main_contact_id": str(c.get("main_contact_id") or ""),
+                    "email": synth["email"],
+                    "phone": synth["phone"],
+                    "city": synth["city"],
+                    "country_code": synth["country_code"],
+                    "is_synthetic": "1" if synth["is_synthetic"] else "0",
+                }
+                c_cnt += 1
+            for a in accounts:
+                aid = str(a.get("account_id") or "").strip()
+                cid = str(a.get("customer_id") or "").strip()
+                if not aid or not cid:
+                    raise ValueError("account record requires non-empty 'account_id' and 'customer_id'")
+                if cid not in custs_tbl:
+                    synth = synthesize_customer_contact(customer_id=cid)
+                    custs_tbl[cid] = {
+                        "customer_id": cid,
+                        "first_name": synth["first_name"],
+                        "family_name": synth["family_name"],
+                        "birth_date": "",
+                        "language_code": synth["language_code"],
+                        "gender_code": "",
+                        "branch_code": synth["branch_code"],
+                        "main_contact_id": "",
+                        "email": synth["email"],
+                        "phone": synth["phone"],
+                        "city": synth["city"],
+                        "country_code": synth["country_code"],
+                        "is_synthetic": "1",
+                    }
+                lim = float(a.get("credit_limit_chf", a.get("credit_limit_amt", 10_000.0)) or 0.0)
+                if "current_balance_chf" in a:
+                    bal_rappen = round(float(a.get("current_balance_chf") or 0.0) * 100)
+                else:
+                    bal_rappen = int(float(a.get("current_balance_amt") or 0))
+                accts_tbl[aid] = {
+                    "institution_code": str(a.get("institution_code") or "ABC1"),
+                    "account_type_code": str(a.get("account_type_code") or "0001"),
+                    "account_id": aid,
+                    "customer_id": cid,
+                    "credit_limit_amt": f"{lim:.2f}",
+                    "cash_limit_amt": f"{float(a.get('cash_limit_chf', round(lim * 0.2, 2))):.2f}",
+                    "current_cycle_nbr": str(a.get("current_cycle_nbr") or 1),
+                    "preferred_cycle_day": str(a.get("preferred_cycle_day") or 15),
+                    "number_active_cards": str(a.get("number_active_cards") or 1),
+                    "current_balance_amt": str(bal_rappen),
+                    "auto_status_code": str(a.get("auto_status_code") or ""),
+                    "manual_status_code": str(a.get("manual_status_code") or ""),
+                    "direct_debit_flag": "1" if a.get("direct_debit_flag", True) else "0",
+                    "open_date": str(a.get("open_date") or "2024-01-15"),
+                    "payment_history": str(a.get("payment_history") or "BBBBBBBBBBBBZZZZZZZZZZZZ"),
+                    "highest_payment_date": "",
+                    "highest_payment_amt": "0",
+                    "guarantee_type_code": "",
+                    "fixed_payment_code": str(a.get("fixed_payment_code") or "FULL"),
+                    "travel_insurance_flag": "1" if a.get("travel_insurance_flag", False) else "0",
+                    "segment_code": str(a.get("segment_code") or "PRIVATE"),
+                }
+                a_cnt += 1
+        return {"customers_upserted": c_cnt, "accounts_upserted": a_cnt}
+
+    def _build_memory_customer_maps_locked(self) -> tuple[dict[str, Any], dict[str, list[Any]], dict[str, list[dict[str, Any]]]]:
+        custs_tbl = self._canonical_tables["customers"]
+        accts_tbl = self._canonical_tables["accounts"]
+        cards_tbl = self._canonical_tables["cards"]
+        cards_by_acct: dict[str, list[dict[str, Any]]] = {}
+        for cr in cards_tbl.values():
+            cards_by_acct.setdefault(str(cr.get("account_id") or ""), []).append(dict(cr))
+        customers_by_id = {}
+        for cid, crow in custs_tbl.items():
+            raw_c = dict(crow)
+            raw_c["is_synthetic"] = str(crow.get("is_synthetic", "1")).strip().lower() not in {"0", "false", "f"}
+            customers_by_id[cid] = build_customer_record_from_row(raw_c)
+        accounts_by_cid: dict[str, list[Any]] = {}
+        for aid, arow in accts_tbl.items():
+            cid = str(arow.get("customer_id") or "").strip()
+            if not cid:
+                continue
+            if cid not in customers_by_id:
+                customers_by_id[cid] = build_customer_record_from_row({"customer_id": cid})
+            arec = build_customer_account_record(
+                arow,
+                self._account_states.get(aid),
+                cards_by_acct.get(aid, []),
+            )
+            accounts_by_cid.setdefault(cid, []).append(arec)
+        return customers_by_id, accounts_by_cid, cards_by_acct
+
+    def list_customers(
+        self,
+        *,
+        segment: str | None = None,
+        payment_class: str | None = None,
+        spend_persona: str | None = None,
+        trajectory_class: str | None = None,
+        branch_code: str | None = None,
+        query: str | None = None,
+        sort_by: str = "spend",
+        sort_dir: str = "desc",
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        seg, pay, sp, tr, br, q, sb, sd, lim, off = validate_customer_list_args(
+            segment=segment,
+            payment_class=payment_class,
+            spend_persona=spend_persona,
+            trajectory_class=trajectory_class,
+            branch_code=branch_code,
+            query=query,
+            sort_by=sort_by,
+            sort_dir=sort_dir,
+            limit=limit,
+            offset=offset,
+        )
+        with self._lock:
+            customers_by_id, accounts_by_cid, _ = self._build_memory_customer_maps_locked()
+        return assemble_customer_list_and_counts(
+            customers_by_id=customers_by_id,
+            accounts_by_cid=accounts_by_cid,
+            segment=seg,
+            payment_class=pay,
+            spend_persona=sp,
+            trajectory_class=tr,
+            branch_code=br,
+            query=q,
+            sort_by=sb,
+            sort_dir=sd,
+            limit=lim,
+            offset=off,
+        )
+
+    def get_customer(
+        self,
+        customer_id: str,
+        *,
+        txn_limit: int = 25,
+        alert_limit: int = 20,
+    ) -> dict[str, Any] | None:
+        cid = str(customer_id or "").strip()
+        if not cid:
+            return None
+        t_lim = max(1, min(int(txn_limit), 100))
+        a_lim = max(1, min(int(alert_limit), 100))
+        with self._lock:
+            customers_by_id, accounts_by_cid, cards_by_acct = self._build_memory_customer_maps_locked()
+            crec = customers_by_id.get(cid)
+            if crec is None:
+                return None
+            accts = accounts_by_cid.get(cid, [])
+            aid_set = {a.account_id for a in accts}
+            cards_out: list[dict[str, Any]] = []
+            for aid in sorted(aid_set):
+                for c in cards_by_acct.get(aid, []):
+                    cards_out.append(
+                        {
+                            "card_id": str(c.get("card_id") or ""),
+                            "account_id": aid,
+                            "product": str(c.get("product") or "CLASSIC"),
+                            "card_status": str(c.get("card_status") or "READY"),
+                            "plastic_id": str(c.get("plastic_id") or ""),
+                            "is_virtual": str(c.get("is_virtual") or "0") in {"1", "true", "True"},
+                        }
+                    )
+            live_txns = [
+                {
+                    "event_id": ev.event_id,
+                    "ts_ms": ev.ts_ms,
+                    "account_id": ev.account_id,
+                    "amount_chf": ev.amount_chf,
+                    "txn_role": ev.txn_role,
+                    "mcc_group": ev.mcc_group,
+                    "merchant_name": str(ev.payload.get("merchant_name") or ""),
+                    "merchant_city": str(ev.payload.get("merchant_city") or ""),
+                    "is_fx": ev.is_fx,
+                    "is_stress": ev.is_stress,
+                    "is_fraud_suspect": ev.is_fraud_suspect,
+                    "wallet_id": None,
+                }
+                for _, ev in sorted(self._events_by_seq.items(), key=lambda p: (p[1].ts_ms, p[0]), reverse=True)
+                if ev.account_id in aid_set
+            ][:t_lim]
+            if not live_txns:
+                clr_rows = [
+                    r for r in self._canonical_tables["cleared_transactions"].values()
+                    if str(r.get("account_id") or "") in aid_set
+                ]
+                clr_rows.sort(key=lambda r: (str(r.get("txn_date") or ""), str(r.get("transaction_id") or "")), reverse=True)
+                for r in clr_rows[:t_lim]:
+                    live_txns.append(
+                        {
+                            "event_id": str(r.get("transaction_id") or ""),
+                            "ts_ms": 0,
+                            "txn_date": str(r.get("txn_date") or ""),
+                            "account_id": str(r.get("account_id") or ""),
+                            "amount_chf": float(r.get("posting_amount") or 0.0),
+                            "txn_role": str(r.get("txn_type_code") or ""),
+                            "mcc_group": str(r.get("mcc") or ""),
+                            "merchant_name": str(r.get("merchant_name") or ""),
+                            "merchant_city": str(r.get("merchant_city") or ""),
+                            "is_fx": str(r.get("txn_currency") or "756") != str(r.get("posting_currency") or "756"),
+                            "is_stress": False,
+                            "is_fraud_suspect": False,
+                            "wallet_id": str(r.get("wallet_id") or "") or None,
+                        }
+                    )
+            alerts_out = [
+                al.to_dict()
+                for al in sorted(self._alerts.values(), key=lambda x: (x.ts_ms, x.case_id), reverse=True)
+                if al.account_id in aid_set
+            ][:a_lim]
+
+        return assemble_customer_detail_dict(
+            customer=crec,
+            accounts=accts,
+            cards=cards_out,
+            recent_transactions=live_txns,
+            recent_alerts=alerts_out,
+            server_ts_ms=int(time.time() * 1000),
+        )
+
+    def get_customer_by_account(
+        self,
+        account_id: str,
+        *,
+        txn_limit: int = 25,
+        alert_limit: int = 20,
+    ) -> dict[str, Any] | None:
+        aid = str(account_id or "").strip()
+        if not aid:
+            return None
+        with self._lock:
+            arow = self._canonical_tables["accounts"].get(aid)
+            if arow is None:
+                return None
+            cid = str(arow.get("customer_id") or "").strip()
+        if not cid:
+            return None
+        detail = self.get_customer(cid, txn_limit=txn_limit, alert_limit=alert_limit)
+        if detail is not None:
+            detail["focus_account_id"] = aid
+        return detail
 
     def list_account_states(self, limit: int = 500) -> list[dict[str, Any]]:
         if limit <= 0:

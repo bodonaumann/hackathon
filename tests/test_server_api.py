@@ -6,6 +6,7 @@ import asyncio
 import json
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -2374,6 +2375,133 @@ def test_pgadmin_sso_forwardauth_rbac_cookie_backfill_and_logout() -> None:
                 )
 
     asyncio.run(_run())
+
+
+def test_customer_db_endpoints_zero_orphans_snapshot_parity_and_ui_wiring(
+    tmp_path: Path,
+) -> None:
+    """Issue #19: /api/customers*, /api/accounts/{id}/customer, /api/ingest/customers & UI segment-to-customer drill-down."""
+    from hackathon.contract.loader import load_dataset
+    from hackathon.model.classifier import CustomerClassifier
+    from hackathon.report.dashboard import render_dashboard_html
+    from hackathon.synth.generate import generate_dataset
+
+    async def _run() -> None:
+        cfg = ServerConfig(
+            ingest_token="cust-ingest-secret",
+            admin_token="cust-admin-secret",
+            internal_bpmn_token="cust-bpmn-secret",
+            demo_generator_enabled=True,
+            demo_rate_per_sec=20.0,
+            demo_backfill_months=3,
+            demo_backfill_accounts=16,
+            scorer_debounce_s=0.0,
+            seed=2026,
+        )
+        rt = LiveRuntime(config=cfg)
+        app = create_app(rt)
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://testserver"
+            ) as client:
+                # Wait briefly for demo backfill + initial refit
+                for _ in range(40):
+                    snap_res = await client.get("/api/snapshot")
+                    assert snap_res.status_code == 200
+                    if snap_res.json().get("snapshot") is not None:
+                        break
+                    await asyncio.sleep(0.05)
+
+                snap_payload = (await client.get("/api/snapshot")).json()
+                snap = snap_payload["snapshot"]
+                assert snap is not None
+                seg_counts = snap["segment_counts"]
+                non_empty_segs = [s for s, cnt in seg_counts.items() if int(cnt) > 0]
+                assert len(non_empty_segs) >= 2
+
+                # Every non-empty segment in /api/snapshot must resolve to >=1 individual customer in /api/customers
+                for seg in non_empty_segs:
+                    cres = await client.get("/api/customers", params={"segment": seg, "limit": 50})
+                    assert cres.status_code == 200
+                    cdata = cres.json()
+                    assert cdata["total"] >= 1, f"Non-empty snapshot segment {seg} returned 0 customers"
+                    cid0 = cdata["customers"][0]["customer_id"]
+                    dres = await client.get(f"/api/customers/{cid0}")
+                    assert dres.status_code == 200
+                    assert dres.json()["customer"]["customer_id"] == cid0
+
+                # Every account_id in store events / live states must resolve via /api/accounts/{id}/customer (0 orphans)
+                states = rt.store.list_account_states(limit=500)
+                assert len(states) >= 16
+                for st in states:
+                    aid = st["account_id"]
+                    ares = await client.get(f"/api/accounts/{aid}/customer")
+                    assert ares.status_code == 200, f"Orphan account_id {aid} failed to resolve customer"
+                    assert ares.json()["focus_account_id"] == aid
+
+                # Fail-closed POST /api/ingest/customers + idempotent upsert
+                no_tok = await client.post("/api/ingest/customers", json={"customers": []})
+                assert no_tok.status_code == 401
+                bad_tok = await client.post(
+                    "/api/ingest/customers",
+                    headers={"X-Ingest-Token": "wrong"},
+                    json={"customers": []},
+                )
+                assert bad_tok.status_code == 403
+                ok_ing = await client.post(
+                    "/api/ingest/customers",
+                    headers={"X-Ingest-Token": "cust-ingest-secret"},
+                    json={
+                        "customers": [
+                            {
+                                "customer_id": "CUST-ING-77",
+                                "first_name": "Sophie",
+                                "family_name": "Brunner",
+                                "branch_code": "CHGE",
+                                "language_code": "FREN",
+                                "city": "Geneva",
+                                "email": "sophie.brunner@example.ch",
+                            }
+                        ],
+                        "accounts": [
+                            {
+                                "account_id": "ACC-ING-77",
+                                "customer_id": "CUST-ING-77",
+                                "credit_limit_chf": 15000.0,
+                            }
+                        ],
+                    },
+                )
+                assert ok_ing.status_code == 200
+                assert ok_ing.json()["customers_upserted"] == 1
+                got_ing = await client.get("/api/accounts/ACC-ING-77/customer")
+                assert got_ing.status_code == 200
+                assert got_ing.json()["customer"]["family_name"] == "Brunner"
+
+                # Validation & 404 contracts
+                assert (await client.get("/api/customers", params={"limit": 201})).status_code == 400
+                assert (await client.get("/api/customers", params={"segment": "NOPE"})).status_code == 400
+                assert (await client.get("/api/customers/UNKNOWN-CID-999")).status_code == 404
+                assert (await client.get("/api/accounts/UNKNOWN-AID-999/customer")).status_code == 404
+
+    asyncio.run(_run())
+
+    # UI wiring check: Live Segment chips, Customer DB panel & Individual Customer Profile Drawer
+    ds_dir = tmp_path / "ui_cust19"
+    generate_dataset(customers_n=15, months=3, end_ym="2026-11", seed=19, out_dir=ds_dir)
+    bundle = load_dataset(ds_dir)
+    res = CustomerClassifier(seed=19).fit_predict(bundle)
+    html = render_dashboard_html(datasets={"Seed": (bundle, res)})
+    for marker in (
+        "liveCustomerDbPanel",
+        "liveCustomerDrawerModal",
+        "openLiveCustomerSegment",
+        "openLiveAccountCustomer",
+        "Live Customer DB (PostgreSQL)",
+    ):
+        assert marker in html, f"Missing Issue #19 UI marker {marker}"
+
 
 
 

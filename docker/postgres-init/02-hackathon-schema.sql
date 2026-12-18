@@ -58,6 +58,15 @@ CREATE TABLE IF NOT EXISTS customers (
     branch_code TEXT,
     main_contact_id TEXT
 );
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS email TEXT;
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS phone TEXT;
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS city TEXT;
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS country_code TEXT DEFAULT 'CHE';
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS is_synthetic BOOLEAN NOT NULL DEFAULT TRUE;
+CREATE INDEX IF NOT EXISTS idx_customers_branch
+    ON customers (branch_code, customer_id);
+CREATE INDEX IF NOT EXISTS idx_customers_name_lower
+    ON customers (lower(family_name), lower(first_name));
 
 -- A4. Credit Card Accounts (accounts.csv)
 -- Monetary units: credit_limit_amt, cash_limit_amt, highest_payment_amt in CHF;
@@ -427,6 +436,11 @@ CREATE TABLE IF NOT EXISTS account_live_state (
     trajectory_class TEXT,
     state_json JSONB NOT NULL
 );
+ALTER TABLE account_live_state ADD COLUMN IF NOT EXISTS customer_id TEXT;
+CREATE INDEX IF NOT EXISTS idx_account_live_state_segment
+    ON account_live_state (customer_segment, updated_ts_ms DESC, account_id);
+CREATE INDEX IF NOT EXISTS idx_account_live_state_customer
+    ON account_live_state (customer_id);
 
 -- 5. Portfolio reclassification & drift snapshots
 CREATE TABLE IF NOT EXISTS portfolio_snapshots (

@@ -515,3 +515,34 @@ def test_fraud_wave_command_golden_roundtrip_and_validation() -> None:
     ]:
         with pytest.raises((ValueError, TypeError)):
             FraudWaveCommand.from_dict({**fixture, **bad_patch})
+
+
+def test_customer_db_contracts_roundtrip_and_validation() -> None:
+    """Issue #19 [CUST-DB-1]: CustomerRecord, CustomerAccountRecord, CustomerSegmentView & CustomerDetailResponse."""
+    from hackathon.live_contracts import (
+        CustomerAccountRecord,
+        CustomerDetailResponse,
+        CustomerRecord,
+        CustomerSegmentView,
+    )
+
+    for key, cls in (
+        ("CustomerRecord", CustomerRecord),
+        ("CustomerAccountRecord", CustomerAccountRecord),
+        ("CustomerSegmentView", CustomerSegmentView),
+        ("CustomerDetailResponse", CustomerDetailResponse),
+    ):
+        assert key in GOLDEN_FIXTURES
+        obj = cls.from_dict(GOLDEN_FIXTURES[key])
+        assert obj.to_dict() == GOLDEN_FIXTURES[key]
+        first_field = next(iter(GOLDEN_FIXTURES[key]))
+        with pytest.raises(AttributeError):
+            setattr(obj, first_field, "MUTATED")
+
+    with pytest.raises(ValueError):
+        CustomerRecord.from_dict({**GOLDEN_FIXTURES["CustomerRecord"], "customer_id": ""})
+    with pytest.raises(ValueError):
+        CustomerSegmentView.from_dict(
+            {**GOLDEN_FIXTURES["CustomerSegmentView"], "customer_segment": "INVALID_SEG"}
+        )
+

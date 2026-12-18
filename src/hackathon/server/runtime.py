@@ -6,12 +6,14 @@ import asyncio
 import hashlib
 import logging
 import os
+import tempfile
 import threading
 import time
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import anyio
@@ -50,6 +52,7 @@ from hackathon.stream.generator import (
     LiveEventGenerator,
 )
 from hackathon.stream.scorer import TwoSpeedScorer
+from hackathon.synth.generate import generate_dataset
 from hackathon.workflow import (
     CLEARING_BPMN_PATH,
     CLEARING_DEPLOYMENT_NAME,
@@ -1176,6 +1179,46 @@ class LiveRuntime:
             return "disabled"
         return "ok" if await self.flowable.health() else "degraded"
 
+    def _seed_demo_canonical_roster_sync(self) -> list[dict[str, Any]]:
+        """Seed canonical 7-table Customer DB roster when demo boots on an empty store."""
+        now_dt = datetime.now(tz=UTC)
+        end_ym = f"{now_dt.year:04d}-{now_dt.month:02d}"
+        with tempfile.TemporaryDirectory(prefix="hackathon_cust_seed_") as tmp:
+            out_dir = Path(tmp)
+            generate_dataset(
+                customers_n=self.config.demo_backfill_accounts,
+                months=self.config.demo_backfill_months,
+                end_ym=end_ym,
+                seed=self.config.seed,
+                out_dir=out_dir,
+                scenario=self.scenario,
+            )
+            self.store.import_dataset_zip(out_dir)
+        return self.store.fetch_canonical_accounts(
+            limit=max(500, self.config.demo_backfill_accounts * 3)
+        )
+
+    def _run_initial_refit_if_needed_sync(self) -> None:
+        """Populate initial PortfolioSnapshotEvent & account_live_state after cold backfill."""
+        now_ms = int(time.time() * 1000)
+        window_ms = max(self.config.scorer_window_ms, 400 * 86_400_000)
+        refit = self.scorer.refit_portfolio(
+            self.store,
+            scenario=self.scenario,
+            now_ms=now_ms,
+            window_ms=window_ms,
+            force=True,
+            persist=True,
+        )
+        if refit is not None and refit.refitted:
+            self.scorer.sync_account_states(self.store)
+            if refit.account_states:
+                self.fraud_detector.update_peer_context(refit.account_states)
+            self._notify_safe(
+                {"kind": "model_snapshot", "data": refit.snapshot.to_dict()},
+                {"kind": "model_snapshot", "snapshot_id": refit.snapshot.snapshot_id},
+            )
+
     async def _demo_loop(self) -> None:
         try:
             wm = await anyio.to_thread.run_sync(self.store.current_watermark)
@@ -1192,6 +1235,8 @@ class LiveRuntime:
                     )
                 )
                 await anyio.to_thread.run_sync(self.seed_fraud_baseline)
+            if await anyio.to_thread.run_sync(self.store.latest_snapshot) is None:
+                await anyio.to_thread.run_sync(self._run_initial_refit_if_needed_sync)
 
             while not self._thread_stop.is_set():
                 now_ms = int(time.time() * 1000)
@@ -1246,6 +1291,10 @@ class LiveRuntime:
         canonical_accounts = await anyio.to_thread.run_sync(
             self.store.fetch_canonical_accounts, 500
         )
+        if not canonical_accounts and self.config.demo_generator_enabled:
+            canonical_accounts = await anyio.to_thread.run_sync(
+                self._seed_demo_canonical_roster_sync
+            )
         if canonical_accounts:
             seeded_n = self.generator.seed_canonical_accounts(canonical_accounts)
             logger.info("Seeded LiveEventGenerator with %d canonical accounts from store", seeded_n)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import re
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -48,6 +49,7 @@ MAX_INGEST_BODY_BYTES: int = 4 * 1024 * 1024
 MAX_INGEST_EVENTS: int = 5000
 MAX_BPMN_BODY_BYTES: int = 256 * 1024
 MAX_EPOCH_MS: int = 4_102_444_800_000  # 2100-01-01T00:00:00Z operational upper bound
+_ENTITY_ID_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
 
 
 def _verify_token(request: Request, header_name: str, expected_secret: str) -> JSONResponse | None:
@@ -1085,6 +1087,96 @@ def create_app(
             return JSONResponse({"error": str(exc)}, status_code=502)
         return JSONResponse(res, headers={"Cache-Control": "no-store"})
 
+    async def customers_list_endpoint(request: Request) -> JSONResponse:
+        qp = request.query_params
+        try:
+            limit = _parse_int_param(qp.get("limit"), "limit", min_val=1, max_val=200) if qp.get("limit") is not None else 50
+            offset = _parse_int_param(qp.get("offset"), "offset", min_val=0) if qp.get("offset") is not None else 0
+            data = await anyio.to_thread.run_sync(
+                lambda: rt.store.list_customers(
+                    segment=qp.get("segment"),
+                    payment_class=qp.get("payment_class"),
+                    spend_persona=qp.get("spend_persona"),
+                    trajectory_class=qp.get("trajectory_class"),
+                    branch_code=qp.get("branch"),
+                    query=qp.get("q"),
+                    sort_by=qp.get("sort") or "spend",
+                    sort_dir=qp.get("dir") or "desc",
+                    limit=limit,
+                    offset=offset,
+                )
+            )
+        except (ValueError, TypeError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        data["server_ts_ms"] = int(time.time() * 1000)
+        return JSONResponse(data, headers={"Cache-Control": "no-store"})
+
+    async def customer_detail_endpoint(request: Request) -> JSONResponse:
+        cid = str(request.path_params.get("customer_id") or "").strip()
+        if not _ENTITY_ID_RE.fullmatch(cid):
+            return JSONResponse({"error": "invalid customer_id"}, status_code=400)
+        qp = request.query_params
+        try:
+            t_lim = _parse_int_param(qp.get("txn_limit"), "txn_limit", min_val=1, max_val=100) if qp.get("txn_limit") is not None else 25
+            a_lim = _parse_int_param(qp.get("alert_limit"), "alert_limit", min_val=1, max_val=100) if qp.get("alert_limit") is not None else 20
+        except (ValueError, TypeError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        detail = await anyio.to_thread.run_sync(
+            lambda: rt.store.get_customer(cid, txn_limit=t_lim, alert_limit=a_lim)
+        )
+        if detail is None:
+            return JSONResponse({"error": "customer_not_found"}, status_code=404)
+        return JSONResponse(detail, headers={"Cache-Control": "no-store"})
+
+    async def account_customer_endpoint(request: Request) -> JSONResponse:
+        aid = str(request.path_params.get("account_id") or "").strip()
+        if not _ENTITY_ID_RE.fullmatch(aid):
+            return JSONResponse({"error": "invalid account_id"}, status_code=400)
+        qp = request.query_params
+        try:
+            t_lim = _parse_int_param(qp.get("txn_limit"), "txn_limit", min_val=1, max_val=100) if qp.get("txn_limit") is not None else 25
+            a_lim = _parse_int_param(qp.get("alert_limit"), "alert_limit", min_val=1, max_val=100) if qp.get("alert_limit") is not None else 20
+        except (ValueError, TypeError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        detail = await anyio.to_thread.run_sync(
+            lambda: rt.store.get_customer_by_account(aid, txn_limit=t_lim, alert_limit=a_lim)
+        )
+        if detail is None:
+            return JSONResponse({"error": "account_not_found"}, status_code=404)
+        return JSONResponse(detail, headers={"Cache-Control": "no-store"})
+
+    async def ingest_customers_endpoint(request: Request) -> JSONResponse:
+        auth_err = _verify_token(request, "x-ingest-token", rt.config.ingest_token)
+        if auth_err is not None:
+            return auth_err
+        body = await _read_bounded_body(request, MAX_INGEST_BODY_BYTES)
+        if isinstance(body, JSONResponse):
+            return body
+        try:
+            parsed = json.loads(body.decode("utf-8")) if body.strip() else {}
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return JSONResponse({"error": f"invalid JSON payload: {exc}"}, status_code=400)
+        if not isinstance(parsed, dict):
+            return JSONResponse({"error": "payload must be a JSON object"}, status_code=400)
+        raw_custs = parsed.get("customers", [])
+        raw_accts = parsed.get("accounts", [])
+        if not isinstance(raw_custs, list) or not isinstance(raw_accts, list):
+            return JSONResponse({"error": "'customers' and 'accounts' must be lists"}, status_code=400)
+        if not all(isinstance(x, dict) for x in raw_custs) or not all(isinstance(x, dict) for x in raw_accts):
+            return JSONResponse({"error": "each customer and account entry must be an object"}, status_code=400)
+        if len(raw_custs) + len(raw_accts) > MAX_INGEST_EVENTS:
+            return JSONResponse({"error": f"batch exceeds {MAX_INGEST_EVENTS} record cap"}, status_code=400)
+        try:
+            res = await anyio.to_thread.run_sync(
+                lambda: rt.store.upsert_customers(raw_custs, raw_accts)
+            )
+        except (ValueError, TypeError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        return JSONResponse(
+            {**res, "server_ts_ms": int(time.time() * 1000)},
+            headers={"Cache-Control": "no-store"},
+        )
+
     routes = [
         Route("/api/health", health_endpoint, methods=["GET"]),
         Route("/api/dataset/summary", dataset_summary_endpoint, methods=["GET"]),
@@ -1117,6 +1209,10 @@ def create_app(
         Route("/api/vlm/overview", vlm_overview_endpoint, methods=["GET"]),
         Route("/api/vlm/prompt", vlm_prompt_endpoint, methods=["POST"]),
         Route("/api/vlm/workspace/action", vlm_workspace_action_endpoint, methods=["POST"]),
+        Route("/api/customers", customers_list_endpoint, methods=["GET"]),
+        Route("/api/customers/{customer_id}", customer_detail_endpoint, methods=["GET"]),
+        Route("/api/accounts/{account_id}/customer", account_customer_endpoint, methods=["GET"]),
+        Route("/api/ingest/customers", ingest_customers_endpoint, methods=["POST"]),
         Route("/api/ingest/events", ingest_events_endpoint, methods=["POST"]),
         Route("/api/control/scenario", control_scenario_endpoint, methods=["POST"]),
         Route("/api/control/bpmn/trigger", control_bpmn_trigger_endpoint, methods=["POST"]),

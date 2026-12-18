@@ -360,6 +360,25 @@ a.tab-btn[hidden] { display: none !important; }
   width: 100%; max-width: 460px; background: var(--surface); border: 1px solid var(--border);
   border-radius: 14px; padding: 20px; box-shadow: 0 24px 64px rgba(0,0,0,.45);
 }
+.modal-card.customer-drawer-card {
+  max-width: 820px; max-height: 88vh; overflow-y: auto;
+}
+#liveCustomerDbPanel[hidden] { display: none !important; }
+.live-cust-toolbar {
+  display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 12px;
+}
+.live-cust-toolbar input, .live-cust-toolbar select {
+  background: var(--surface2); color: var(--text); border: 1px solid var(--border);
+  padding: 6px 10px; border-radius: 8px; font-size: 12.5px;
+}
+.live-cust-row { cursor: pointer; }
+.synth-pill {
+  display: inline-block; padding: 1px 6px; border-radius: 999px; font-size: 9.5px; font-weight: 800;
+  background: rgba(16,185,129,.15); color: var(--ok); border: 1px solid var(--ok-border); letter-spacing: .04em;
+}
+@media print {
+  #liveCustomerDrawerModal, #liveCustomerDbPanel .live-cust-toolbar { display: none !important; }
+}
 .modal-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; }
 .modal-form { display: flex; flex-direction: column; gap: 10px; }
 .modal-form label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); font-weight: 600; }
@@ -1119,6 +1138,60 @@ def render_live_panel_html() -> str:
       </div>
     </div>
   </div>
+
+  <!-- ==================== ISSUE #19: LIVE CUSTOMER DB EXPLORER & PROFILE DRAWER ==================== -->
+  <section class="card" id="liveCustomerDbPanel" hidden>
+    <div class="card-head">
+      <div>
+        <h2>Live Customer DB (PostgreSQL) — Segment-to-Customer Lookup</h2>
+        <div class="hint" id="liveCustSummaryHint">Querying individual synthetic customers linked to live PostgreSQL accounts &amp; classifications</div>
+      </div>
+      <button class="btn-outline" id="liveCustExitBtn" type="button">Switch to Embedded Batch Dataset</button>
+    </div>
+    <div class="live-cust-toolbar">
+      <input id="liveCustSearchInput" type="search" maxlength="100" autocomplete="off" placeholder="Search live DB by name, customer_id, account_id, city..." style="min-width:250px;flex:1" />
+      <select id="liveCustSegFilter" aria-label="Filter live Customer DB by segment">
+        <option value="">All 6 Customer Segments</option>
+      </select>
+      <select id="liveCustSortSelect" aria-label="Sort live Customer DB">
+        <option value="spend">Sort: Cycle Spend</option>
+        <option value="risk">Sort: Risk Severity</option>
+        <option value="limit">Sort: Credit Limit</option>
+        <option value="name">Sort: Customer Name</option>
+        <option value="updated">Sort: Recently Active</option>
+      </select>
+      <button class="btn-outline" id="liveCustRefreshBtn" type="button">Refresh</button>
+    </div>
+    <div class="table-scroll">
+      <table>
+        <thead>
+          <tr>
+            <th>Customer (Synthetic)</th>
+            <th>IDs &amp; Branch</th>
+            <th>Primary Segment</th>
+            <th>3-Axis Behavior</th>
+            <th class="num">Cycle Spend</th>
+            <th class="num">Credit Limit</th>
+            <th>Recommended Action</th>
+          </tr>
+        </thead>
+        <tbody id="liveCustTableBody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <div class="modal-backdrop" id="liveCustomerDrawerModal" hidden>
+    <div class="modal-card customer-drawer-card" role="dialog" aria-modal="true" aria-labelledby="liveCustDrawerTitle">
+      <div class="modal-head">
+        <div>
+          <h2 id="liveCustDrawerTitle" style="margin:0;font-size:17px">Individual Customer Profile</h2>
+          <div class="hint" id="liveCustDrawerSub"></div>
+        </div>
+        <button class="btn-outline" id="liveCustDrawerCloseBtn" type="button">Close</button>
+      </div>
+      <div id="liveCustDrawerBody"></div>
+    </div>
+  </div>
 """
 
 
@@ -1667,15 +1740,23 @@ def render_live_js() -> str:
     const total = Math.max(1, Object.values(counts || {}).reduce((s, v) => s + Number(v || 0), 0));
     leg.innerHTML = "";
     keys.forEach(k => {
-      const chip = document.createElement("span");
+      const chip = document.createElement("button");
+      chip.type = "button";
       chip.className = "leg-chip";
-      chip.style.cursor = "default";
+      chip.dataset.segment = String(k);
+      chip.title = `Inspect individual ${lbl(k)} customers in Live Customer DB (PostgreSQL)`;
       const dot = document.createElement("span");
       dot.className = "dot";
       dot.style.background = colOf(k);
-      const pct = (((counts && counts[k]) || 0) / total * 100).toFixed(0);
+      const cnt = Number((counts && counts[k]) || 0);
+      const pct = (cnt / total * 100).toFixed(0);
       chip.appendChild(dot);
-      chip.appendChild(document.createTextNode(`${lbl(k)} (${pct}%)`));
+      chip.appendChild(document.createTextNode(`${lbl(k)} (${cnt} · ${pct}%)`));
+      chip.addEventListener("click", () => {
+        if (typeof window.openLiveCustomerSegment === "function") {
+          window.openLiveCustomerSegment(String(k));
+        }
+      });
       leg.appendChild(chip);
     });
   }
@@ -1738,7 +1819,9 @@ def render_live_js() -> str:
       acctBtn.title = "Drill down to Customer View for this account";
       acctBtn.addEventListener("click", () => {
         const aid = String(ev.account_id || "");
-        if (typeof window.openCustomerByAccount === "function") {
+        if (typeof window.openLiveAccountCustomer === "function") {
+          window.openLiveAccountCustomer(aid);
+        } else if (typeof window.openCustomerByAccount === "function") {
           window.openCustomerByAccount(aid);
         } else if (typeof window.applyFilter === "function") {
           window.applyFilter({ q: aid }, { jumpToCustomers: true });
@@ -1842,9 +1925,19 @@ def render_live_js() -> str:
       const typ = document.createElement("strong");
       typ.textContent = String(a.alert_type || "");
 
-      const acct = document.createElement("span");
-      acct.className = "mono";
+      const acct = document.createElement("button");
+      acct.type = "button";
+      acct.className = "acct-link-btn mono";
       acct.textContent = String(a.account_id || "");
+      acct.title = "Open Individual Customer Profile from PostgreSQL Customer DB";
+      acct.addEventListener("click", () => {
+        const aid = String(a.account_id || "");
+        if (typeof window.openLiveAccountCustomer === "function") {
+          window.openLiveAccountCustomer(aid);
+        } else if (typeof window.openCustomerByAccount === "function") {
+          window.openCustomerByAccount(aid);
+        }
+      });
 
       head.appendChild(sev);
       head.appendChild(typ);
@@ -4528,10 +4621,392 @@ def render_live_js() -> str:
     }
   }
 
+  const LIVE_DB_OPTION_VAL = "__LIVE_CUSTOMER_DB__";
+  let liveCustAbortCtrl = null;
+  let liveCustDebounceTimer = null;
+  let liveCustModeActive = false;
+
+  function makePillEl(code) {
+    const span = document.createElement("span");
+    span.className = "pill";
+    const c = colOf(code);
+    span.style.background = c + "22";
+    span.style.color = c;
+    span.style.border = "1px solid " + c + "55";
+    span.textContent = lbl(code);
+    return span;
+  }
+
+  function hoistLiveCustomerDbPanel() {
+    const panel = $("liveCustomerDbPanel");
+    const custTabPanel = $("panel-customers");
+    if (panel && custTabPanel && panel.parentNode !== custTabPanel) {
+      custTabPanel.insertBefore(panel, custTabPanel.firstChild);
+    }
+  }
+
+  function setLiveCustomerDbMode(on, { segment = null } = {}) {
+    liveCustModeActive = !!on;
+    hoistLiveCustomerDbPanel();
+    const panel = $("liveCustomerDbPanel");
+    if (panel) panel.hidden = !liveCustModeActive;
+    const dsSel = $("dsSelect");
+    if (dsSel && liveCustModeActive && dsSel.value !== LIVE_DB_OPTION_VAL) {
+      dsSel.value = LIVE_DB_OPTION_VAL;
+    }
+    if (segment !== null) {
+      const segSel = $("liveCustSegFilter");
+      if (segSel) segSel.value = segment || "";
+    }
+    if (liveCustModeActive) {
+      fetchLiveCustomers();
+    }
+  }
+
+  function fetchLiveCustomers() {
+    if (!liveEnabled) return;
+    if (liveCustAbortCtrl) liveCustAbortCtrl.abort();
+    liveCustAbortCtrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const q = ($("liveCustSearchInput") && $("liveCustSearchInput").value.trim()) || "";
+    const seg = ($("liveCustSegFilter") && $("liveCustSegFilter").value) || "";
+    const sort = ($("liveCustSortSelect") && $("liveCustSortSelect").value) || "spend";
+    const params = new URLSearchParams({ limit: "50", offset: "0", sort, dir: sort === "name" ? "asc" : "desc" });
+    if (seg) params.set("segment", seg);
+    if (q) params.set("q", q.slice(0, 100));
+    const tbody = $("liveCustTableBody");
+    const hint = $("liveCustSummaryHint");
+    fetch("/api/customers?" + params.toString(), {
+      cache: "no-store",
+      signal: liveCustAbortCtrl ? liveCustAbortCtrl.signal : undefined
+    })
+      .then(r => (r && r.ok ? r.json() : null))
+      .then(data => {
+        if (!data || !tbody) return;
+        tbody.textContent = "";
+        if (hint) {
+          hint.textContent = `Showing ${data.customers.length} of ${data.total} PostgreSQL customers (100% synthetic demo records) · Click any row to open Individual Customer Profile`;
+        }
+        if (!data.customers.length) {
+          const tr = document.createElement("tr");
+          const td = document.createElement("td");
+          td.colSpan = 7;
+          td.className = "hint";
+          td.textContent = "No matching customers in PostgreSQL Customer DB.";
+          tr.appendChild(td);
+          tbody.appendChild(tr);
+          return;
+        }
+        for (const c of data.customers) {
+          const tr = document.createElement("tr");
+          tr.className = "live-cust-row";
+          tr.addEventListener("click", () => openLiveCustomerDrawerById(String(c.customer_id || "")));
+
+          const tdName = document.createElement("td");
+          const nmStrong = document.createElement("strong");
+          nmStrong.textContent = String(c.full_name || c.customer_id || "");
+          tdName.appendChild(nmStrong);
+          if (c.is_synthetic) {
+            const sp = document.createElement("span");
+            sp.className = "synth-pill";
+            sp.style.marginLeft = "6px";
+            sp.textContent = "SYNTHETIC";
+            tdName.appendChild(sp);
+          }
+          const emDiv = document.createElement("div");
+          emDiv.className = "hint";
+          emDiv.textContent = String(c.email || "");
+          tdName.appendChild(emDiv);
+
+          const tdIds = document.createElement("td");
+          const idLine = document.createElement("div");
+          idLine.className = "mono";
+          idLine.textContent = `${String(c.customer_id || "")} · ${String(c.primary_account_id || "")}`;
+          const brLine = document.createElement("div");
+          brLine.className = "hint";
+          brLine.textContent = `${String(c.city || c.branch_code || "")} (${String(c.branch_code || "")} · ${String(c.language_code || "")}) · ${Number(c.account_count || 1)} acct / ${Number(c.card_count || 1)} card`;
+          tdIds.appendChild(idLine);
+          tdIds.appendChild(brLine);
+
+          const tdSeg = document.createElement("td");
+          tdSeg.appendChild(makePillEl(String(c.customer_segment || "DINING_EVERYDAY")));
+
+          const tdAxes = document.createElement("td");
+          [c.payment_class, c.spend_persona, c.trajectory_class].forEach((ax, idx) => {
+            if (!ax) return;
+            if (idx > 0) tdAxes.appendChild(document.createTextNode(" "));
+            tdAxes.appendChild(makePillEl(String(ax)));
+          });
+
+          const tdSpend = document.createElement("td");
+          tdSpend.className = "num";
+          tdSpend.textContent = fmtChf(Number(c.cycle_spend_chf || 0));
+
+          const tdLim = document.createElement("td");
+          tdLim.className = "num";
+          tdLim.textContent = fmtChf(Number(c.total_credit_limit_chf || 0));
+
+          const tdAct = document.createElement("td");
+          tdAct.textContent = String(c.recommended_action || "");
+
+          [tdName, tdIds, tdSeg, tdAxes, tdSpend, tdLim, tdAct].forEach(cell => tr.appendChild(cell));
+          tbody.appendChild(tr);
+        }
+      })
+      .catch(() => {});
+  }
+
+  function renderCustomerDrawerDom(detail) {
+    const modal = $("liveCustomerDrawerModal");
+    const titleEl = $("liveCustDrawerTitle");
+    const subEl = $("liveCustDrawerSub");
+    const bodyEl = $("liveCustDrawerBody");
+    if (!modal || !bodyEl || !detail || !detail.customer) return;
+    const c = detail.customer;
+    const fullName = `${String(c.first_name || "")} ${String(c.family_name || "")}`.trim() || String(c.customer_id || "");
+    if (titleEl) titleEl.textContent = `${fullName} · ${String(c.customer_id || "")}`;
+    if (subEl) {
+      subEl.textContent = `${String(c.city || "")} (${String(c.branch_code || "")} · ${String(c.language_code || "")}) · ${String(c.email || "")} · ${String(c.phone || "")}`;
+    }
+    bodyEl.textContent = "";
+
+    // Top classification & action summary
+    const topBox = document.createElement("div");
+    topBox.className = "task-form-box";
+    topBox.style.marginBottom = "12px";
+    const badgesRow = document.createElement("div");
+    badgesRow.style.display = "flex";
+    badgesRow.style.flexWrap = "wrap";
+    badgesRow.style.gap = "6px";
+    badgesRow.style.alignItems = "center";
+    if (c.is_synthetic) {
+      const syn = document.createElement("span");
+      syn.className = "synth-pill";
+      syn.textContent = "SYNTHETIC DEMO RECORD";
+      badgesRow.appendChild(syn);
+    }
+    [detail.primary_segment, detail.payment_class, detail.spend_persona, detail.trajectory_class].forEach(code => {
+      if (code) badgesRow.appendChild(makePillEl(String(code)));
+    });
+    topBox.appendChild(badgesRow);
+    if (detail.recommended_action) {
+      const actDiv = document.createElement("div");
+      actDiv.style.fontWeight = "700";
+      actDiv.style.color = "var(--ok)";
+      actDiv.textContent = "Recommended Action: " + String(detail.recommended_action);
+      topBox.appendChild(actDiv);
+    }
+    if (detail.top_drivers) {
+      const drvDiv = document.createElement("div");
+      drvDiv.className = "hint";
+      drvDiv.textContent = "Behavioral Drivers: " + String(detail.top_drivers);
+      topBox.appendChild(drvDiv);
+    }
+    bodyEl.appendChild(topBox);
+
+    // Linked Accounts grid
+    const accts = Array.isArray(detail.accounts) ? detail.accounts : [];
+    const acctHead = document.createElement("h3");
+    acctHead.style.margin = "8px 0 6px";
+    acctHead.style.fontSize = "13.5px";
+    acctHead.textContent = `Linked Accounts (${accts.length})`;
+    bodyEl.appendChild(acctHead);
+    const metaGrid = document.createElement("div");
+    metaGrid.className = "task-detail-meta";
+    metaGrid.style.marginBottom = "12px";
+    for (const a of accts) {
+      const tile = document.createElement("div");
+      tile.className = "task-detail-tile";
+      if (detail.focus_account_id && a.account_id === detail.focus_account_id) {
+        tile.style.borderColor = "var(--accent)";
+      }
+      const k = document.createElement("div");
+      k.className = "k";
+      k.textContent = `${String(a.account_id)} · ${String(a.primary_product || "CLASSIC")} · ${String(a.fixed_payment_code || "FULL")}`;
+      const v = document.createElement("div");
+      v.className = "v";
+      v.textContent = `Limit ${fmtChf(Number(a.credit_limit_chf || 0))} · Spend ${fmtChf(Number(a.cycle_spend_chf || 0))}`;
+      const s = document.createElement("div");
+      s.className = "hint";
+      s.textContent = `${lbl(String(a.customer_segment || ""))} · Bal ${fmtChf(Number(a.current_balance_chf || 0))}`;
+      tile.appendChild(k);
+      tile.appendChild(v);
+      tile.appendChild(s);
+      metaGrid.appendChild(tile);
+    }
+    bodyEl.appendChild(metaGrid);
+
+    // Recent transactions
+    const txns = Array.isArray(detail.recent_transactions) ? detail.recent_transactions : [];
+    const txHead = document.createElement("h3");
+    txHead.style.margin = "8px 0 6px";
+    txHead.style.fontSize = "13.5px";
+    txHead.textContent = `Recent Transactions (${txns.length})`;
+    bodyEl.appendChild(txHead);
+    if (!txns.length) {
+      const emp = document.createElement("div");
+      emp.className = "hint";
+      emp.textContent = "No recent transactions recorded.";
+      bodyEl.appendChild(emp);
+    } else {
+      const tbl = document.createElement("table");
+      tbl.className = "exc-table";
+      const tb = document.createElement("tbody");
+      for (const tx of txns.slice(0, 12)) {
+        const tr = document.createElement("tr");
+        const c1 = document.createElement("td");
+        c1.className = "mono";
+        c1.textContent = String(tx.account_id || "");
+        const c2 = document.createElement("td");
+        const mTxt = [tx.merchant_name, tx.merchant_city, tx.txn_role].filter(Boolean).join(" · ");
+        c2.textContent = mTxt || "Transaction";
+        if (tx.wallet_id) {
+          const wSpan = document.createElement("span");
+          wSpan.className = "synth-pill";
+          wSpan.style.marginLeft = "6px";
+          wSpan.textContent = "Wallet " + String(tx.wallet_id);
+          c2.appendChild(wSpan);
+        }
+        const c3 = document.createElement("td");
+        c3.className = "num mono";
+        c3.textContent = `CHF ${Number(tx.amount_chf || 0).toFixed(2)}`;
+        tr.appendChild(c1);
+        tr.appendChild(c2);
+        tr.appendChild(c3);
+        tb.appendChild(tr);
+      }
+      tbl.appendChild(tb);
+      bodyEl.appendChild(tbl);
+    }
+
+    // Recent alerts
+    const alerts = Array.isArray(detail.recent_alerts) ? detail.recent_alerts : [];
+    if (alerts.length) {
+      const alHead = document.createElement("h3");
+      alHead.style.margin = "10px 0 6px";
+      alHead.style.fontSize = "13.5px";
+      alHead.textContent = `Active Alerts (${alerts.length})`;
+      bodyEl.appendChild(alHead);
+      for (const al of alerts.slice(0, 6)) {
+        const d = document.createElement("div");
+        d.className = "hint";
+        d.style.marginBottom = "4px";
+        d.textContent = `[${String(al.severity || "")}] ${String(al.alert_type || "")} (${String(al.account_id || "")}) — ${String(al.recommended_action || "")}`;
+        bodyEl.appendChild(d);
+      }
+    }
+    modal.hidden = false;
+  }
+
+  function openLiveCustomerDrawerById(customerId) {
+    if (!customerId) return;
+    if (!liveEnabled) return;
+    fetch("/api/customers/" + encodeURIComponent(customerId), { cache: "no-store" })
+      .then(r => (r && r.ok ? r.json() : null))
+      .then(detail => { if (detail) renderCustomerDrawerDom(detail); })
+      .catch(() => {});
+  }
+
+  window.openLiveAccountCustomer = function openLiveAccountCustomer(accountId) {
+    const aid = String(accountId || "").trim();
+    if (!aid) return;
+    if (!liveEnabled) {
+      if (typeof window.openCustomerByAccount === "function") window.openCustomerByAccount(aid);
+      return;
+    }
+    fetch("/api/accounts/" + encodeURIComponent(aid) + "/customer", { cache: "no-store" })
+      .then(r => (r && r.ok ? r.json() : null))
+      .then(detail => {
+        if (detail) renderCustomerDrawerDom(detail);
+        else if (typeof window.openCustomerByAccount === "function") window.openCustomerByAccount(aid);
+      })
+      .catch(() => {
+        if (typeof window.openCustomerByAccount === "function") window.openCustomerByAccount(aid);
+      });
+  };
+
+  window.openLiveCustomerSegment = function openLiveCustomerSegment(segmentCode) {
+    const seg = String(segmentCode || "").trim();
+    if (!liveEnabled) {
+      if (typeof window.applyFilter === "function") window.applyFilter({ seg6: seg });
+      return;
+    }
+    setTab("customers", { updateUrl: true, fromUser: true });
+    setLiveCustomerDbMode(true, { segment: seg });
+    const panel = $("liveCustomerDbPanel");
+    if (panel && typeof panel.scrollIntoView === "function") {
+      panel.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  };
+
+  function initLiveCustomerDbControls() {
+    hoistLiveCustomerDbPanel();
+    const segSel = $("liveCustSegFilter");
+    if (segSel && segSel.options && segSel.options.length <= 1) {
+      const segs = (DATA.axes && DATA.axes.customer_segment) || [];
+      segs.forEach(s => {
+        const opt = document.createElement("option");
+        opt.value = s;
+        opt.textContent = lbl(s);
+        segSel.appendChild(opt);
+      });
+      segSel.addEventListener("change", () => fetchLiveCustomers());
+    }
+    const sortSel = $("liveCustSortSelect");
+    if (sortSel) sortSel.addEventListener("change", () => fetchLiveCustomers());
+    const refBtn = $("liveCustRefreshBtn");
+    if (refBtn) refBtn.addEventListener("click", () => fetchLiveCustomers());
+    const inp = $("liveCustSearchInput");
+    if (inp) {
+      inp.addEventListener("input", () => {
+        clearTimeout(liveCustDebounceTimer);
+        liveCustDebounceTimer = setTimeout(() => fetchLiveCustomers(), 150);
+      });
+    }
+    const exitBtn = $("liveCustExitBtn");
+    if (exitBtn) {
+      exitBtn.addEventListener("click", () => {
+        setLiveCustomerDbMode(false);
+        const dsSel = $("dsSelect");
+        if (dsSel && DATA.datasetOrder && DATA.datasetOrder.length) {
+          dsSel.value = currentDs || DATA.datasetOrder[0];
+        }
+      });
+    }
+    const closeBtn = $("liveCustDrawerCloseBtn");
+    const modal = $("liveCustomerDrawerModal");
+    if (closeBtn && modal) {
+      closeBtn.addEventListener("click", () => { modal.hidden = true; });
+      modal.addEventListener("click", e => { if (e.target === modal) modal.hidden = true; });
+    }
+    document.addEventListener("keydown", e => {
+      if (e.key === "Escape" && modal && !modal.hidden) modal.hidden = true;
+    });
+
+    // Inject "Live Customer DB (PostgreSQL)" option into #dsSelect when online
+    const dsSel = $("dsSelect");
+    if (dsSel && !Array.from(dsSel.options || []).some(o => o.value === LIVE_DB_OPTION_VAL)) {
+      const opt = document.createElement("option");
+      opt.value = LIVE_DB_OPTION_VAL;
+      opt.textContent = "Live Customer DB (PostgreSQL)";
+      dsSel.appendChild(opt);
+      const origOnChange = dsSel.onchange;
+      dsSel.onchange = e => {
+        if (dsSel.value === LIVE_DB_OPTION_VAL) {
+          setTab("customers", { updateUrl: true, fromUser: true });
+          setLiveCustomerDbMode(true);
+        } else {
+          setLiveCustomerDbMode(false);
+          if (typeof origOnChange === "function") origOnChange(e);
+        }
+      };
+    }
+  }
+
   function enableLiveTab() {
     if (liveEnabled) return;
     liveEnabled = true;
     hoistFraudSurgeBanner();
+    initLiveCustomerDbControls();
     // Only unhide Live Monitor + Sign In button anonymously; Tasks, Inspector & operator findings unlock on login.
     ["tab-live", "authUserBtn"].forEach(id => {
       const el = $(id);

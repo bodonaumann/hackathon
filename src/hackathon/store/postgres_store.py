@@ -37,12 +37,18 @@ from hackathon.store.protocol import (
     FIXED_ROLLUP_TABLES,
     RETENTION_MS,
     WalletIdAssigner,
+    assemble_customer_detail_dict,
+    assemble_customer_list_and_counts,
+    build_customer_account_record,
+    build_customer_record_from_row,
     convert_canonical_cell,
     cycle_ym_to_ts_ms,
     encode_notify_payload,
     iter_canonical_csv_tables,
     preaggregate_rollups,
+    synthesize_customer_contact,
     ts_to_cycle_ym,
+    validate_customer_list_args,
     validate_query_args,
 )
 
@@ -85,6 +91,13 @@ _CANONICAL_7_TABLE_DDL: tuple[str, ...] = (
         main_contact_id TEXT
     )
     """,
+    "ALTER TABLE customers ADD COLUMN IF NOT EXISTS email TEXT",
+    "ALTER TABLE customers ADD COLUMN IF NOT EXISTS phone TEXT",
+    "ALTER TABLE customers ADD COLUMN IF NOT EXISTS city TEXT",
+    "ALTER TABLE customers ADD COLUMN IF NOT EXISTS country_code TEXT DEFAULT 'CHE'",
+    "ALTER TABLE customers ADD COLUMN IF NOT EXISTS is_synthetic BOOLEAN NOT NULL DEFAULT TRUE",
+    "CREATE INDEX IF NOT EXISTS idx_customers_branch ON customers (branch_code, customer_id)",
+    "CREATE INDEX IF NOT EXISTS idx_customers_name_lower ON customers (lower(family_name), lower(first_name))",
     """
     CREATE TABLE IF NOT EXISTS accounts (
         institution_code TEXT NOT NULL,
@@ -544,6 +557,17 @@ class PostgresStore:
                     )
                     """
             )
+            conn.execute(
+                "ALTER TABLE account_live_state ADD COLUMN IF NOT EXISTS customer_id TEXT"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_account_live_state_segment "
+                "ON account_live_state (customer_segment, updated_ts_ms DESC, account_id)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_account_live_state_customer "
+                "ON account_live_state (customer_id)"
+            )
 
             conn.execute(
                 """
@@ -739,7 +763,10 @@ class PostgresStore:
 
     def ingest_batch(self, events: Sequence[TxnEvent], notify: bool = True) -> IngestResult:
         with self._pool.connection() as conn, conn.transaction():
-            return self._ingest_on_conn(conn, events, notify=notify)
+            res = self._ingest_on_conn(conn, events, notify=notify)
+        if res.inserted:
+            self.ensure_live_accounts_registered([ev.account_id for _, ev in res.inserted])
+        return res
 
     def query_series(
         self,
@@ -1171,14 +1198,25 @@ class PostgresStore:
     def upsert_account_states(self, states: Sequence[dict[str, Any]]) -> None:
         if not states:
             return
-        rows = []
+        acct_ids: list[str] = []
         for st in states:
             acct_id = st.get("account_id")
             if not isinstance(acct_id, str) or not acct_id.strip():
                 raise ValueError("account state must contain non-empty 'account_id'")
-            rows.append(
+            acct_ids.append(acct_id)
+        self.ensure_live_accounts_registered(acct_ids)
+        with self._pool.connection() as conn, conn.transaction(), conn.cursor() as cur:
+            cid_map = {
+                str(r[0]): str(r[1])
+                for r in cur.execute(
+                    "SELECT account_id, customer_id FROM accounts WHERE account_id = ANY(%s)",
+                    (acct_ids,),
+                ).fetchall()
+            }
+            rows = [
                 (
-                    acct_id,
+                    str(st["account_id"]),
+                    cid_map.get(str(st["account_id"])),
                     int(st.get("updated_ts_ms", 0)),
                     str(st.get("scenario", "baseline")),
                     st.get("customer_segment"),
@@ -1187,17 +1225,18 @@ class PostgresStore:
                     st.get("trajectory_class"),
                     Jsonb(dict(st)),
                 )
-            )
-        rows.sort(key=lambda r: r[0])
-        with self._pool.connection() as conn, conn.transaction(), conn.cursor() as cur:
+                for st in states
+            ]
+            rows.sort(key=lambda r: r[0])
             cur.executemany(
                 """
                         INSERT INTO account_live_state (
-                            account_id, updated_ts_ms, scenario, customer_segment,
+                            account_id, customer_id, updated_ts_ms, scenario, customer_segment,
                             payment_class, spend_persona, trajectory_class, state_json
                         )
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                         ON CONFLICT (account_id) DO UPDATE SET
+                            customer_id = COALESCE(EXCLUDED.customer_id, account_live_state.customer_id),
                             updated_ts_ms = EXCLUDED.updated_ts_ms,
                             scenario = EXCLUDED.scenario,
                             customer_segment = EXCLUDED.customer_segment,
@@ -1208,6 +1247,555 @@ class PostgresStore:
                         """,
                 rows,
             )
+
+    def ensure_live_accounts_registered(self, account_ids: Sequence[str]) -> int:
+        clean_ids = sorted({str(a or "").strip() for a in account_ids if str(a or "").strip()})
+        if not clean_ids:
+            return 0
+        with self._pool.connection() as conn, conn.transaction(), conn.cursor() as cur:
+            existing = {
+                str(r[0])
+                for r in cur.execute(
+                    "SELECT account_id FROM accounts WHERE account_id = ANY(%s)",
+                    (clean_ids,),
+                ).fetchall()
+            }
+            missing = [aid for aid in clean_ids if aid not in existing]
+            if not missing:
+                return 0
+            cust_params = []
+            acct_params = []
+            for aid in missing:
+                cid = f"CUST-{aid}"
+                synth = synthesize_customer_contact(customer_id=cid)
+                cust_params.append(
+                    (
+                        cid,
+                        synth["first_name"],
+                        synth["family_name"],
+                        "1985-06-15",
+                        synth["language_code"],
+                        None,
+                        synth["branch_code"],
+                        f"CNT-{aid}",
+                        synth["email"],
+                        synth["phone"],
+                        synth["city"],
+                        synth["country_code"],
+                        True,
+                    )
+                )
+                acct_params.append(
+                    (
+                        "ABC1",
+                        "0001",
+                        aid,
+                        cid,
+                        10_000.0,
+                        2_000.0,
+                        1,
+                        15,
+                        1,
+                        0,
+                        True,
+                        "2024-01-15",
+                        "BBBBBBBBBBBBZZZZZZZZZZZZ",
+                        "FULL",
+                        False,
+                        "PRIVATE",
+                    )
+                )
+            cur.executemany(
+                """
+                INSERT INTO customers (
+                    customer_id, first_name, family_name, birth_date, language_code,
+                    gender_code, branch_code, main_contact_id, email, phone, city,
+                    country_code, is_synthetic
+                )
+                VALUES (%s, %s, %s, %s::date, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (customer_id) DO NOTHING
+                """,
+                cust_params,
+            )
+            cur.executemany(
+                """
+                INSERT INTO accounts (
+                    institution_code, account_type_code, account_id, customer_id,
+                    credit_limit_amt, cash_limit_amt, current_cycle_nbr, preferred_cycle_day,
+                    number_active_cards, current_balance_amt, direct_debit_flag, open_date,
+                    payment_history, fixed_payment_code, travel_insurance_flag, segment_code
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::date, %s, %s, %s, %s)
+                ON CONFLICT (account_id) DO NOTHING
+                """,
+                acct_params,
+            )
+            return len(missing)
+
+    def upsert_customers(
+        self,
+        customers: Sequence[dict[str, Any]],
+        accounts: Sequence[dict[str, Any]] = (),
+    ) -> dict[str, int]:
+        cust_params = []
+        for c in customers:
+            cid = str(c.get("customer_id") or "").strip()
+            if not cid:
+                raise ValueError("customer record must contain non-empty 'customer_id'")
+            synth = synthesize_customer_contact(
+                customer_id=cid,
+                first_name=str(c.get("first_name") or ""),
+                family_name=str(c.get("family_name") or ""),
+                branch_code=str(c.get("branch_code") or ""),
+                language_code=str(c.get("language_code") or ""),
+                email=str(c.get("email") or ""),
+                phone=str(c.get("phone") or ""),
+                city=str(c.get("city") or ""),
+                country_code=str(c.get("country_code") or ""),
+                is_synthetic=bool(c.get("is_synthetic", True)),
+            )
+            bdate = convert_canonical_cell("birth_date", str(c.get("birth_date") or "").strip())
+            cust_params.append(
+                (
+                    cid,
+                    synth["first_name"],
+                    synth["family_name"],
+                    bdate,
+                    synth["language_code"],
+                    str(c.get("gender_code") or "") or None,
+                    synth["branch_code"],
+                    str(c.get("main_contact_id") or "") or None,
+                    synth["email"],
+                    synth["phone"],
+                    synth["city"],
+                    synth["country_code"],
+                    synth["is_synthetic"],
+                )
+            )
+        acct_params = []
+        implicit_cids: list[str] = []
+        explicit_cids = {p[0] for p in cust_params}
+        for a in accounts:
+            aid = str(a.get("account_id") or "").strip()
+            cid = str(a.get("customer_id") or "").strip()
+            if not aid or not cid:
+                raise ValueError("account record requires non-empty 'account_id' and 'customer_id'")
+            if cid not in explicit_cids:
+                implicit_cids.append(cid)
+            lim = float(a.get("credit_limit_chf", a.get("credit_limit_amt", 10_000.0)) or 0.0)
+            if "current_balance_chf" in a:
+                bal_rappen = round(float(a.get("current_balance_chf") or 0.0) * 100)
+            else:
+                bal_rappen = int(float(a.get("current_balance_amt") or 0))
+            odate = convert_canonical_cell("open_date", str(a.get("open_date") or "2024-01-15").strip())
+            acct_params.append(
+                (
+                    str(a.get("institution_code") or "ABC1"),
+                    str(a.get("account_type_code") or "0001"),
+                    aid,
+                    cid,
+                    lim,
+                    float(a.get("cash_limit_chf", round(lim * 0.2, 2))),
+                    int(a.get("current_cycle_nbr") or 1),
+                    int(a.get("preferred_cycle_day") or 15),
+                    int(a.get("number_active_cards") or 1),
+                    bal_rappen,
+                    str(a.get("auto_status_code") or "") or None,
+                    str(a.get("manual_status_code") or "") or None,
+                    bool(a.get("direct_debit_flag", True)),
+                    odate,
+                    str(a.get("payment_history") or "BBBBBBBBBBBBZZZZZZZZZZZZ"),
+                    str(a.get("fixed_payment_code") or "FULL"),
+                    bool(a.get("travel_insurance_flag", False)),
+                    str(a.get("segment_code") or "PRIVATE"),
+                )
+            )
+        with self._pool.connection() as conn, conn.transaction(), conn.cursor() as cur:
+            if cust_params:
+                cur.executemany(
+                    """
+                    INSERT INTO customers (
+                        customer_id, first_name, family_name, birth_date, language_code,
+                        gender_code, branch_code, main_contact_id, email, phone, city,
+                        country_code, is_synthetic
+                    )
+                    VALUES (%s, %s, %s, %s::date, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (customer_id) DO UPDATE SET
+                        first_name = EXCLUDED.first_name,
+                        family_name = EXCLUDED.family_name,
+                        birth_date = COALESCE(EXCLUDED.birth_date, customers.birth_date),
+                        language_code = EXCLUDED.language_code,
+                        gender_code = COALESCE(EXCLUDED.gender_code, customers.gender_code),
+                        branch_code = EXCLUDED.branch_code,
+                        main_contact_id = COALESCE(EXCLUDED.main_contact_id, customers.main_contact_id),
+                        email = EXCLUDED.email,
+                        phone = EXCLUDED.phone,
+                        city = EXCLUDED.city,
+                        country_code = EXCLUDED.country_code,
+                        is_synthetic = EXCLUDED.is_synthetic
+                    """,
+                    cust_params,
+                )
+            if implicit_cids:
+                imp_rows = []
+                for icid in sorted(set(implicit_cids)):
+                    sy = synthesize_customer_contact(customer_id=icid)
+                    imp_rows.append(
+                        (
+                            icid,
+                            sy["first_name"],
+                            sy["family_name"],
+                            sy["language_code"],
+                            sy["branch_code"],
+                            sy["email"],
+                            sy["phone"],
+                            sy["city"],
+                            sy["country_code"],
+                            True,
+                        )
+                    )
+                cur.executemany(
+                    """
+                    INSERT INTO customers (
+                        customer_id, first_name, family_name, language_code,
+                        branch_code, email, phone, city, country_code, is_synthetic
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (customer_id) DO NOTHING
+                    """,
+                    imp_rows,
+                )
+            if acct_params:
+                cur.executemany(
+                    """
+                    INSERT INTO accounts (
+                        institution_code, account_type_code, account_id, customer_id,
+                        credit_limit_amt, cash_limit_amt, current_cycle_nbr, preferred_cycle_day,
+                        number_active_cards, current_balance_amt, auto_status_code, manual_status_code,
+                        direct_debit_flag, open_date, payment_history, fixed_payment_code,
+                        travel_insurance_flag, segment_code
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::date, %s, %s, %s, %s)
+                    ON CONFLICT (account_id) DO UPDATE SET
+                        customer_id = EXCLUDED.customer_id,
+                        credit_limit_amt = EXCLUDED.credit_limit_amt,
+                        cash_limit_amt = EXCLUDED.cash_limit_amt,
+                        current_balance_amt = EXCLUDED.current_balance_amt,
+                        fixed_payment_code = EXCLUDED.fixed_payment_code,
+                        segment_code = EXCLUDED.segment_code
+                    """,
+                    acct_params,
+                )
+        return {"customers_upserted": len(cust_params), "accounts_upserted": len(acct_params)}
+
+    def _load_pg_customer_maps(
+        self, conn: psycopg.Connection[Any], *, customer_id: str | None = None
+    ) -> tuple[dict[str, Any], dict[str, list[Any]], dict[str, list[dict[str, Any]]]]:
+        if customer_id is not None:
+            cust_rows = conn.execute(
+                """
+                SELECT customer_id, first_name, family_name, COALESCE(birth_date::text, ''),
+                       COALESCE(language_code, ''), COALESCE(gender_code, ''),
+                       COALESCE(branch_code, ''), COALESCE(main_contact_id, ''),
+                       COALESCE(email, ''), COALESCE(phone, ''), COALESCE(city, ''),
+                       COALESCE(country_code, 'CHE'), COALESCE(is_synthetic, TRUE)
+                FROM customers
+                WHERE customer_id = %s
+                """,
+                (customer_id,),
+            ).fetchall()
+            acct_rows = conn.execute(
+                """
+                SELECT a.account_id, a.customer_id, a.account_type_code,
+                       a.credit_limit_amt::float8, a.current_balance_chf::float8,
+                       COALESCE(a.fixed_payment_code, 'FULL'), COALESCE(a.segment_code, 'PRIVATE'),
+                       COALESCE(a.open_date::text, ''), COALESCE(a.auto_status_code, ''),
+                       a.number_active_cards, ls.state_json
+                FROM accounts_chf AS a
+                LEFT JOIN account_live_state AS ls ON ls.account_id = a.account_id
+                WHERE a.customer_id = %s
+                ORDER BY a.account_id ASC
+                """,
+                (customer_id,),
+            ).fetchall()
+            card_rows = conn.execute(
+                """
+                SELECT c.card_id, c.account_id, c.product, c.card_status, c.plastic_id, c.is_virtual
+                FROM cards AS c
+                JOIN accounts AS a ON a.account_id = c.account_id
+                WHERE a.customer_id = %s
+                ORDER BY c.card_id ASC
+                """,
+                (customer_id,),
+            ).fetchall()
+        else:
+            cust_rows = conn.execute(
+                """
+                SELECT customer_id, first_name, family_name, COALESCE(birth_date::text, ''),
+                       COALESCE(language_code, ''), COALESCE(gender_code, ''),
+                       COALESCE(branch_code, ''), COALESCE(main_contact_id, ''),
+                       COALESCE(email, ''), COALESCE(phone, ''), COALESCE(city, ''),
+                       COALESCE(country_code, 'CHE'), COALESCE(is_synthetic, TRUE)
+                FROM customers
+                """
+            ).fetchall()
+            acct_rows = conn.execute(
+                """
+                SELECT a.account_id, a.customer_id, a.account_type_code,
+                       a.credit_limit_amt::float8, a.current_balance_chf::float8,
+                       COALESCE(a.fixed_payment_code, 'FULL'), COALESCE(a.segment_code, 'PRIVATE'),
+                       COALESCE(a.open_date::text, ''), COALESCE(a.auto_status_code, ''),
+                       a.number_active_cards, ls.state_json
+                FROM accounts_chf AS a
+                LEFT JOIN account_live_state AS ls ON ls.account_id = a.account_id
+                ORDER BY a.account_id ASC
+                """
+            ).fetchall()
+            card_rows = conn.execute(
+                """
+                SELECT card_id, account_id, product, card_status, plastic_id, is_virtual
+                FROM cards
+                ORDER BY card_id ASC
+                """
+            ).fetchall()
+
+        cards_by_acct: dict[str, list[dict[str, Any]]] = {}
+        for cr in card_rows:
+            cards_by_acct.setdefault(str(cr[1]), []).append(
+                {
+                    "card_id": str(cr[0]),
+                    "account_id": str(cr[1]),
+                    "product": str(cr[2]),
+                    "card_status": str(cr[3]),
+                    "plastic_id": str(cr[4]),
+                    "is_virtual": bool(cr[5]),
+                }
+            )
+        customers_by_id = {}
+        for r in cust_rows:
+            cid = str(r[0])
+            customers_by_id[cid] = build_customer_record_from_row(
+                {
+                    "customer_id": cid,
+                    "first_name": r[1],
+                    "family_name": r[2],
+                    "birth_date": r[3],
+                    "language_code": r[4],
+                    "gender_code": r[5],
+                    "branch_code": r[6],
+                    "main_contact_id": r[7],
+                    "email": r[8],
+                    "phone": r[9],
+                    "city": r[10],
+                    "country_code": r[11],
+                    "is_synthetic": bool(r[12]),
+                }
+            )
+        accounts_by_cid: dict[str, list[Any]] = {}
+        for ar in acct_rows:
+            aid, cid = str(ar[0]), str(ar[1])
+            if cid not in customers_by_id:
+                customers_by_id[cid] = build_customer_record_from_row({"customer_id": cid})
+            arec = build_customer_account_record(
+                {
+                    "account_id": aid,
+                    "customer_id": cid,
+                    "account_type_code": ar[2],
+                    "credit_limit_chf": float(ar[3]),
+                    "current_balance_chf": float(ar[4]),
+                    "fixed_payment_code": ar[5],
+                    "segment_code": ar[6],
+                    "open_date": ar[7],
+                    "auto_status_code": ar[8],
+                    "number_active_cards": int(ar[9]),
+                },
+                dict(ar[10]) if isinstance(ar[10], dict) else None,
+                cards_by_acct.get(aid, []),
+            )
+            accounts_by_cid.setdefault(cid, []).append(arec)
+        return customers_by_id, accounts_by_cid, cards_by_acct
+
+    def list_customers(
+        self,
+        *,
+        segment: str | None = None,
+        payment_class: str | None = None,
+        spend_persona: str | None = None,
+        trajectory_class: str | None = None,
+        branch_code: str | None = None,
+        query: str | None = None,
+        sort_by: str = "spend",
+        sort_dir: str = "desc",
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        seg, pay, sp, tr, br, q, sb, sd, lim, off = validate_customer_list_args(
+            segment=segment,
+            payment_class=payment_class,
+            spend_persona=spend_persona,
+            trajectory_class=trajectory_class,
+            branch_code=branch_code,
+            query=query,
+            sort_by=sort_by,
+            sort_dir=sd_in if (sd_in := sort_dir) else "desc",
+            limit=limit,
+            offset=offset,
+        )
+        with self._pool.connection() as conn:
+            customers_by_id, accounts_by_cid, _ = self._load_pg_customer_maps(conn)
+        return assemble_customer_list_and_counts(
+            customers_by_id=customers_by_id,
+            accounts_by_cid=accounts_by_cid,
+            segment=seg,
+            payment_class=pay,
+            spend_persona=sp,
+            trajectory_class=tr,
+            branch_code=br,
+            query=q,
+            sort_by=sb,
+            sort_dir=sd,
+            limit=lim,
+            offset=off,
+        )
+
+    def get_customer(
+        self,
+        customer_id: str,
+        *,
+        txn_limit: int = 25,
+        alert_limit: int = 20,
+    ) -> dict[str, Any] | None:
+        cid = str(customer_id or "").strip()
+        if not cid:
+            return None
+        t_lim = max(1, min(int(txn_limit), 100))
+        a_lim = max(1, min(int(alert_limit), 100))
+        with self._pool.connection() as conn:
+            customers_by_id, accounts_by_cid, cards_by_acct = self._load_pg_customer_maps(
+                conn, customer_id=cid
+            )
+            crec = customers_by_id.get(cid)
+            if crec is None:
+                return None
+            accts = accounts_by_cid.get(cid, [])
+            aid_list = [a.account_id for a in accts]
+            cards_out = [c for aid in aid_list for c in cards_by_acct.get(aid, [])]
+            txns_out: list[dict[str, Any]] = []
+            alerts_out: list[dict[str, Any]] = []
+            if aid_list:
+                ev_rows = conn.execute(
+                    """
+                    SELECT event_id, ts_ms, account_id, amount_chf, txn_role, mcc_group,
+                           payload, is_fx, is_stress, is_fraud_suspect
+                    FROM raw_events
+                    WHERE account_id = ANY(%s)
+                    ORDER BY ts_ms DESC, seq_id DESC
+                    LIMIT %s
+                    """,
+                    (aid_list, t_lim),
+                ).fetchall()
+                for er in ev_rows:
+                    pl = er[6] if isinstance(er[6], dict) else {}
+                    txns_out.append(
+                        {
+                            "event_id": str(er[0]),
+                            "ts_ms": int(er[1]),
+                            "account_id": str(er[2]),
+                            "amount_chf": float(er[3]),
+                            "txn_role": str(er[4]),
+                            "mcc_group": str(er[5]),
+                            "merchant_name": str(pl.get("merchant_name") or ""),
+                            "merchant_city": str(pl.get("merchant_city") or ""),
+                            "is_fx": bool(er[7]),
+                            "is_stress": bool(er[8]),
+                            "is_fraud_suspect": bool(er[9]),
+                            "wallet_id": None,
+                        }
+                    )
+                if not txns_out:
+                    clr_rows = conn.execute(
+                        """
+                        SELECT transaction_id, txn_date::text, account_id, posting_amount::float8,
+                               txn_type_code, COALESCE(mcc, ''), COALESCE(merchant_name, ''),
+                               COALESCE(merchant_city, ''), txn_currency <> posting_currency,
+                               wallet_id
+                        FROM cleared_transactions
+                        WHERE account_id = ANY(%s)
+                        ORDER BY txn_date DESC, transaction_id DESC
+                        LIMIT %s
+                        """,
+                        (aid_list, t_lim),
+                    ).fetchall()
+                    for cr in clr_rows:
+                        txns_out.append(
+                            {
+                                "event_id": str(cr[0]),
+                                "ts_ms": 0,
+                                "txn_date": str(cr[1]),
+                                "account_id": str(cr[2]),
+                                "amount_chf": float(cr[3]),
+                                "txn_role": str(cr[4]),
+                                "mcc_group": str(cr[5]),
+                                "merchant_name": str(cr[6]),
+                                "merchant_city": str(cr[7]),
+                                "is_fx": bool(cr[8]),
+                                "is_stress": False,
+                                "is_fraud_suspect": False,
+                                "wallet_id": str(cr[9]) if cr[9] else None,
+                            }
+                        )
+                al_rows = conn.execute(
+                    """
+                    SELECT case_id, ts_ms, account_id, alert_type, severity, recommended_action, drivers
+                    FROM alert_cases
+                    WHERE account_id = ANY(%s)
+                    ORDER BY ts_ms DESC, case_id DESC
+                    LIMIT %s
+                    """,
+                    (aid_list, a_lim),
+                ).fetchall()
+                for ar in al_rows:
+                    alerts_out.append(
+                        AlertCaseEvent(
+                            case_id=str(ar[0]),
+                            ts_ms=int(ar[1]),
+                            account_id=str(ar[2]),
+                            alert_type=str(ar[3]),
+                            severity=str(ar[4]),
+                            recommended_action=str(ar[5]),
+                            drivers=tuple(ar[6]) if isinstance(ar[6], list) else (),
+                        ).to_dict()
+                    )
+        return assemble_customer_detail_dict(
+            customer=crec,
+            accounts=accts,
+            cards=cards_out,
+            recent_transactions=txns_out,
+            recent_alerts=alerts_out,
+            server_ts_ms=int(time.time() * 1000),
+        )
+
+    def get_customer_by_account(
+        self,
+        account_id: str,
+        *,
+        txn_limit: int = 25,
+        alert_limit: int = 20,
+    ) -> dict[str, Any] | None:
+        aid = str(account_id or "").strip()
+        if not aid:
+            return None
+        with self._pool.connection() as conn:
+            row = conn.execute(
+                "SELECT customer_id FROM accounts WHERE account_id = %s",
+                (aid,),
+            ).fetchone()
+        if row is None or not row[0]:
+            return None
+        detail = self.get_customer(str(row[0]), txn_limit=txn_limit, alert_limit=alert_limit)
+        if detail is not None:
+            detail["focus_account_id"] = aid
+        return detail
 
     def list_account_states(self, limit: int = 500) -> list[dict[str, Any]]:
         if limit <= 0:
@@ -1266,9 +1854,9 @@ class PostgresStore:
                 stage_id = sql.Identifier(f"_stage_{tbl}")
                 col_ids = sql.SQL(", ").join(sql.Identifier(c) for c in cols)
                 cur.execute(
-                    sql.SQL("CREATE TEMP TABLE {stage} (LIKE {tbl}) ON COMMIT DROP").format(
-                        stage=stage_id, tbl=tbl_id
-                    )
+                    sql.SQL(
+                        "CREATE TEMP TABLE {stage} (LIKE {tbl} INCLUDING DEFAULTS) ON COMMIT DROP"
+                    ).format(stage=stage_id, tbl=tbl_id)
                 )
                 if rows:
                     buf = io.StringIO()

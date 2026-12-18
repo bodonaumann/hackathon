@@ -1156,3 +1156,139 @@ def test_cleared_transactions_wallet_id_backfill_and_new_clearing_parity(
     assert preserved[0]["posting_amount"] == pytest.approx(19.90)
 
 
+def test_customer_db_upsert_list_get_and_account_resolution_parity(store: EventStore) -> None:
+    """Issue #19: Identical PostgresStore & InMemoryEventStore behavior for Customer DB queries."""
+    up_res = store.upsert_customers(
+        customers=[
+            {
+                "customer_id": "CUST-CH-001",
+                "first_name": "Anna",
+                "family_name": "Keller",
+                "birth_date": "1988-05-14",
+                "language_code": "GERM",
+                "gender_code": "FEML",
+                "branch_code": "CHZH",
+                "main_contact_id": "CNT-001",
+                "email": "anna.keller@example.ch",
+                "phone": "+41 44 000 01 01",
+                "city": "Zurich",
+                "country_code": "CHE",
+                "is_synthetic": True,
+            },
+            {
+                "customer_id": "CUST-CH-002",
+                "first_name": "Lukas",
+                "family_name": "Meier_100%",
+                "birth_date": "1979-11-02",
+                "language_code": "GERM",
+                "gender_code": "MALE",
+                "branch_code": "CHBE",
+                "main_contact_id": "CNT-002",
+                "email": "lukas.meier@example.ch",
+                "phone": "+41 31 000 02 02",
+                "city": "Bern",
+                "country_code": "CHE",
+                "is_synthetic": True,
+            },
+        ],
+        accounts=[
+            {
+                "account_id": "ACCT-CH-001",
+                "customer_id": "CUST-CH-001",
+                "credit_limit_chf": 12000.0,
+                "current_balance_chf": 1450.0,
+                "fixed_payment_code": "FULL",
+                "segment_code": "PRIVATE",
+            },
+            {
+                "account_id": "ACCT-CH-002",
+                "customer_id": "CUST-CH-002",
+                "credit_limit_chf": 6000.0,
+                "current_balance_chf": 4100.0,
+                "fixed_payment_code": "MINP",
+                "segment_code": "PRIVATE",
+            },
+        ],
+    )
+    assert up_res["customers_upserted"] == 2
+    assert up_res["accounts_upserted"] == 2
+
+    store.upsert_account_states(
+        [
+            {
+                "account_id": "ACCT-CH-001",
+                "updated_ts_ms": 1_765_000_001_000,
+                "scenario": "baseline",
+                "customer_segment": "TRAVEL_ORIENTED",
+                "payment_class": "TRANSACTOR",
+                "spend_persona": "AFFLUENT_TRAVEL_FX",
+                "trajectory_class": "GROWING",
+                "cycle_spend_chf": 2450.0,
+                "top_drivers": "fx_txn_share(+2.1σ)",
+            },
+            {
+                "account_id": "ACCT-CH-002",
+                "updated_ts_ms": 1_765_000_002_000,
+                "scenario": "baseline",
+                "customer_segment": "REVOLVER",
+                "payment_class": "CHRONIC_REVOLVER",
+                "spend_persona": "EVERYDAY_DOMESTIC",
+                "trajectory_class": "EMERGING_STRESS",
+                "cycle_spend_chf": 980.0,
+                "top_drivers": "revolving_cycle_rate(+2.5σ)",
+            },
+            # Unregistered live stream account must auto-register an owning synthetic customer (0 orphans!)
+            {
+                "account_id": "ACC-LIVE-9999",
+                "updated_ts_ms": 1_765_000_003_000,
+                "scenario": "baseline",
+                "customer_segment": "FREQUENT_SHOPPERS",
+                "payment_class": "TRANSACTOR",
+                "spend_persona": "DIGITAL_ECOM",
+                "trajectory_class": "STABLE",
+                "cycle_spend_chf": 640.0,
+                "top_drivers": "mcc_retail_ecom_share(+1.8σ)",
+            },
+        ]
+    )
+
+    page_all = store.list_customers(limit=50, offset=0)
+    assert page_all["total"] == 3
+    assert page_all["segment_counts"]["TRAVEL_ORIENTED"] == 1
+    assert page_all["segment_counts"]["REVOLVER"] == 1
+    assert page_all["segment_counts"]["FREQUENT_SHOPPERS"] == 1
+
+    trav_only = store.list_customers(segment="TRAVEL_ORIENTED")
+    assert trav_only["total"] == 1
+    assert trav_only["customers"][0]["customer_id"] == "CUST-CH-001"
+    assert trav_only["customers"][0]["full_name"] == "Anna Keller"
+
+    # Wildcard characters '_' and '%' in ILIKE search must be escaped literally
+    lit_search = store.list_customers(query="Meier_100%")
+    assert lit_search["total"] == 1
+    assert lit_search["customers"][0]["customer_id"] == "CUST-CH-002"
+
+    detail_anna = store.get_customer("CUST-CH-001")
+    assert detail_anna is not None
+    assert detail_anna["customer"]["email"] == "anna.keller@example.ch"
+    assert detail_anna["primary_segment"] == "TRAVEL_ORIENTED"
+    assert detail_anna["accounts"][0]["account_id"] == "ACCT-CH-001"
+
+    by_live_acct = store.get_customer_by_account("ACC-LIVE-9999")
+    assert by_live_acct is not None
+    assert by_live_acct["focus_account_id"] == "ACC-LIVE-9999"
+    assert by_live_acct["customer"]["is_synthetic"] is True
+
+    for bad_kwargs in (
+        {"segment": "BOGUS"},
+        {"limit": 201},
+        {"limit": 0},
+        {"offset": -1},
+        {"sort_by": "DROP TABLE"},
+        {"query": "x" * 101},
+    ):
+        with pytest.raises(ValueError):
+            store.list_customers(**bad_kwargs)  # type: ignore[arg-type]
+
+
+
