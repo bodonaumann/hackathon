@@ -143,15 +143,14 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
-    mem_limit: 128m
+    mem_limit: 256m
     cpus: "0.5"
     pids_limit: 32
     tmpfs:
       - /tmp:size=8m,noexec,nosuid,nodev
     command:
       - python
-      - -m
-      - hackathon.server.vlm_gate
+      - /app/src/hackathon/server/vlm_gate.py
       - relay
       - --host
       - 0.0.0.0
