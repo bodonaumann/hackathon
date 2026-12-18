@@ -1,6 +1,6 @@
 # hackathon — Swiss Credit-Card Customer & Payment Classification
 
-Six-segment transaction-type customer segmentation (`High-Value / High-Engagement`, `Frequent Shoppers`, `Travel-Oriented`, `Dining & Everyday Spend`, `Declining Activity`, `Revolver`) backed by orthogonal payment behavior, spend persona discovery, and temporal drift diagnostics built to generalize from synthetic Swiss card datasets to unseen production data.
+Six-segment transaction-type customer segmentation (`High-Value / High-Engagement`, `Frequent Shoppers`, `Travel-Oriented`, `Everyday Spend`, `Declining Activity`, `Revolver`) backed by orthogonal payment behavior, spend persona discovery, and temporal drift diagnostics built to generalize from synthetic Swiss card datasets to unseen production data.
 
 ## Setup
 

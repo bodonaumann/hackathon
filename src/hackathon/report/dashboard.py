@@ -56,7 +56,7 @@ SEGMENT_ACTIONS: dict[str, str] = {
     "HIGH_VALUE_HIGH_ENGAGEMENT": "VIP retention & premium tier perks",
     "FREQUENT_SHOPPERS": "Retail/e-com cashback & purchase protection",
     "TRAVEL_ORIENTED": "Travel lounge, insurance & zero-FX perks",
-    "DINING_EVERYDAY": "Dining & supermarket rewards / TWINT",
+    "DINING_EVERYDAY": "Everyday supermarket & TWINT rewards",
     "DECLINING_ACTIVITY": "Proactive win-back offer before churn",
     "REVOLVER": "Repayment support & credit-risk review",
     "OTHERS": "Nurture engagement & build monthly habit",
@@ -80,7 +80,7 @@ HUMAN_LABELS: dict[str, str] = {
     "HIGH_VALUE_HIGH_ENGAGEMENT": "High-Value / High-Engagement",
     "FREQUENT_SHOPPERS": "Frequent Shoppers",
     "TRAVEL_ORIENTED": "Travel-Oriented",
-    "DINING_EVERYDAY": "Dining & Everyday Spend",
+    "DINING_EVERYDAY": "Everyday Spend",
     "DECLINING_ACTIVITY": "Declining Activity",
     "REVOLVER": "Revolver",
     "OTHERS": "Others",
@@ -1123,11 +1123,13 @@ def _build_customer_structures(
         if acct_n > 1 or struct_cards_n > 1 or own_cards_n > 1 or len(other_holders) > 0 or len(c_aids) > 0:
             multi_struct_cids.add(cid)
 
-    # Full-dataset 1:1 primary customer -> primary segment mapping (never distorted by sampling)
+    # Full-dataset 1:1 primary customer -> primary segment & customer-level metrics (never distorted by sampling)
     rule_blocks = _extract_account_rule_blocks(bundle, preds.index)
     primary_seg_by_cid: dict[str, str] = {}
     primary_rule_seg_by_cid: dict[str, str] = {}
     rule_metrics_by_cid: dict[str, dict[str, Any]] = {}
+    cust_summary_by_cid: dict[str, dict[str, Any]] = {}
+    stress_pay_full = {"CHRONIC_REVOLVER", "CASH_GAMBLING_STRESS", "DELINQUENT_DISTRESSED"}
     for cid in sorted(all_cids):
         o_aids = owned_by_cust.get(cid, [])
         c_aids = cohold_accts_by_cust.get(cid, [])
@@ -1154,6 +1156,53 @@ def _build_customer_structures(
         r_seg, r_met = _summarize_rule_pool(pool_aids, rule_blocks)
         primary_rule_seg_by_cid[cid] = r_seg
         rule_metrics_by_cid[cid] = r_met
+
+        valid_pool = [a for a in pool_aids if a in preds.index]
+        c_pay = (
+            max((str(preds.loc[a, "payment_class"]) for a in valid_pool), key=lambda x: _PAY_SEVERITY.get(x, 0))
+            if valid_pool
+            else "TRANSACTOR"
+        )
+        c_tr = (
+            max((str(preds.loc[a, "trajectory_class"]) for a in valid_pool), key=lambda x: _TRAJ_SEVERITY.get(x, 0))
+            if valid_pool
+            else "STABLE"
+        )
+        c_sp = str(preds.loc[lead_aid, "spend_persona"]) if lead_aid in preds.index else "EVERYDAY_DOMESTIC"
+        raw_fp = str(ctx.loc[lead_aid, "fixed_payment_code"]) if lead_aid in ctx.index else acct_meta.get(lead_aid, {}).get("fp", "FULL")
+        c_fp = raw_fp if raw_fp in {"FULL", "MINP"} else "FULL"
+        c_spend = round(
+            sum(float(ctx.loc[a, "mean_cycle_spend_chf"]) for a in pool_aids if a in ctx.index), 1
+        )
+        c_limit = round(
+            sum(float(ctx.loc[a, "credit_limit_amt"]) for a in pool_aids if a in ctx.index), 0
+        )
+        at_churn = bool(
+            any(
+                str(preds.loc[a, "trajectory_class"]) == "SILENT_ATTRITION"
+                or str(preds.loc[a, "customer_segment"]) == "DECLINING_ACTIVITY"
+                for a in valid_pool
+            )
+            or float(r_met.get("spend_trend", 0.0)) <= RULE_DECLINING_SPEND_TREND
+            or float(r_met.get("days_since_last_txn", 0.0)) > RULE_INACTIVE_RECENCY_DAYS
+        )
+        is_cust_watch = bool(
+            at_churn
+            or c_tr == "EMERGING_STRESS"
+            or c_pay == "DELINQUENT_DISTRESSED"
+        )
+        cust_summary_by_cid[cid] = {
+            "fp": c_fp,
+            "pay": c_pay,
+            "sp": c_sp,
+            "tr": c_tr,
+            "spend": c_spend,
+            "limit": c_limit,
+            "churn_risk": at_churn,
+            "watch": is_cust_watch,
+            "hidden_risk": bool(c_fp == "FULL" and c_pay in stress_pay_full),
+            "silent_good": bool(c_fp == "MINP" and c_pay == "TRANSACTOR"),
+        }
 
     acct_rule_seg_map: dict[str, str] = {}
     rule_metrics_by_aid: dict[str, dict[str, Any]] = {}
@@ -1555,6 +1604,7 @@ def _build_customer_structures(
         acct_rule_seg_map,
         rule_metrics_by_cid,
         rule_metrics_by_aid,
+        cust_summary_by_cid,
     )
 
 
@@ -1564,6 +1614,85 @@ _CHANNEL_ORDER: tuple[str, ...] = (
     "TWINT & Mobile",
     "Cross-Border & FX",
 )
+
+CARD_TIER_ORDER: tuple[str, ...] = ("Classic", "Silver", "Gold", "Platinum")
+
+CHURN_RISK_DEFINITION: str = (
+    "Sustained spend/frequency drop (Silent Attrition or >=30% spend decline) or >90 days inactive"
+)
+
+REVENUE_FORMULA_NOTE: str = (
+    "Segment Revenue ÷ Distinct Customers in Segment "
+    "(Billed Interest 1010 + Card/General Fees 1060/1070 − Fee Reversals 1180 + FX Markup)"
+)
+
+
+def normalize_card_tier(raw_product: Any) -> str:
+    """Map raw card product codes (CLASSIC/SILVER/GOLD/DIAMOND/PLATINUM) to the 4 canonical tiers."""
+    tok = str(raw_product or "").strip().upper()
+    if "PLATINUM" in tok or "DIAMOND" in tok:
+        return "Platinum"
+    if "GOLD" in tok:
+        return "Gold"
+    if "SILVER" in tok:
+        return "Silver"
+    return "Classic"
+
+
+def _compute_reporting_period_and_revenue(
+    bundle: DatasetBundle, acct_index: pd.Index
+) -> tuple[str, pd.Series]:
+    """Derive human-readable reporting period label and per-account CHF revenue (interest + fees + FX markup)."""
+    txns = bundle.transactions
+    stmts = bundle.statements
+
+    min_dts: list[pd.Timestamp] = []
+    max_dts: list[pd.Timestamp] = []
+    n_cycles = 0
+    if not stmts.empty and "period_end_date_dt" in stmts.columns and stmts["period_end_date_dt"].notna().any():
+        max_dts.append(pd.Timestamp(stmts["period_end_date_dt"].max()))
+        n_cycles = int(stmts["period_end_date_dt"].dropna().dt.strftime("%Y-%m").nunique())
+        if "period_start_date_dt" in stmts.columns and stmts["period_start_date_dt"].notna().any():
+            min_dts.append(pd.Timestamp(stmts["period_start_date_dt"].min()))
+        else:
+            min_dts.append(pd.Timestamp(stmts["period_end_date_dt"].min()))
+    elif not txns.empty and "txn_date_dt" in txns.columns and txns["txn_date_dt"].notna().any():
+        min_dts.append(pd.Timestamp(txns["txn_date_dt"].min()))
+        max_dts.append(pd.Timestamp(txns["txn_date_dt"].max()))
+        n_cycles = int(txns["txn_date_dt"].dropna().dt.strftime("%Y-%m").nunique())
+
+    if min_dts and max_dts:
+        start_dt, end_dt = min(min_dts), max(max_dts)
+        span_lbl = f"{n_cycles}m" if n_cycles > 0 else f"{max(1, round((end_dt - start_dt).days / 30))}m"
+        reporting_period = f"{start_dt.strftime('%b %Y')} – {end_dt.strftime('%b %Y')} ({span_lbl})"
+    else:
+        reporting_period = "Reporting Period (12m)"
+
+    if txns.empty or "account_id" not in txns.columns:
+        return reporting_period, pd.Series(0.0, index=acct_index, dtype=float)
+
+    amt_col = "posting_amount_clean" if "posting_amount_clean" in txns.columns else "posting_amount"
+    amts = pd.to_numeric(txns[amt_col], errors="coerce").fillna(0.0).abs()
+    codes = txns["txn_type_code"].astype(str).str.strip() if "txn_type_code" in txns.columns else pd.Series("", index=txns.index)
+    pos_rev = amts.where(codes.isin({"1010", "1060", "1070"}), 0.0)
+    neg_rev = amts.where(codes.isin({"1020", "1180"}), 0.0)
+    if "markup_amt" in txns.columns:
+        mk_s = pd.to_numeric(txns["markup_amt"], errors="coerce").fillna(0.0).clip(lower=0.0)
+        if "debit_credit_code" in txns.columns:
+            is_cred = txns["debit_credit_code"].astype(str).str.strip().str.upper() == "CRED"
+            mk_s = mk_s.where(~is_cred, -mk_s)
+    else:
+        mk_s = pd.Series(0.0, index=txns.index, dtype=float)
+
+    net_txn_rev = pos_rev - neg_rev + mk_s
+    rev_by_acct = (
+        net_txn_rev.groupby(txns["account_id"].astype(str).str.strip())
+        .sum()
+        .reindex(acct_index.astype(str), fill_value=0.0)
+        .clip(lower=0.0)
+    )
+    rev_by_acct.index = acct_index
+    return reporting_period, rev_by_acct
 
 
 def _clean_sentence_token(val: str) -> str:
@@ -1607,175 +1736,134 @@ def _compose_segment_narrative_and_insights(
 
     if acct_count <= 0:
         narrative = (
-            f"{seg_lbl} currently contains 0 customers in this dataset because no accounts matched its behavioral criteria. "
-            f"When present, this segment captures customers with {seg_def_clean or 'distinct transaction behavior'}. "
-            f"Keep automated monthly scoring active so incoming cardholders matching this profile are surfaced immediately."
+            f"{seg_lbl} has no matched customers in the current period. "
+            f"Automated scoring remains active to surface incoming cardholders matching {seg_def_clean or 'this behavior'}."
         )
     else:
-        rel_pct = round(
-            ((avg_monthly_spend_chf - portfolio_avg_monthly_spend_chf) / max(1.0, portfolio_avg_monthly_spend_chf))
-            * 100.0
-        )
-        if rel_pct >= 8:
-            cmp_txt = f"{rel_pct}% above the portfolio average"
-        elif rel_pct <= -8:
-            cmp_txt = f"{abs(rel_pct)}% below the portfolio average"
-        else:
-            cmp_txt = "in line with the portfolio average"
-
-        s1 = (
-            f"{seg_lbl} includes {cust_count:,} customers ({round(cust_share_pct)}% of the portfolio) "
-            f"generating CHF {round(total_spend_chf):,} in total spend at CHF {round(avg_monthly_spend_chf):,} "
-            f"per customer each month, {cmp_txt}."
-        )
         if total_txns > 0:
-            s2 = (
-                f"Members average {max(1, round(avg_monthly_txns))} card purchases per month across "
-                f"{round(active_cycle_pct)}% of billing cycles with a median recency of "
-                f"{round(median_recency_days)} days, led by {cat_lbl} via {chan_lbl} "
-                f"({round(preferred_channel_pct)}% of purchases)."
+            s1 = (
+                f"Activity centers on {cat_lbl} via {chan_lbl} ({round(preferred_channel_pct)}% of purchases) "
+                f"with {round(median_recency_days)} days median recency and {prod_lbl} as the dominant card tier."
             )
         else:
-            s2 = (
-                f"Members recorded minimal purchase activity across {round(active_cycle_pct)}% of billing cycles "
-                f"with a median recency of {round(median_recency_days)} days."
+            s1 = (
+                f"Cardholders show minimal recent swipe activity ({round(median_recency_days)} days median recency) "
+                f"with {prod_lbl} as the primary held card tier."
             )
 
         if seg == "HIGH_VALUE_HIGH_ENGAGEMENT":
-            s3 = (
-                f"Strong repayment discipline ({round(full_pay_pct)}% full-balance payment) and broad category usage "
-                f"make this cohort a cornerstone revenue driver suited for VIP loyalty perks and tier upgrades."
+            s2 = (
+                f"Strong repayment discipline ({round(full_pay_pct)}% full-pay) supports Platinum upgrades "
+                f"and premium multi-product cross-sell."
             )
         elif seg == "FREQUENT_SHOPPERS":
-            s3 = (
-                f"High repeat shopping cadence ({round(digital_engagement_pct)}% online or mobile engagement and "
-                f"{round(full_pay_pct)}% full-balance payment) creates strong cross-sell potential for retail rewards."
+            s2 = (
+                f"High digital adoption ({round(digital_engagement_pct)}% online or mobile) and {round(full_pay_pct)}% full-pay "
+                f"create clear Gold/Silver tier and retail cashback upsell capacity."
             )
         elif seg == "TRAVEL_ORIENTED":
-            s3 = (
-                f"Sustained travel and cross-border demand paired with {round(full_pay_pct)}% full-balance payment "
-                f"signals clear demand for zero-FX perks, lounge access, and travel insurance bundles."
+            s2 = (
+                f"Cross-border demand and {round(full_pay_pct)}% full-pay discipline make zero-FX perks, "
+                f"travel insurance, and Gold/Platinum upgrades high-conversion offers."
             )
         elif seg == "DINING_EVERYDAY":
-            s3 = (
-                f"Consistent everyday habit share ({round(full_pay_pct)}% full-balance payment and "
-                f"{round(avg_utilization_pct)}% limit usage) positions these customers well for dining and mobile wallet rewards."
+            s2 = (
+                f"Steady habit usage ({round(full_pay_pct)}% full-pay and {round(avg_utilization_pct)}% limit used) "
+                f"supports Classic-to-Silver tier upgrades and mobile-wallet rewards."
             )
         elif seg == "DECLINING_ACTIVITY":
-            s3 = (
-                f"Recent card velocity has dropped across this group ({round(declining_pct)}% showing sustained spend decay), "
-                f"indicating elevated churn risk that calls for proactive win-back outreach."
+            s2 = (
+                f"Sustained velocity decay ({round(declining_pct)}% dropping spend) signals elevated churn risk "
+                f"requiring immediate win-back incentives before dormancy."
             )
         elif seg == "OTHERS":
-            s3 = (
-                f"Moderate purchase cadence and balanced category mix ({round(full_pay_pct)}% full-balance payment and "
-                f"{round(digital_engagement_pct)}% digital usage) offer steady nurturing potential toward higher engagement tiers."
+            s2 = (
+                f"Balanced everyday activity ({round(full_pay_pct)}% full-pay and {round(digital_engagement_pct)}% digital) "
+                f"offers steady nurturing headroom toward Frequent Shoppers and Silver/Gold tiers."
             )
         else:
-            s3 = (
-                f"Cardholders carry revolving balances ({round(avg_utilization_pct)}% typical limit usage and "
-                f"{round(full_pay_pct)}% full-pay cycles), warranting structured repayment options and risk monitoring."
+            s2 = (
+                f"Carried balances ({round(avg_utilization_pct)}% limit used and {round(full_pay_pct)}% full-pay) "
+                f"call for structured installment offers and proactive credit-limit care."
             )
-        narrative = f"{s1} {s2} {s3}"
+        narrative = f"{s1} {s2}"
 
     spend_share_pct = round(100.0 * total_spend_chf / max(1.0, portfolio_total_spend_chf))
     if seg == "HIGH_VALUE_HIGH_ENGAGEMENT":
         insights = {
-            "campaign_offer": f"VIP Concierge & Rewards Multiplier — 2x bonus points on {cat_lbl} plus priority partner perks",
+            "campaign_offer": f"VIP Platinum Concierge & 2x Points on {cat_lbl}",
             "retention_upsell_strategy": (
-                f"Upsell eligible {prod_lbl} holders to flagship Platinum tier and bundle multi-product loyalty benefits "
-                f"({round(full_pay_pct)}% full-pay discipline)"
+                f"Upgrade eligible Classic/Silver/Gold holders to Platinum and bundle partner perks "
+                f"({round(full_pay_pct)}% full-pay)"
             ),
             "risk_or_opportunity": (
-                f"High Cross-Sell & Premium Upsell Potential — contributes {spend_share_pct}% of portfolio spend "
-                f"from {round(cust_share_pct)}% of customers"
+                f"High Premium Upsell Potential — drives {spend_share_pct}% of portfolio spend"
             ),
             "risk_level": "opportunity",
         }
     elif seg == "FREQUENT_SHOPPERS":
         insights = {
-            "campaign_offer": (
-                f"Retail & E-Commerce Cashback Booster — 3% cashback boost on {cat_lbl} via {chan_lbl} "
-                f"with extended purchase protection"
-            ),
+            "campaign_offer": f"3% Retail & E-Commerce Cashback Booster on {cat_lbl}",
             "retention_upsell_strategy": (
-                f"Grow basket size with monthly spend milestones and virtual-card shopping perks "
-                f"({round(digital_engagement_pct)}% digital & mobile share)"
+                f"Cross-sell Silver/Gold shopping tiers with purchase protection ({round(digital_engagement_pct)}% digital)"
             ),
             "risk_or_opportunity": (
-                f"High Cross-Sell & Basket-Expansion Potential — frequent habit ({avg_monthly_txns:.1f} txns/mo) "
-                f"primed for partner co-marketing"
+                "High Cross-Sell & Basket-Expansion Potential — frequent repeat habit primed for tier upgrade"
             ),
             "risk_level": "opportunity",
         }
     elif seg == "TRAVEL_ORIENTED":
         insights = {
-            "campaign_offer": (
-                "Zero-FX Travel Pass & Lounge Offer — 0% foreign-currency markup, airport lounge passes, "
-                "and airline/hotel bonus miles"
-            ),
+            "campaign_offer": "Zero-FX Travel Pass, Airport Lounge & Bonus Miles Bundle",
             "retention_upsell_strategy": (
-                f"Upsell annual travel insurance and multi-currency card tier ahead of peak travel periods "
-                f"({round(fx_channel_pct)}% cross-border activity)"
+                f"Upsell Gold/Platinum travel tier and annual travel insurance ({round(fx_channel_pct)}% FX share)"
             ),
             "risk_or_opportunity": (
-                "High Travel & FX Upsell Potential — capture international wallet share while protecting against competitor travel cards"
+                "High Travel & Tier Upsell Potential — capture international wallet share ahead of peak travel"
             ),
             "risk_level": "opportunity",
         }
     elif seg == "DINING_EVERYDAY":
         insights = {
-            "campaign_offer": (
-                "Everyday Dining & Grocery Rewards — double loyalty points at restaurants, supermarkets, and TWINT mobile checkouts"
-            ),
+            "campaign_offer": "Everyday Spend & TWINT 2x Points Booster",
             "retention_upsell_strategy": (
-                f"Lock in top-of-wallet status via mobile-wallet default setup and recurring bill bonuses "
-                f"({round(active_cycle_pct)}% active billing months)"
+                "Lock in top-of-wallet mobile usage and graduate Classic cardholders to Silver rewards"
             ),
             "risk_or_opportunity": (
-                "High Everyday Loyalty & Cross-Sell Potential — expand steady daily cardholders into retail and seasonal travel spend"
+                "High Everyday Loyalty & Cross-Sell Potential — expand daily cardholders into broader retail spend"
             ),
             "risk_level": "opportunity",
         }
     elif seg == "DECLINING_ACTIVITY":
         insights = {
-            "campaign_offer": (
-                f"60-Day Win-Back Reactivation Campaign — CHF 25 statement credit after 5 purchases in {cat_lbl} or everyday stores"
-            ),
+            "campaign_offer": f"60-Day Win-Back Offer — CHF 25 Credit After 5 Purchases in {cat_lbl}",
             "retention_upsell_strategy": (
-                f"Trigger proactive retention outreach and annual-fee value check before full dormancy "
-                f"(median recency {round(median_recency_days)} days)"
+                f"Trigger retention outreach and fee-waiver value check (median recency {round(median_recency_days)}d)"
             ),
             "risk_or_opportunity": (
-                f"High Churn Risk — {round(declining_pct)}% of accounts exhibit sustained spend or frequency drop versus baseline"
+                f"Elevated Churn Risk — {round(declining_pct)}% show sustained spend or activity drop"
             ),
             "risk_level": "watch",
         }
     elif seg == "OTHERS":
         insights = {
-            "campaign_offer": (
-                f"Everyday Habit Builder Bonus — CHF 20 cashback reward after 6 purchases in {cat_lbl} within 60 days"
-            ),
+            "campaign_offer": f"Habit Builder Bonus — CHF 20 Cashback After 6 Purchases in {cat_lbl}",
             "retention_upsell_strategy": (
-                f"Nudge occasional active cardholders into monthly usage via mobile-wallet reminders and tailored category perks "
-                f"({round(active_cycle_pct)}% active billing months)"
+                "Nudge occasional cardholders into monthly mobile-wallet usage and Silver tier benefits"
             ),
             "risk_or_opportunity": (
-                f"Moderate Engagement & Cross-Sell Opportunity — grow {round(cust_share_pct)}% steady mid-tier base into Frequent Shoppers or High-Value segments"
+                "Moderate Cross-Sell Opportunity — graduate steady mid-tier base into Frequent Shoppers"
             ),
             "risk_level": "opportunity",
         }
     else:
         insights = {
-            "campaign_offer": (
-                "Flexible Fixed-Installment Plan — convert carried balance into predictable lower-rate monthly installments"
-            ),
+            "campaign_offer": "Flexible Fixed-Installment Plan — Lower-Rate Monthly Balance Conversion",
             "retention_upsell_strategy": (
-                f"Support repayment health via direct-debit auto-minimum setup and proactive credit-limit review "
-                f"({round(avg_utilization_pct)}% typical limit used)"
+                f"Enable auto-minimum direct debit and proactive limit care ({round(avg_utilization_pct)}% limit used)"
             ),
             "risk_or_opportunity": (
-                f"Elevated Credit & Repayment Risk — {round(stress_pct)}% show chronic revolving or delinquency stress needing early action"
+                f"Elevated Credit & Repayment Risk — {round(stress_pct)}% show revolving or delinquency stress"
             ),
             "risk_level": "high_risk",
         }
@@ -1796,6 +1884,9 @@ def _build_segment_analytics(
     rule_formulas_map: dict[str, str] | None = None,
     rule_metrics_by_cid: dict[str, dict[str, Any]] | None = None,
     rule_metrics_by_aid: dict[str, dict[str, Any]] | None = None,
+    cust_summary_by_cid: dict[str, dict[str, Any]] | None = None,
+    reporting_period: str = "Reporting Period (12m)",
+    acct_revenue_s: pd.Series | None = None,
 ) -> tuple[list[str], dict[str, dict[str, Any]]]:
     """Aggregate per-segment customer size, value, engagement, recency, channels, categories, trends, and AI insights."""
     acct_seg = (
@@ -2147,13 +2238,16 @@ def _build_segment_analytics(
                     })
         top_category = categories_out[0]["category"] if categories_out else "None"
 
-        # Card products held by segment
+        # Card products held by segment + canonical 4-tier breakdown (Classic, Silver, Gold, Platinum)
         card_products_out: list[dict[str, Any]] = []
         if not cards_with_seg.empty:
-            c_sub = cards_with_seg[cards_with_seg["_seg"] == seg]["product"].value_counts()
+            raw_prods_s = cards_with_seg[cards_with_seg["_seg"] == seg]["product"]
+            c_sub = raw_prods_s.value_counts()
         elif acct_cnt > 0 and "product" in ctx.columns:
-            c_sub = ctx.loc[seg_aids, "product"].astype(str).str.strip().replace("", "Standard").value_counts()
+            raw_prods_s = ctx.loc[seg_aids, "product"].astype(str).str.strip().replace("", "Standard")
+            c_sub = raw_prods_s.value_counts()
         else:
+            raw_prods_s = pd.Series(dtype=str)
             c_sub = pd.Series(dtype=int)
         c_prod_tot = max(1, int(c_sub.sum()))
         for prod_name, p_cnt in c_sub.head(4).items():
@@ -2162,7 +2256,46 @@ def _build_segment_analytics(
                 "count": int(p_cnt),
                 "share_pct": round(100.0 * int(p_cnt) / c_prod_tot, 1),
             })
-        top_card_prod = card_products_out[0]["product"] if card_products_out else "Standard"
+
+        tier_counts: dict[str, int] = {t: 0 for t in CARD_TIER_ORDER}
+        if not raw_prods_s.empty:
+            for p_val in raw_prods_s:
+                tier_counts[normalize_card_tier(p_val)] += 1
+        tier_tot = sum(tier_counts.values())
+        tier_shares: dict[str, float] = {
+            t: (round(100.0 * tier_counts[t] / tier_tot, 1) if tier_tot > 0 else 0.0)
+            for t in CARD_TIER_ORDER
+        }
+        if tier_tot > 0:
+            top_tier_key = max(CARD_TIER_ORDER, key=lambda t: tier_counts[t])
+            other_tier_sum = sum(v for k, v in tier_shares.items() if k != top_tier_key)
+            tier_shares[top_tier_key] = round(max(0.0, 100.0 - other_tier_sum), 1)
+            top_card_prod = top_tier_key
+        else:
+            top_card_prod = "Classic"
+        card_tier_breakdown: list[dict[str, Any]] = [
+            {"tier": t, "count": tier_counts[t], "share_pct": tier_shares[t]}
+            for t in CARD_TIER_ORDER
+        ]
+
+        # Segment CHF revenue & revenue ÷ distinct customers in segment + customer churn risk %
+        seg_rev_chf = (
+            round(float(acct_revenue_s.reindex(seg_aids, fill_value=0.0).sum()), 2)
+            if acct_revenue_s is not None and acct_cnt > 0
+            else 0.0
+        )
+        rev_per_cust_chf = round(seg_rev_chf / cust_cnt, 2) if cust_cnt > 0 else 0.0
+        seg_cids = [cid_k for cid_k, s_val in primary_seg_by_cid.items() if s_val == seg]
+        seg_churn_custs = (
+            sum(
+                1
+                for cid_k in seg_cids
+                if cust_summary_by_cid and cust_summary_by_cid.get(cid_k, {}).get("churn_risk", False)
+            )
+            if cust_summary_by_cid is not None
+            else round(cust_cnt * dec_pct / 100.0)
+        )
+        seg_churn_pct = round(100.0 * seg_churn_custs / cust_cnt, 1) if cust_cnt > 0 else 0.0
 
         # Monthly trend points aligned to trend_months
         monthly_trend: list[dict[str, Any]] = []
@@ -2234,6 +2367,15 @@ def _build_segment_analytics(
             "channels": channels_out,
             "categories": categories_out,
             "card_products": card_products_out,
+            "card_tier_breakdown": card_tier_breakdown,
+            "currency": "CHF",
+            "reporting_period": reporting_period,
+            "segment_revenue_chf": seg_rev_chf,
+            "revenue_per_customer_chf": rev_per_cust_chf,
+            "revenue_formula": REVENUE_FORMULA_NOTE,
+            "churn_risk_customers": seg_churn_custs,
+            "churn_risk_pct": seg_churn_pct,
+            "churn_risk_definition": CHURN_RISK_DEFINITION,
             "monthly_trend": monthly_trend,
             "narrative_summary": narrative,
             "ai_insights": ai_insights,
@@ -2332,6 +2474,7 @@ def _serialize_dataset(
     full_payer_mask = preds["payment_class"] == "TRANSACTOR"
 
     sample_idx = _select_sample_index(preds, spend_s, max_accounts)
+    reporting_period, acct_revenue_s = _compute_reporting_period_and_revenue(bundle, preds.index)
     (
         struct_kpis,
         acct_link_meta,
@@ -2341,9 +2484,17 @@ def _serialize_dataset(
         acct_rule_seg_map,
         rule_metrics_by_cid,
         rule_metrics_by_aid,
+        cust_summary_by_cid,
     ) = _build_customer_structures(bundle, preds, ctx, feat, sample_idx)
     segment_trend_months, segment_details = _build_segment_analytics(
-        bundle, preds, ctx, feat, primary_seg_by_cid
+        bundle,
+        preds,
+        ctx,
+        feat,
+        primary_seg_by_cid,
+        cust_summary_by_cid=cust_summary_by_cid,
+        reporting_period=reporting_period,
+        acct_revenue_s=acct_revenue_s,
     )
     acct_rule_series = pd.Series(
         [acct_rule_seg_map.get(str(a), "OTHERS") for a in preds.index],
@@ -2363,18 +2514,84 @@ def _serialize_dataset(
         rule_formulas_map=RULE_SEGMENT_FORMULAS,
         rule_metrics_by_cid=rule_metrics_by_cid,
         rule_metrics_by_aid=rule_metrics_by_aid,
+        cust_summary_by_cid=cust_summary_by_cid,
+        reporting_period=reporting_period,
+        acct_revenue_s=acct_revenue_s,
     )
 
+    seg_cust_n = max(1, len(cust_summary_by_cid))
+    tot_revenue_chf = round(float(acct_revenue_s.sum()), 2)
+    churn_cust_n = sum(1 for cs in cust_summary_by_cid.values() if cs["churn_risk"])
+    full_pay_cust_n = sum(1 for cs in cust_summary_by_cid.values() if cs["pay"] == "TRANSACTOR")
+    watch_cust_n = sum(1 for cs in cust_summary_by_cid.values() if cs["watch"])
+    watch_cust_spend = round(
+        sum(float(cs["spend"]) for cs in cust_summary_by_cid.values() if cs["watch"]), 1
+    )
+    hidden_cust_n = sum(1 for cs in cust_summary_by_cid.values() if cs["hidden_risk"])
+    hidden_cust_lim = round(
+        sum(float(cs["limit"]) for cs in cust_summary_by_cid.values() if cs["hidden_risk"]), 0
+    )
+    silent_cust_n = sum(1 for cs in cust_summary_by_cid.values() if cs["silent_good"])
+    silent_cust_sp = round(
+        sum(float(cs["spend"]) for cs in cust_summary_by_cid.values() if cs["silent_good"]), 1
+    )
+
+    cust_alluv_counts: dict[str, int] = {}
+    cust_alluv_spend: dict[str, float] = {}
+    for cs in cust_summary_by_cid.values():
+        k_flow = f"{cs['fp']}|{cs['pay']}"
+        cust_alluv_counts[k_flow] = cust_alluv_counts.get(k_flow, 0) + 1
+        cust_alluv_spend[k_flow] = round(cust_alluv_spend.get(k_flow, 0.0) + float(cs["spend"]), 1)
+    customer_alluvial = {
+        "counts": cust_alluv_counts,
+        "spend": cust_alluv_spend,
+        "hidden_risk_customers": hidden_cust_n,
+        "hidden_risk_limit": hidden_cust_lim,
+        "silent_good_customers": silent_cust_n,
+        "silent_good_spend": silent_cust_sp,
+    }
+
+    customer_axis_profiles: list[dict[str, Any]] = []
+    for ax_name, cs_key, ax_order in (
+        ("payment_class", "pay", PAYMENT_CLASSES),
+        ("spend_persona", "sp", SPEND_PERSONAS),
+        ("trajectory_class", "tr", TRAJECTORY_CLASSES),
+    ):
+        for code in ax_order:
+            cnt_c = sum(1 for cs in cust_summary_by_cid.values() if cs[cs_key] == code)
+            customer_axis_profiles.append({
+                "axis": ax_name,
+                "segment": code,
+                "count": cnt_c,
+                "share_pct": round(100.0 * cnt_c / seg_cust_n, 1),
+            })
+
     portfolio = {
+        "currency": "CHF",
+        "reporting_period": reporting_period,
         "total_spend": round(float(spend_s.sum()), 1),
+        "total_revenue_chf": tot_revenue_chf,
+        "revenue_per_customer_chf": round(tot_revenue_chf / seg_cust_n, 2),
+        "revenue_formula": REVENUE_FORMULA_NOTE,
         "risk_spend": round(float(spend_s[watch_mask].sum()), 1),
+        "customer_risk_spend": watch_cust_spend,
         "full_payer_count": int(full_payer_mask.sum()),
+        "full_payer_customers": full_pay_cust_n,
+        "full_payer_customer_pct": round(100.0 * full_pay_cust_n / seg_cust_n, 1),
         "watch_count": int(watch_mask.sum()),
+        "watch_customers": watch_cust_n,
+        "churn_risk_customers": churn_cust_n,
+        "churn_risk_pct": round(100.0 * churn_cust_n / seg_cust_n, 1),
+        "churn_risk_definition": CHURN_RISK_DEFINITION,
         "outlier_count": int(outlier_mask.sum()),
         "hidden_risk_count": int(hidden_mask.sum()),
+        "hidden_risk_customers": hidden_cust_n,
         "hidden_risk_limit": round(float(limit_s[hidden_mask].sum()), 0),
+        "hidden_risk_customer_limit": hidden_cust_lim,
         "silent_good_count": int(silent_good_mask.sum()),
+        "silent_good_customers": silent_cust_n,
         "silent_good_spend": round(float(spend_s[silent_good_mask].sum()), 1),
+        "silent_good_customer_spend": silent_cust_sp,
         **struct_kpis,
     }
 
@@ -2470,6 +2687,8 @@ def _serialize_dataset(
         "sampled": len(accounts_list) < len(preds),
         "portfolio": portfolio,
         "alluvial": alluvial,
+        "customer_alluvial": customer_alluvial,
+        "customer_axis_profiles": customer_axis_profiles,
         "heatmap": heatmap,
         "diagnostics": bundle.diagnostics.to_dict(),
         "cluster_quality": result.cluster_quality.to_dict(),
@@ -2726,9 +2945,46 @@ main { max-width: 1360px; margin: 0 auto; padding: 20px 24px 64px; }
   border: 1px solid var(--border); border-left: 4px solid var(--accent);
   border-radius: var(--radius); padding: 18px 22px; margin-bottom: 18px;
 }
-.hero-eyebrow { font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: .06em; color: var(--accent); margin-bottom: 4px; }
-.hero-text { font-size: 15.5px; margin: 0; line-height: 1.55; }
-.hero-sub { font-size: 12.5px; color: var(--muted); margin-top: 6px; }
+.hero-eyebrow { font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: .06em; color: var(--accent); margin-bottom: 6px; }
+.hero-facts {
+  margin: 0; padding-left: 19px; list-style: disc; display: grid; gap: 6px;
+  font-size: 14.5px; line-height: 1.5; color: var(--text);
+}
+.hero-facts li::marker { color: var(--accent); }
+.hero-sub { font-size: 12.5px; color: var(--muted); margin-top: 8px; }
+.seg-tier-wrap {
+  margin: 8px 0; padding: 7px 9px; border-radius: 8px; background: var(--stat-bg); border: 1px solid var(--border);
+}
+.seg-tier-head {
+  display: flex; justify-content: space-between; align-items: center; gap: 6px;
+  font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin-bottom: 5px;
+}
+.seg-tier-bar { display: flex; height: 7px; border-radius: 999px; overflow: hidden; background: var(--surface2); margin-bottom: 5px; }
+.seg-tier-pills { display: flex; flex-wrap: wrap; gap: 6px 10px; font-size: 11px; font-variant-numeric: tabular-nums; }
+.seg-tier-pill { display: inline-flex; align-items: center; gap: 4px; color: var(--text); }
+.seg-rev-box {
+  margin: 7px 0; padding: 7px 9px; border-radius: 8px; background: var(--stat-bg); border: 1px solid var(--border);
+  font-size: 11.5px; line-height: 1.4; font-variant-numeric: tabular-nums;
+}
+.seg-rev-note { font-size: 10.5px; color: var(--muted); margin-top: 2px; }
+.seg-narrative-mini { margin: 6px 0; font-size: 11.8px; line-height: 1.45; color: var(--text); }
+.seg-campaign-callout {
+  margin: 8px 0 6px; padding: 9px 11px; border-radius: 9px;
+  background: linear-gradient(135deg, rgba(251,191,36,.16), rgba(56,189,248,.13));
+  border: 1px solid rgba(251,191,36,.52); border-left: 4px solid var(--warn);
+  display: flex; flex-direction: column; gap: 3px;
+}
+.seg-campaign-badge {
+  display: inline-flex; align-items: center; gap: 5px; align-self: flex-start;
+  font-size: 10px; font-weight: 800; text-transform: uppercase; letter-spacing: .06em;
+  padding: 1px 7px; border-radius: 999px; background: rgba(251,191,36,.22); color: var(--warn);
+}
+[data-theme="light"] .seg-campaign-callout {
+  background: linear-gradient(135deg, rgba(245,158,11,.13), rgba(2,132,199,.09));
+  border-color: rgba(217,119,6,.45);
+}
+[data-theme="light"] .seg-campaign-badge { background: rgba(217,119,6,.16); color: #b45309; }
+.seg-campaign-title { font-size: 12.5px; font-weight: 800; color: var(--text); line-height: 1.35; }
 
 .kpi-grid {
   display: grid; grid-template-columns: repeat(auto-fit, minmax(225px, 1fr));
@@ -3346,7 +3602,7 @@ __LIVE_CSS__
       <div class="card-head">
         <div>
           <h2>Contract vs Real Payment Behavior</h2>
-          <div class="hint">A customer's contract (Full Pay vs Minimum Pay) often differs from how they actually pay — click any flow to see those accounts</div>
+          <div class="hint">A customer's contract (Full Pay vs Minimum Pay) often differs from how they actually pay — click any flow to inspect those customers</div>
         </div>
         <div class="toggle-group" id="alluvialModeToggle">
           <button class="tbtn active" data-mode="count">By Customers</button>
@@ -4373,7 +4629,9 @@ function initControls() {
   bindToggle("explorerViewToggle", b => { setExplorerView(b.dataset.view); });
   bindToggle("overviewSegModeToggle", b => {
     overviewSegMode = b.dataset.mode === "rules" ? "rules" : "clustering";
-    renderCustomerSegments(DATA.datasets[currentDs]);
+    const curDsObj = DATA.datasets[currentDs];
+    renderHeroAndKPIs(curDsObj);
+    renderCustomerSegments(curDsObj);
   });
   bindToggle("segCompareModeToggle", b => {
     const list = b.dataset.mode === "focus" ? (DATA.focusSegments || []) : (DATA.axes.customer_segment || []);
@@ -4405,94 +4663,160 @@ function initControls() {
   renderBenchmark();
 }
 
+const CARD_TIER_COLORS = {
+  Classic: "#94a3b8",
+  Silver: "#38bdf8",
+  Gold: "#fbbf24",
+  Platinum: "#c084fc"
+};
+
+function renderCardTierBreakdownHtml(tiers) {
+  const list = (tiers && tiers.length) ? tiers : [
+    { tier: "Classic", count: 0, share_pct: 0 },
+    { tier: "Silver", count: 0, share_pct: 0 },
+    { tier: "Gold", count: 0, share_pct: 0 },
+    { tier: "Platinum", count: 0, share_pct: 0 }
+  ];
+  const barSegs = list.map(t => {
+    const w = Math.max(0, Number(t.share_pct || 0));
+    if (w <= 0) return "";
+    const col = CARD_TIER_COLORS[t.tier] || "#94a3b8";
+    return `<div style="width:${w.toFixed(1)}%;background:${col}" title="${esc(t.tier)}: ${t.count} cards (${w.toFixed(1)}%)"></div>`;
+  }).join("");
+  const pills = list.map(t => {
+    const col = CARD_TIER_COLORS[t.tier] || "#94a3b8";
+    return `<span class="seg-tier-pill" title="${esc(t.tier)}: ${t.count || 0} cards"><span class="dot" style="width:7px;height:7px;background:${col}"></span>${esc(t.tier)} <strong>${Number(t.share_pct || 0).toFixed(0)}%</strong></span>`;
+  }).join("");
+  return `<div class="seg-tier-wrap">
+    <div class="seg-tier-head"><span>Card-Type Mix (Cross-Sell / Upsell)</span><span>Classic · Silver · Gold · Platinum</span></div>
+    <div class="seg-tier-bar">${barSegs}</div>
+    <div class="seg-tier-pills">${pills}</div>
+  </div>`;
+}
+
+function fmtChfPrecise(x) {
+  const num = Number(x || 0);
+  const digits = Math.abs(num) >= 100 ? 0 : 2;
+  return "CHF " + num.toLocaleString("en-CH", { minimumFractionDigits: digits, maximumFractionDigits: digits });
+}
+
 function renderHeroAndKPIs(ds) {
   const ref = (refDs && refDs !== currentDs) ? DATA.datasets[refDs] : null;
   const n = Math.max(1, dsTotalAccounts(ds));
   const p = ds.portfolio;
-  const meanSpend = p.total_spend / n;
-  const fullPct = ((p.full_payer_count / n) * 100).toFixed(0);
-  const watchPct = ((p.watch_count / n) * 100).toFixed(0);
-  const riskSpendPct = (p.risk_spend / Math.max(1, p.total_spend)) * 100;
+  const isRuleMode = overviewSegMode === "rules";
+  const totCust = Math.max(1, p.segmented_customers || p.total_customers || n);
+  const periodLbl = p.reporting_period || "Reporting Period";
+  const currLbl = p.currency || "CHF";
+  const totRev = Number(p.total_revenue_chf || 0);
+  const revPerCust = Number(p.revenue_per_customer_chf ?? (totRev / totCust));
+  const meanCustSpend = p.total_spend / totCust;
 
-  const segProfs = ds.profiles.filter(pr => pr.axis === "customer_segment").slice().sort((a, b) => b.count - a.count);
-  const topSeg = segProfs[0] ? `${lbl(segProfs[0].segment)} (${segProfs[0].share_pct}%)` : "—";
-  const revProf = segProfs.find(pr => pr.segment === "REVOLVER");
-  const decProf = segProfs.find(pr => pr.segment === "DECLINING_ACTIVITY");
-  const segSummary = ` Largest segment: <strong>${esc(topSeg)}</strong>` +
-    (revProf ? `, with <strong>${revProf.count} Revolvers (${revProf.share_pct}%)</strong>` : "") +
-    (decProf ? ` and <strong>${decProf.count} Declining Activity (${decProf.share_pct}%)</strong>.` : ".");
+  const fullCustCnt = p.full_payer_customers ?? p.full_payer_count ?? 0;
+  const fullCustPct = (p.full_payer_customer_pct ?? ((fullCustCnt / totCust) * 100)).toFixed(1);
+  const churnCustCnt = p.churn_risk_customers ?? 0;
+  const churnCustPct = (p.churn_risk_pct ?? ((churnCustCnt / totCust) * 100)).toFixed(1);
+  const churnDef = p.churn_risk_definition || "Sustained spend/frequency drop or >90 days inactive";
 
-  // Auto-generated plain-English takeaway sentence
-  let compareSentence = "";
-  if (ref) {
-    const curSeg = shareMap(ds, "customer_segment");
-    const refSeg = shareMap(ref, "customer_segment");
-    let bigSeg = "", bigDelta = 0;
-    DATA.axes.customer_segment.forEach(k => {
-      const d = ((curSeg[k] || 0) - (refSeg[k] || 0)) * 100;
-      if (Math.abs(d) > Math.abs(bigDelta)) { bigDelta = d; bigSeg = k; }
-    });
-    const jsd = calcJSD(curSeg, refSeg, DATA.axes.customer_segment);
-    compareSentence = ` Compared to <strong>${esc(refDs)}</strong>, customer segments show a <strong>${shiftWord(jsd).toLowerCase()}</strong>` +
-      (Math.abs(bigDelta) >= 2 ? ` (biggest change: <strong>${esc(lbl(bigSeg))} ${bigDelta>0?"+":""}${bigDelta.toFixed(0)}pp</strong>).` : ".");
+  const custAlluv = ds.customer_alluvial || {};
+  const hiddenCustCnt = custAlluv.hidden_risk_customers ?? p.hidden_risk_customers ?? p.hidden_risk_count ?? 0;
+  const hiddenCustLim = custAlluv.hidden_risk_limit ?? p.hidden_risk_customer_limit ?? p.hidden_risk_limit ?? 0;
+  const silentCustCnt = custAlluv.silent_good_customers ?? p.silent_good_customers ?? p.silent_good_count ?? 0;
+  const silentCustSp = custAlluv.silent_good_spend ?? p.silent_good_customer_spend ?? p.silent_good_spend ?? 0;
+
+  // Segment summary bullet synced with #overviewSegModeToggle (AI Clustering 6 vs Rule-Based 5)
+  const segOrder = isRuleMode ? (DATA.ruleSegments || []) : (DATA.axes.customer_segment || []);
+  const segDetails = isRuleMode ? (ds.rule_segment_details || {}) : (ds.segment_details || {});
+  const sortedSegs = segOrder
+    .map(k => ({ key: k, count: Number(segDetails[k]?.customer_count || 0), share: Number(segDetails[k]?.customer_share_pct || 0) }))
+    .sort((a, b) => b.count - a.count);
+  const topSegObj = sortedSegs[0] || { key: "", count: 0, share: 0 };
+  const topSegTxt = topSegObj.key ? `${lbl(topSegObj.key)} (${topSegObj.count.toLocaleString()} customers, ${topSegObj.share.toFixed(1)}%)` : "—";
+  const decObj = segDetails["DECLINING_ACTIVITY"];
+  const revObj = !isRuleMode ? segDetails["REVOLVER"] : null;
+  const hvObj = segDetails["HIGH_VALUE_HIGH_ENGAGEMENT"];
+  const modeTag = isRuleMode ? "Rule-Based (5)" : "AI Clustering (6)";
+  let segWatchExtras = "";
+  if (isRuleMode) {
+    const hvTxt = hvObj ? `, <strong>${Number(hvObj.customer_count || 0).toLocaleString()} High-Value (${Number(hvObj.customer_share_pct || 0).toFixed(1)}%)</strong>` : "";
+    const dcTxt = decObj ? ` and <strong>${Number(decObj.customer_count || 0).toLocaleString()} Declining Activity (${Number(decObj.customer_share_pct || 0).toFixed(1)}%)</strong>` : "";
+    segWatchExtras = `${hvTxt}${dcTxt}`;
+  } else {
+    const rvTxt = revObj ? `, with <strong>${Number(revObj.customer_count || 0).toLocaleString()} Revolvers (${Number(revObj.customer_share_pct || 0).toFixed(1)}%)</strong>` : "";
+    const dcTxt = decObj ? ` and <strong>${Number(decObj.customer_count || 0).toLocaleString()} Declining Activity (${Number(decObj.customer_share_pct || 0).toFixed(1)}%)</strong>` : "";
+    segWatchExtras = `${rvTxt}${dcTxt}`;
   }
 
-  const totCust = p.total_customers || n;
-  const totCards = p.total_cards || n;
-  const multiStructCust = p.multi_structure_customers || 0;
-  const multiAcctCust = p.multi_account_customers || 0;
-  const structLead = `${totCust.toLocaleString()} customers across ${n.toLocaleString()} accounts &amp; ${totCards.toLocaleString()} cards` +
-    (multiStructCust > 0 ? ` (${multiStructCust.toLocaleString()} with multi-structure relationships${multiAcctCust > 0 ? `, ${multiAcctCust.toLocaleString()} multi-account` : ""})` : "");
+  let compareLiHtml = "";
+  if (ref) {
+    const refDetails = isRuleMode ? (ref.rule_segment_details || {}) : (ref.segment_details || {});
+    const curSegMap = {}, refSegMap = {};
+    segOrder.forEach(k => {
+      curSegMap[k] = Number(segDetails[k]?.customer_share_pct || 0) / 100;
+      refSegMap[k] = Number(refDetails[k]?.customer_share_pct || 0) / 100;
+    });
+    let bigSeg = "", bigDelta = 0;
+    segOrder.forEach(k => {
+      const d = ((curSegMap[k] || 0) - (refSegMap[k] || 0)) * 100;
+      if (Math.abs(d) > Math.abs(bigDelta)) { bigDelta = d; bigSeg = k; }
+    });
+    const jsd = calcJSD(curSegMap, refSegMap, segOrder);
+    const deltaTail = bigSeg ? ` — biggest segment change: <strong>${esc(lbl(bigSeg))} (${bigDelta >= 0 ? "+" : ""}${bigDelta.toFixed(1)}pp)</strong>` : "";
+    compareLiHtml = `<li><strong>Dataset Comparison vs ${esc(refDs)}:</strong> ${esc(modeTag)} segments show a <strong>${esc(shiftWord(jsd).toLowerCase())}</strong> (JSD ${jsd.toFixed(3)})${deltaTail}.</li>`;
+  }
 
   document.getElementById("heroTakeaway").innerHTML = `
-    <div class="hero-eyebrow">${esc(ds.name)} · Plain-English Summary</div>
-    <p class="hero-text">
-      Across <strong>${structLead}</strong> (${fmtChf(p.total_spend)}/mo total spend),
-      <strong>${fullPct}% pay in full</strong>, while <strong>${p.watch_count} accounts (${watchPct}%)</strong> need attention
-      for dropping spend or payment stress (<strong>${fmtChf(p.risk_spend)}/mo</strong> at risk).${segSummary}
-      <strong>${p.hidden_risk_count} accounts</strong> on a Full-Pay contract are already showing payment stress, and
-      <strong>${p.silent_good_count}</strong> on a Min-Pay contract consistently pay in full.${compareSentence}
-    </p>
+    <div class="hero-eyebrow">${esc(ds.name)} · Key Facts · ${esc(currLbl)} · ${esc(periodLbl)}</div>
+    <ul class="hero-facts">
+      <li><strong>Customers, Spend &amp; Revenue (${esc(periodLbl)}):</strong> <strong>${totCust.toLocaleString()} distinct customers</strong> generating <strong>${fmtChf(p.total_spend)}/mo</strong> spend and <strong>${fmtChf(totRev)}</strong> segment revenue (<strong>${fmtChfPrecise(revPerCust)}/customer</strong>; total revenue ÷ distinct customers in ${esc(currLbl)}).</li>
+      <li><strong>Segment Mix (${esc(modeTag)}):</strong> Largest customer segment is <strong>${esc(topSegTxt)}</strong>${segWatchExtras}.</li>
+      <li><strong>Payment Health &amp; Churn Risk (${esc(periodLbl)}):</strong> <strong>${fullCustPct}%</strong> of customers (${fullCustCnt.toLocaleString()}) pay in full, while <strong>${churnCustPct}%</strong> (<strong>${churnCustCnt.toLocaleString()} customers</strong>) are at risk of churn (<em>${esc(churnDef)}</em>).</li>
+      <li><strong>Contract vs. Behavior (${esc(currLbl)}):</strong> <strong>${hiddenCustCnt.toLocaleString()} Full-Pay customers</strong> show payment stress (<strong>${fmtChf(hiddenCustLim)}</strong> credit limit), while <strong>${silentCustCnt.toLocaleString()} Min-Pay customers</strong> consistently pay in full (<strong>${fmtChf(silentCustSp)}/mo</strong> upsell base).</li>
+      ${compareLiHtml}
+    </ul>
     <div class="hero-sub">${esc(ds.description || "")}</div>`;
 
-  let spendDelta = "", fullDelta = "", watchDelta = "";
+  let revDelta = "", fullDelta = "", churnDelta = "";
   if (ref) {
-    const rn = Math.max(1, dsTotalAccounts(ref));
     const rp = ref.portfolio;
-    const dMean = ((meanSpend - (rp.total_spend / rn)) / Math.max(1, rp.total_spend / rn)) * 100;
-    spendDelta = `<span class="delta-pill" style="background:var(--surface2);color:var(--accent)">${dMean>=0?"+":""}${dMean.toFixed(0)}%</span>`;
-    const dFull = ((p.full_payer_count / n) - (rp.full_payer_count / rn)) * 100;
-    fullDelta = `<span class="delta-pill" style="background:${dFull<-2?'#ef444422':'#10b98122'};color:${dFull<-2?'var(--danger)':'var(--ok)'}">${dFull>=0?"+":""}${dFull.toFixed(0)}pp</span>`;
-    const dWatch = ((p.watch_count / n) - (rp.watch_count / rn)) * 100;
-    watchDelta = `<span class="delta-pill" style="background:${dWatch>2?'#ef444422':'#10b98122'};color:${dWatch>2?'var(--danger)':'var(--ok)'}">${dWatch>=0?"+":""}${dWatch.toFixed(0)}pp</span>`;
+    const rCust = Math.max(1, rp.segmented_customers || rp.total_customers || dsTotalAccounts(ref));
+    const rRevPerCust = Number(rp.revenue_per_customer_chf ?? (Number(rp.total_revenue_chf || 0) / rCust));
+    const dRev = ((revPerCust - rRevPerCust) / Math.max(1, rRevPerCust)) * 100;
+    revDelta = `<span class="delta-pill" style="background:var(--surface2);color:var(--accent)">${dRev >= 0 ? "+" : ""}${dRev.toFixed(0)}%</span>`;
+    const rFullPct = Number(rp.full_payer_customer_pct ?? (((rp.full_payer_customers ?? rp.full_payer_count ?? 0) / rCust) * 100));
+    const dFull = Number(fullCustPct) - rFullPct;
+    fullDelta = `<span class="delta-pill" style="background:${dFull < -2 ? "#ef444422" : "#10b98122"};color:${dFull < -2 ? "var(--danger)" : "var(--ok)"}">${dFull >= 0 ? "+" : ""}${dFull.toFixed(1)}pp</span>`;
+    const rChurnPct = Number(rp.churn_risk_pct ?? (((rp.churn_risk_customers ?? 0) / rCust) * 100));
+    const dChurn = Number(churnCustPct) - rChurnPct;
+    churnDelta = `<span class="delta-pill" style="background:${dChurn > 2 ? "#ef444422" : "#10b98122"};color:${dChurn > 2 ? "var(--danger)" : "var(--ok)"}">${dChurn >= 0 ? "+" : ""}${dChurn.toFixed(1)}pp</span>`;
   }
 
   document.getElementById("kpiGrid").innerHTML = `
     <div class="kpi clickable" id="kpiCustomers" role="button" tabindex="0">
-      <div class="label">Customers &amp; Multi-Structures</div>
-      <div class="val">${totCust.toLocaleString()} <span class="delta-pill" style="background:rgba(56,189,248,.14);color:var(--accent)">${multiStructCust.toLocaleString()} multi</span></div>
-      <div class="sub">${n.toLocaleString()} accounts · ${totCards.toLocaleString()} cards · ${fmtChf(meanSpend)}/mo avg · Click to drill down</div>
+      <div class="label">Distinct Customers &amp; Revenue (${esc(currLbl)})</div>
+      <div class="val">${totCust.toLocaleString()} <span class="delta-pill" style="background:rgba(56,189,248,.14);color:var(--accent)">${fmtChfPrecise(revPerCust)}/cust</span> ${revDelta}</div>
+      <div class="sub">${fmtChf(totRev)} revenue (${esc(periodLbl)}) · ${fmtChf(meanCustSpend)}/mo spend/cust · Revenue ÷ distinct customers</div>
     </div>
     <div class="kpi ok clickable" id="kpiHealthy" role="button" tabindex="0">
-      <div class="label">Paying in Full (Healthy)</div>
-      <div class="val">${fullPct}% ${fullDelta}</div>
-      <div class="sub">${p.full_payer_count.toLocaleString()} accounts · Click to view</div>
+      <div class="label">Customers Paying in Full</div>
+      <div class="val">${fullCustPct}% ${fullDelta}</div>
+      <div class="sub">${fullCustCnt.toLocaleString()} of ${totCust.toLocaleString()} customers (${esc(periodLbl)}) · Click to view</div>
     </div>
-    <div class="kpi danger clickable" id="kpiWatch" role="button" tabindex="0">
-      <div class="label">Needs Attention (Risk &amp; Churn)</div>
-      <div class="val">${p.watch_count.toLocaleString()} (${watchPct}%) ${watchDelta}</div>
-      <div class="sub">${fmtChf(p.risk_spend)}/mo (${riskSpendPct.toFixed(1)}% of spend) · Click to view</div>
+    <div class="kpi danger clickable" id="kpiWatch" role="button" tabindex="0" title="${esc(churnDef)} (${esc(periodLbl)})">
+      <div class="label">Customers at Risk of Churn (${esc(periodLbl)})</div>
+      <div class="val">${churnCustPct}% ${churnDelta}</div>
+      <div class="sub">${churnCustCnt.toLocaleString()} customers · ${esc(churnDef)}</div>
     </div>
     <div class="kpi warn clickable" id="kpiMismatch" role="button" tabindex="0">
-      <div class="label">Contract vs Behavior Mismatch</div>
-      <div class="val">${p.hidden_risk_count} risk · ${p.silent_good_count} upgrade</div>
-      <div class="sub">${fmtChf(p.hidden_risk_limit)} limit on stressed Full-Pay · Click to view</div>
+      <div class="label">Contract vs Behavior (Customers)</div>
+      <div class="val">${hiddenCustCnt} risk · ${silentCustCnt} upgrade</div>
+      <div class="sub">${fmtChf(hiddenCustLim)} limit on stressed Full-Pay customers · Click to view</div>
     </div>`;
 
-  document.getElementById("kpiCustomers").onclick = () => applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", out:false, watch:false, hidden:false, multi: multiStructCust > 0, view:"customers"});
-  document.getElementById("kpiHealthy").onclick = () => applyFilter({seg6:"", pay:"TRANSACTOR", sp:"", tr:"", fp:"", out:false, watch:false, hidden:false, multi:false});
-  document.getElementById("kpiWatch").onclick = () => applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", out:false, watch:true, hidden:false, multi:false});
-  document.getElementById("kpiMismatch").onclick = () => applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", out:false, watch:false, hidden:true, multi:false});
+  document.getElementById("kpiCustomers").onclick = () => applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", out:false, watch:false, hidden:false, multi:false, view:"customers"});
+  document.getElementById("kpiHealthy").onclick = () => applyFilter({seg6:"", pay:"TRANSACTOR", sp:"", tr:"", fp:"", out:false, watch:false, hidden:false, multi:false, view:"customers"});
+  document.getElementById("kpiWatch").onclick = () => applyFilter({seg6:"", pay:"", sp:"", tr:"SILENT_ATTRITION", fp:"", out:false, watch:false, hidden:false, multi:false, view:"customers"});
+  document.getElementById("kpiMismatch").onclick = () => applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", out:false, watch:false, hidden:true, multi:false, view:"customers"});
 
   // Technical tab trust strip
   const d = ds.diagnostics, q = ds.cluster_quality;
@@ -4547,11 +4871,13 @@ function renderCustomerSegments(ds) {
   const refM = {};
   if (ref && !isRuleMode) ref.profiles.filter(p => p.axis === "customer_segment").forEach(p => { refM[p.segment] = p; });
 
+  const periodLbl = (ds.portfolio && ds.portfolio.reporting_period) || "Reporting Period";
+  const currLbl = (ds.portfolio && ds.portfolio.currency) || "CHF";
   const hintEl = document.getElementById("overviewSegHint");
   if (hintEl) {
     hintEl.textContent = isRuleMode
-      ? "Rule-based priority segmentation (1. High-Value > 2. Travel > 3. Frequent Shoppers > 4. Declining > 5. Others) — click any card for rule profile & charts"
-      : "Each customer belongs to one primary segment showing size, total & average spend, and engagement — click any segment to open its detailed AI profile & charts";
+      ? `Customer-only view (${currLbl} · ${periodLbl}) · Rule priority: 1. High-Value > 2. Travel > 3. Frequent Shoppers > 4. Declining > 5. Others · Revenue = segment revenue ÷ distinct customers`
+      : `Customer-only view (${currLbl} · ${periodLbl}) · Churn risk %, Classic/Silver/Gold/Platinum card mix, CHF revenue (segment revenue ÷ distinct customers), and campaign recommendations`;
   }
 
   const shiftEl = document.getElementById("seg6ShiftTag");
@@ -4596,9 +4922,18 @@ function renderCustomerSegments(ds) {
       : (d.is_focus ? `<span class="focus-pill" title="Initial business focus segment">Focus</span>` : "");
     const totSpTxt = (d.account_count ?? p.count) > 0 ? fmtChf(d.total_spend_chf || 0) : "CHF 0";
     const avgSpTxt = (d.account_count ?? p.count) > 0 ? `${fmtChf(d.avg_monthly_spend_chf || p.median_cycle_spend_chf)}/mo` : "CHF 0/mo";
-    const engTxt = (d.account_count ?? p.count) > 0
-      ? `${(d.avg_monthly_txns || 0).toFixed(1)} txns/mo · ${(d.active_cycle_pct || 0).toFixed(0)}% active`
-      : "0 txns/mo";
+    const segRev = Number(d.segment_revenue_chf || 0);
+    const revPerCust = Number(d.revenue_per_customer_chf || 0);
+    const segPeriod = d.reporting_period || periodLbl;
+    const segCurr = d.currency || currLbl;
+    const churnPct = Number(d.churn_risk_pct || 0);
+    const churnCnt = Number(d.churn_risk_customers || 0);
+    const churnDef = d.churn_risk_definition || "Sustained spend/frequency drop or >90 days inactive";
+    const churnCol = churnPct >= 25 ? "var(--danger)" : (churnPct >= 10 ? "var(--warn)" : "var(--ok)");
+    const ins = d.ai_insights || {};
+    const campTxt = ins.campaign_offer || act;
+    const narrTxt = d.narrative_summary || "";
+    const tierHtml = renderCardTierBreakdownHtml(d.card_tier_breakdown);
     return `<div class="seg6-tile" data-seg6="${seg}" title="${esc(lbl(seg))}: ${esc(defTxt + ruleTip)} (Click to open segment profile)" style="border-left-color:${c}" role="button" tabindex="0">
       <div class="seg6-meta">
         <span class="seg6-title"><span class="dot" style="background:${c}"></span>${esc(lbl(seg))} ${focusBadge}</span>
@@ -4607,13 +4942,23 @@ function renderCustomerSegments(ds) {
       <div class="seg6-desc">${esc(defTxt)}</div>
       <div class="bar-track"><div class="bar-fill" style="width:${custShare}%;background:${c}"></div>${refTick}</div>
       <div class="seg6-kpis">
-        <div class="seg6-kpi-box"><span>Total Spend</span><strong>${totSpTxt}</strong></div>
-        <div class="seg6-kpi-box"><span>Avg Spend</span><strong>${avgSpTxt}</strong></div>
-        <div class="seg6-kpi-box"><span>Engagement</span><strong>${engTxt}</strong></div>
+        <div class="seg6-kpi-box"><span>Monthly Spend</span><strong>${avgSpTxt}</strong></div>
+        <div class="seg6-kpi-box" title="${esc(d.revenue_formula || "")}"><span>Revenue (${esc(segCurr)})</span><strong>${fmtChf(segRev)}</strong></div>
+        <div class="seg6-kpi-box" title="${esc(churnDef)} (${esc(segPeriod)})"><span>Churn Risk (${esc(segPeriod)})</span><strong style="color:${churnCol}">${churnPct.toFixed(1)}% (${churnCnt})</strong></div>
+      </div>
+      <div class="seg-rev-box" title="${esc(d.revenue_formula || "")}">
+        <div><strong>${fmtChfPrecise(revPerCust)} / customer</strong> · Total spend ${totSpTxt} · <strong>${esc(segCurr)} · ${esc(segPeriod)}</strong></div>
+        <div class="seg-rev-note">Calc: ${fmtChf(segRev)} segment revenue ÷ ${custCnt.toLocaleString()} distinct customers · Churn def: ${esc(churnDef)}</div>
+      </div>
+      ${tierHtml}
+      ${narrTxt ? `<p class="seg-narrative-mini">${esc(narrTxt)}</p>` : ""}
+      <div class="seg-campaign-callout">
+        <span class="seg-campaign-badge">&#9733; Suggested Campaign / Offer</span>
+        <div class="seg-campaign-title">${esc(campTxt)}</div>
       </div>
       <div class="seg6-foot">
-        <span style="color:var(--ok);font-weight:600">${esc(act)}</span>
-        <span style="display:inline-flex;gap:10px;align-items:center">
+        <span style="color:var(--muted);font-weight:600">${esc(ins.retention_upsell_strategy || act)}</span>
+        <span style="display:inline-flex;gap:10px;align-items:center;flex-shrink:0">
           <span style="color:var(--accent);font-weight:700">Profile &rarr;</span>
           <button type="button" class="drill-link" data-lookup-seg="${seg}" title="Filter individual customers in Customer Lookup">Customers (${custCnt})</button>
         </span>
@@ -4801,6 +5146,8 @@ function renderSegmentComparison(ds) {
 
   const metricRows = [
     ["Customers (Primary Segment)", s => `<strong>${(details[s]?.customer_count || 0).toLocaleString()}</strong> <span style="color:var(--muted)">(${(details[s]?.customer_share_pct || 0).toFixed(1)}%)</span>`],
+    ["Segment Revenue & Rev / Customer", s => `<strong>${fmtChf(details[s]?.segment_revenue_chf || 0)}</strong> · <strong>${fmtChfPrecise(details[s]?.revenue_per_customer_chf || 0)}/cust</strong> <span style="color:var(--muted)">(${esc(details[s]?.currency || "CHF")} · ${esc(details[s]?.reporting_period || "")})</span>`],
+    ["Churn Risk (% of Customers)", s => `<strong>${(details[s]?.churn_risk_pct || 0).toFixed(1)}%</strong> <span style="color:var(--muted)">(${(details[s]?.churn_risk_customers || 0).toLocaleString()} customers)</span>`],
     ["Total Spend (Period)", s => `<strong>${fmtChf(details[s]?.total_spend_chf || 0)}</strong>`],
     ["Avg Monthly Spend / Customer", s => `<strong>${fmtChf(details[s]?.avg_monthly_spend_chf || 0)}/mo</strong>`],
     ["Purchase Frequency", s => `${(details[s]?.avg_monthly_txns || 0).toFixed(1)} txns/mo <span style="color:var(--muted)">(${(details[s]?.total_txns || 0).toLocaleString()} total)</span>`],
@@ -4808,7 +5155,7 @@ function renderSegmentComparison(ds) {
     ["Active Months & Digital Share", s => `${(details[s]?.active_cycle_pct || 0).toFixed(0)}% active · ${(details[s]?.digital_engagement_pct || 0).toFixed(0)}% digital`],
     ["Preferred Channel", s => esc(details[s]?.preferred_channel || "—")],
     ["Top Spend Category", s => esc(details[s]?.top_category || "—")],
-    ["Primary Card Product", s => esc(details[s]?.top_card_product || "—")],
+    ["Card Mix (Classic/Silver/Gold/Plat.)", s => (details[s]?.card_tier_breakdown || []).map(t => `${esc(t.tier)} ${Number(t.share_pct || 0).toFixed(0)}%`).join(" · ") || "—"],
     ["Repayment & Limit Used", s => `${(details[s]?.full_pay_pct || 0).toFixed(0)}% full-pay · ${(details[s]?.avg_utilization_pct || 0).toFixed(0)}% used`],
     ["Risk or Opportunity", s => {
       const ins = details[s]?.ai_insights || {};
@@ -4891,12 +5238,17 @@ function renderSegmentProfilesTab(ds) {
 
   const metricsEl = document.getElementById("segDetailMetrics");
   if (metricsEl) {
-    const prodListTxt = (d.card_products || []).slice(0, 2).map(p => `${p.product} (${p.share_pct.toFixed(0)}%)`).join(", ") || "Standard";
+    const tierMixTxt = (d.card_tier_breakdown || []).map(t => `${t.tier} ${Number(t.share_pct || 0).toFixed(0)}%`).join(" · ") || "Classic 100%";
     metricsEl.innerHTML = `
       <div class="seg-metric-card">
-        <span>Customers &amp; Share</span>
+        <span>Customers &amp; Churn Risk (${esc(d.reporting_period || "")})</span>
         <strong>${(d.customer_count || 0).toLocaleString()} (${(d.customer_share_pct || 0).toFixed(1)}%)</strong>
-        <small>${(d.account_count || 0).toLocaleString()} linked accounts · 1 primary segment/customer</small>
+        <small>Churn risk: <strong>${(d.churn_risk_pct || 0).toFixed(1)}%</strong> (${(d.churn_risk_customers || 0)} cust) · ${esc(d.churn_risk_definition || "")}</small>
+      </div>
+      <div class="seg-metric-card" title="${esc(d.revenue_formula || "")}">
+        <span>Segment Revenue (${esc(d.currency || "CHF")} · ${esc(d.reporting_period || "")})</span>
+        <strong>${fmtChf(d.segment_revenue_chf || 0)}</strong>
+        <small>${fmtChfPrecise(d.revenue_per_customer_chf || 0)}/customer (segment revenue ÷ ${(d.customer_count || 0).toLocaleString()} customers)</small>
       </div>
       <div class="seg-metric-card">
         <span>Total &amp; Average Spend</span>
@@ -4904,24 +5256,19 @@ function renderSegmentProfilesTab(ds) {
         <small>Total: ${fmtChf(d.total_spend_chf || 0)} · Avg ticket ${fmtChf(d.avg_ticket_chf || 0)}</small>
       </div>
       <div class="seg-metric-card">
-        <span>Purchase Frequency</span>
+        <span>Frequency &amp; Recency</span>
         <strong>${(d.avg_monthly_txns || 0).toFixed(1)} txns/mo</strong>
-        <small>${(d.total_txns || 0).toLocaleString()} total purchases · ${(d.active_cycle_pct || 0).toFixed(0)}% active months</small>
+        <small>Median recency ${(d.median_recency_days || 0).toFixed(0)}d · ${(d.active_cycle_pct || 0).toFixed(0)}% active months</small>
       </div>
       <div class="seg-metric-card">
-        <span>Recency (Last Purchase)</span>
-        <strong>${(d.median_recency_days || 0).toFixed(0)} days</strong>
-        <small>Mean recency: ${(d.avg_recency_days || 0).toFixed(1)} days since last swipe</small>
-      </div>
-      <div class="seg-metric-card">
-        <span>Preferred Channel</span>
+        <span>Preferred Channel &amp; Category</span>
         <strong style="font-size:15px">${esc(d.preferred_channel || "—")}</strong>
-        <small>${(d.digital_engagement_pct || 0).toFixed(0)}% online &amp; mobile engagement</small>
+        <small>${esc(d.top_category || "—")} · ${(d.digital_engagement_pct || 0).toFixed(0)}% digital</small>
       </div>
       <div class="seg-metric-card">
-        <span>Top Category &amp; Card Tier</span>
-        <strong style="font-size:15px">${esc(d.top_category || "—")}</strong>
-        <small>Cards: ${esc(prodListTxt)}</small>
+        <span>Card Breakdown (Cross-Sell / Upsell)</span>
+        <strong style="font-size:13.5px">${esc(tierMixTxt)}</strong>
+        <small>4-tier card mix across segment customers</small>
       </div>`;
   }
 
@@ -4929,13 +5276,13 @@ function renderSegmentProfilesTab(ds) {
   if (aiEl) {
     aiEl.style.borderLeftColor = segCol;
     aiEl.innerHTML = `
-      <div class="seg-ai-eyebrow">AI Segment Narrative &amp; Recommended Actions</div>
+      <div class="seg-ai-eyebrow">Concise AI Behavioral Insight &amp; Recommended Actions</div>
       <p class="seg-ai-narrative">${esc(d.narrative_summary || "")}</p>
+      <div class="seg-campaign-callout" style="margin-bottom:10px">
+        <span class="seg-campaign-badge">&#9733; Suggested Campaign or Offer</span>
+        <div class="seg-campaign-title">${esc(ins.campaign_offer || "")}</div>
+      </div>
       <div class="seg-ai-cards">
-        <div class="seg-ai-card">
-          <div class="ai-lbl">Suggested Campaign or Offer</div>
-          <div class="ai-txt" style="color:var(--accent)">${esc(ins.campaign_offer || "")}</div>
-        </div>
         <div class="seg-ai-card">
           <div class="ai-lbl">Retention &amp; Upsell Strategy</div>
           <div class="ai-txt">${esc(ins.retention_upsell_strategy || "")}</div>
@@ -5143,13 +5490,13 @@ function renderRuleSegmentsTab(ds) {
   if (aiEl) {
     aiEl.style.borderLeftColor = segCol;
     aiEl.innerHTML = `
-      <div class="seg-ai-eyebrow">AI Segment Narrative &amp; Recommended Actions</div>
+      <div class="seg-ai-eyebrow">Concise AI Behavioral Insight &amp; Recommended Actions</div>
       <p class="seg-ai-narrative">${esc(d.narrative_summary || "")}</p>
+      <div class="seg-campaign-callout" style="margin-bottom:10px">
+        <span class="seg-campaign-badge">&#9733; Suggested Campaign or Offer</span>
+        <div class="seg-campaign-title">${esc(ins.campaign_offer || "")}</div>
+      </div>
       <div class="seg-ai-cards">
-        <div class="seg-ai-card">
-          <div class="ai-lbl">Suggested Campaign or Offer</div>
-          <div class="ai-txt" style="color:var(--accent)">${esc(ins.campaign_offer || "")}</div>
-        </div>
         <div class="seg-ai-card">
           <div class="ai-lbl">Retention &amp; Upsell Strategy</div>
           <div class="ai-txt">${esc(ins.retention_upsell_strategy || "")}</div>
@@ -5189,13 +5536,14 @@ function renderRuleSegmentsTab(ds) {
 function renderAxes(ds) {
   const ref = (refDs && refDs !== currentDs) ? DATA.datasets[refDs] : null;
   const specs = [
-    { key: "payment_class", fkey: "pay", title: "How They Pay", sub: "Actual repayment discipline from statements & history", order: DATA.axes.payment_class },
-    { key: "spend_persona", fkey: "sp", title: "How They Spend", sub: "Discovered naturally from merchant categories & channels", order: DATA.axes.spend_persona },
-    { key: "trajectory_class", fkey: "tr", title: "Where They're Heading", sub: "Recent months compared against earlier months", order: DATA.axes.trajectory_class }
+    { key: "payment_class", fkey: "pay", title: "How Customers Pay", sub: "Customer-level repayment discipline from statements & history", order: DATA.axes.payment_class },
+    { key: "spend_persona", fkey: "sp", title: "How Customers Spend", sub: "Customer-level spending habits across categories & channels", order: DATA.axes.spend_persona },
+    { key: "trajectory_class", fkey: "tr", title: "Customer Trajectory", sub: "Recent months compared against earlier months", order: DATA.axes.trajectory_class }
   ];
   const mapProf = dObj => {
     const out = {};
-    dObj.profiles.forEach(p => { out[p.axis] = out[p.axis] || {}; out[p.axis][p.segment] = p; });
+    const src = (dObj.customer_axis_profiles && dObj.customer_axis_profiles.length) ? dObj.customer_axis_profiles : dObj.profiles;
+    src.forEach(p => { out[p.axis] = out[p.axis] || {}; out[p.axis][p.segment] = p; });
     return out;
   };
   const curM = mapProf(ds);
@@ -5204,7 +5552,12 @@ function renderAxes(ds) {
   document.getElementById("axesGrid").innerHTML = specs.map(sp => {
     let shiftHtml = "";
     if (ref) {
-      const jsd = calcJSD(shareMap(ds, sp.key), shareMap(ref, sp.key), sp.order);
+      const pMap = {}, qMap = {};
+      sp.order.forEach(k => {
+        pMap[k] = ((curM[sp.key] && curM[sp.key][k] && curM[sp.key][k].share_pct) || 0) / 100;
+        qMap[k] = ((refM && refM[sp.key] && refM[sp.key][k] && refM[sp.key][k].share_pct) || 0) / 100;
+      });
+      const jsd = calcJSD(pMap, qMap, sp.order);
       shiftHtml = `<span class="shift-tag" title="Jensen-Shannon Divergence = ${jsd.toFixed(3)} vs ${esc(refDs)}">${shiftWord(jsd)}</span>`;
     }
     const rows = sp.order.map(seg => {
@@ -5222,7 +5575,7 @@ function renderAxes(ds) {
       return `<div class="bar-row" data-fkey="${sp.fkey}" data-seg="${seg}" role="button" tabindex="0">
         <div class="bar-meta">
           <span class="seg-name"><span class="dot" style="background:${c}"></span>${esc(lbl(seg))}</span>
-          <span><strong>${p.count}</strong> (${p.share_pct}%)${deltaBadge}</span>
+          <span><strong>${p.count.toLocaleString()}</strong> customers (${p.share_pct}%)${deltaBadge}</span>
         </div>
         <div class="bar-desc">${esc(DATA.descriptions[seg] || "")}</div>
         <div class="bar-track"><div class="bar-fill" style="width:${p.share_pct}%;background:${c}"></div>${refTick}</div>
@@ -5232,7 +5585,7 @@ function renderAxes(ds) {
   }).join("");
 
   document.querySelectorAll("#axesGrid .bar-row").forEach(r => {
-    r.onclick = () => applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", out:false, watch:false, hidden:false, [r.dataset.fkey]: r.dataset.seg});
+    r.onclick = () => applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", out:false, watch:false, hidden:false, multi:false, view:"customers", [r.dataset.fkey]: r.dataset.seg});
   });
 }
 
@@ -5273,23 +5626,28 @@ function renderAlluvial(ds) {
   const contracts = ["FULL", "MINP"];
   const pays = DATA.axes.payment_class;
   const pInfo = ds.portfolio;
-  const flows = alluvialMode === "spend" ? ds.alluvial.spend : ds.alluvial.counts;
-  const flowCounts = ds.alluvial.counts;
+  const srcAlluv = ds.customer_alluvial || ds.alluvial;
+  const flows = alluvialMode === "spend" ? srcAlluv.spend : srcAlluv.counts;
+  const flowCounts = srcAlluv.counts;
   const totalW = Object.values(flows).reduce((s, v) => s + v, 0);
+  const hidCnt = srcAlluv.hidden_risk_customers ?? pInfo.hidden_risk_customers ?? pInfo.hidden_risk_count ?? 0;
+  const hidLim = srcAlluv.hidden_risk_limit ?? pInfo.hidden_risk_customer_limit ?? pInfo.hidden_risk_limit ?? 0;
+  const silCnt = srcAlluv.silent_good_customers ?? pInfo.silent_good_customers ?? pInfo.silent_good_count ?? 0;
+  const silSp = srcAlluv.silent_good_spend ?? pInfo.silent_good_customer_spend ?? pInfo.silent_good_spend ?? 0;
 
   document.getElementById("alluvialKpis").innerHTML = `
     <div class="akpi" id="akHidden" style="border-left:4px solid var(--danger)" role="button" tabindex="0">
       <span style="color:var(--danger);font-weight:700">Hidden Risk · On Full-Pay Contract, But Struggling</span>
-      <strong>${pInfo.hidden_risk_count} ${pInfo.hidden_risk_count===1?"customer":"customers"} · ${fmtChf(pInfo.hidden_risk_limit)} credit limit</strong>
-      <span style="color:var(--muted);font-size:11.5px">Click to see these accounts in Customer Lookup</span>
+      <strong>${hidCnt.toLocaleString()} ${hidCnt===1?"customer":"customers"} · ${fmtChf(hidLim)} credit limit</strong>
+      <span style="color:var(--muted);font-size:11.5px">Click to inspect these customers in Customer Lookup</span>
     </div>
     <div class="akpi" id="akSilent" style="border-left:4px solid var(--ok)" role="button" tabindex="0">
       <span style="color:var(--ok);font-weight:700">Upgrade Opportunity · On Min-Pay Contract, Always Pays Full</span>
-      <strong>${pInfo.silent_good_count} ${pInfo.silent_good_count===1?"customer":"customers"} · ${fmtChf(pInfo.silent_good_spend)}/mo spend</strong>
-      <span style="color:var(--muted);font-size:11.5px">Click to see these accounts in Customer Lookup</span>
+      <strong>${silCnt.toLocaleString()} ${silCnt===1?"customer":"customers"} · ${fmtChf(silSp)}/mo spend</strong>
+      <span style="color:var(--muted);font-size:11.5px">Click to inspect these customers in Customer Lookup</span>
     </div>`;
-  document.getElementById("akHidden").onclick = () => applyFilter({seg6:"", fp:"", pay:"", sp:"", tr:"", out:false, watch:false, hidden:true});
-  document.getElementById("akSilent").onclick = () => applyFilter({seg6:"", fp:"MINP", pay:"TRANSACTOR", sp:"", tr:"", out:false, watch:false, hidden:false});
+  document.getElementById("akHidden").onclick = () => applyFilter({seg6:"", fp:"", pay:"", sp:"", tr:"", out:false, watch:false, hidden:true, multi:false, view:"customers"});
+  document.getElementById("akSilent").onclick = () => applyFilter({seg6:"", fp:"MINP", pay:"TRANSACTOR", sp:"", tr:"", out:false, watch:false, hidden:false, multi:false, view:"customers"});
 
   const W = 640, H = 290, leftX = 128, rightX = 365, barW = 14, padY = 16, gap = 10;
   const leftTot = {}, rightTot = {}, leftCnt = {}, rightCnt = {};
@@ -5334,9 +5692,10 @@ function renderAlluvial(ds) {
       if (c === "FULL" && STRESS_PAY.has(p)) { fill = colOf(p); op = 0.80; }
       else if (c === "MINP" && p === "TRANSACTOR") { fill = colOf("TRANSACTOR"); op = 0.72; }
       const d = `M${x1},${y1} C${mx},${y1} ${mx},${y2} ${x2},${y2} L${x2},${y2+rh} C${mx},${y2+rh} ${mx},${y1+lh} ${x1},${y1+lh} Z`;
-      const valTxt = alluvialMode === "spend" ? fmtChf(v) + "/mo" : `${flowCounts[c+"|"+p] || 0} accts`;
+      const cntVal = flowCounts[c+"|"+p] || 0;
+      const valTxt = alluvialMode === "spend" ? fmtChf(v) + "/mo" : `${cntVal} ${cntVal===1?"customer":"customers"}`;
       svg += `<path class="alluvial-ribbon" data-fp="${esc(c)}" data-pay="${esc(p)}" d="${d}" fill="${fill}" opacity="${op}">
-        <title>${esc(c)} contract → ${esc(lbl(p))}: ${esc(valTxt)} (click to view)</title></path>`;
+        <title>${esc(c)} contract → ${esc(lbl(p))}: ${esc(valTxt)} (click to inspect customers)</title></path>`;
     });
   });
 
@@ -5366,7 +5725,7 @@ function renderAlluvial(ds) {
   svg += "</svg>";
   document.getElementById("alluvialBox").innerHTML = svg;
   document.querySelectorAll(".alluvial-ribbon").forEach(el => {
-    el.onclick = () => applyFilter({seg6:"", fp: el.dataset.fp, pay: el.dataset.pay, sp:"", tr:"", out:false, watch:false, hidden:false});
+    el.onclick = () => applyFilter({seg6:"", fp: el.dataset.fp, pay: el.dataset.pay, sp:"", tr:"", out:false, watch:false, hidden:false, multi:false, view:"customers"});
   });
 }
 

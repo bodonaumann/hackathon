@@ -1466,6 +1466,208 @@ assertEq(acctMatchesUmlaut.map(a => a.id), [{json.dumps(aid_umlaut)}], "Account 
         assert sproc.returncode == 0, f"Full dashboard JS syntax error:\n{sproc.stderr}"
 
 
+def test_overview_key_facts_bullets_and_customer_segment_decisions_issues_23_25(
+    tmp_path: Path,
+) -> None:
+    """Issues #23 & #25: Key-fact bullet hero, customer-only Overview, churn %, 4-tier cards, revenue/customer, concise AI & prominent campaigns."""
+    ds1_dir = tmp_path / "ov_base"
+    ds2_dir = tmp_path / "ov_stress"
+    generate_dataset(
+        customers_n=65, months=6, end_ym="2026-11", seed=303, out_dir=ds1_dir, scenario="baseline"
+    )
+    generate_dataset(
+        customers_n=65,
+        months=6,
+        end_ym="2026-11",
+        seed=304,
+        out_dir=ds2_dir,
+        scenario="recession-stress",
+    )
+    b1 = load_dataset(ds1_dir)
+    b2 = load_dataset(ds2_dir)
+    clf = CustomerClassifier(seed=303)
+    r1 = clf.fit_predict(b1)
+    r2 = clf.fit_predict(b2)
+
+    html = render_dashboard_html(
+        datasets={"Baseline 6M": (b1, r1), "Recession 6M": (b2, r2)}, max_accounts=25
+    )
+    payload = _extract_embedded_data(html)
+    ds = payload["datasets"]["Baseline 6M"]
+
+    # 1. Rename "Dining & Everyday Spend" -> "Everyday Spend" (no "Dining" in segment label)
+    assert payload["labels"]["DINING_EVERYDAY"] == "Everyday Spend"
+    assert "Dining" not in payload["labels"]["DINING_EVERYDAY"]
+
+    # 2. Portfolio churn risk, currency, reporting period, and customer-level alluvial parity
+    port = ds["portfolio"]
+    seg_cust_total = int(port["segmented_customers"])
+    assert seg_cust_total == len(b1.customers)
+    assert port["currency"] == "CHF"
+    assert "2026" in str(port["reporting_period"])
+    assert str(port["churn_risk_definition"]).strip()
+    assert 0 <= int(port["churn_risk_customers"]) <= seg_cust_total
+    assert port["churn_risk_pct"] == pytest.approx(
+        round(100.0 * int(port["churn_risk_customers"]) / seg_cust_total, 1), abs=0.15
+    )
+    assert port["total_revenue_chf"] > 0.0
+    assert port["revenue_per_customer_chf"] == pytest.approx(
+        round(float(port["total_revenue_chf"]) / seg_cust_total, 2), abs=0.05
+    )
+
+    # Customer-aligned Contract vs Real Payment Behavior (invariant to max_accounts=25 sampling!)
+    cust_alluv = ds["customer_alluvial"]
+    assert sum(int(v) for v in cust_alluv["counts"].values()) == seg_cust_total
+
+    # 3. Per-segment 4-tier card breakdown (Classic, Silver, Gold, Platinum), revenue ÷ customers, churn %, concise AI narrative
+    expected_tiers = ["Classic", "Silver", "Gold", "Platinum"]
+    for details_map in (ds["segment_details"], ds["rule_segment_details"]):
+        for seg_key, d in details_map.items():
+            tiers = d["card_tier_breakdown"]
+            assert [t["tier"] for t in tiers] == expected_tiers, f"Missing 4-tier breakdown on {seg_key}"
+            assert d["currency"] == "CHF"
+            assert d["reporting_period"] == port["reporting_period"]
+            assert "÷" in d["revenue_formula"] or "/" in d["revenue_formula"]
+            assert "churn_risk_pct" in d and 0.0 <= float(d["churn_risk_pct"]) <= 100.0
+
+            cust_n = int(d["customer_count"])
+            rev = float(d["segment_revenue_chf"])
+            assert rev >= 0.0
+            if cust_n > 0:
+                assert float(d["revenue_per_customer_chf"]) == pytest.approx(
+                    rev / cust_n, abs=0.06
+                )
+            else:
+                assert float(d["revenue_per_customer_chf"]) == 0.0
+
+            if int(d["account_count"]) > 0:
+                tier_sum = sum(float(t["share_pct"]) for t in tiers)
+                assert tier_sum == pytest.approx(100.0, abs=0.5)
+                # Concise narrative: 2..4 sentences, avoids repeating exact top customer count & total spend
+                narr = str(d["narrative_summary"]).strip()
+                assert 2 <= _count_sentences(narr) <= 4
+                assert f"{cust_n:,} customers" not in narr, (
+                    f"Narrative repeats top customer count for {seg_key}: {narr}"
+                )
+
+    # 4. CSS & DOM structure checks (Issue #23 bullet list + Issue #25 prominent campaign + customer-only Overview)
+    assert ".hero-facts" in html
+    assert ".seg-campaign-callout" in html
+    assert '<p class="hero-text">' not in html
+
+    node_bin = shutil.which("node")
+    if node_bin is not None:
+        m = re.search(r"<script>(.*)</script>", html, flags=re.DOTALL)
+        assert m is not None
+        # Execute real dashboard DOM render in Node stubbing minimal DOM elements
+        js_harness = f"""
+const elements = {{}};
+function makeEl(id) {{
+  return {{
+    id,
+    innerHTML: "",
+    textContent: "",
+    value: "",
+    checked: false,
+    hidden: false,
+    style: {{}},
+    dataset: {{}},
+    classList: {{ toggle() {{}}, add() {{}}, remove() {{}}, contains() {{ return false; }} }},
+    setAttribute() {{}},
+    getAttribute() {{ return null; }},
+    appendChild() {{}},
+    insertBefore() {{}},
+    addEventListener() {{}},
+    removeEventListener() {{}},
+    getBoundingClientRect() {{ return {{ width: 640, height: 420, left: 0, top: 0 }}; }},
+    getContext() {{ return new Proxy({{}}, {{ get: () => () => ({{ width: 24 }}) }}); }},
+    scrollIntoView() {{}},
+    querySelector() {{ return null; }},
+    querySelectorAll() {{ return []; }},
+  }};
+}}
+global.window = {{
+  addEventListener() {{}},
+  location: {{ protocol: "file:", hash: "", search: "", pathname: "/dashboard.html" }},
+  history: {{ pushState() {{}}, replaceState() {{}} }},
+}};
+global.location = global.window.location;
+global.history = global.window.history;
+global.requestAnimationFrame = () => {{}};
+global.document = {{
+  hidden: false,
+  documentElement: {{ getAttribute() {{ return "dark"; }}, setAttribute() {{}} }},
+  getElementById(id) {{
+    if (!elements[id]) elements[id] = makeEl(id);
+    return elements[id];
+  }},
+  querySelector() {{ return makeEl("qs"); }},
+  querySelectorAll() {{ return []; }},
+  createElement(tag) {{ return makeEl(tag); }},
+  addEventListener() {{}},
+}};
+{m.group(1)}
+
+// 1. Default render (no Compare vs reference selected)
+const hero1 = elements["heroTakeaway"].innerHTML;
+if (!hero1.includes('<ul class="hero-facts">')) throw new Error("Missing ul.hero-facts");
+if (hero1.includes("hero-text")) throw new Error("Legacy p.hero-text still rendered");
+if (hero1.toLowerCase().includes("multi-structure") || hero1.toLowerCase().includes("multi-account")) {{
+  throw new Error("Multi-structure breakdown leaked into Overview hero: " + hero1);
+}}
+const liCountNoRef = (hero1.match(/<li\\b/g) || []).length;
+if (liCountNoRef !== 4) throw new Error("Expected 4 key-fact bullets without Compare vs, got " + liCountNoRef);
+
+// KPI Grid on Overview must be customer-only (no Multi-Structures breakdown)
+const kpiHtml = elements["kpiGrid"].innerHTML;
+if (kpiHtml.toLowerCase().includes("multi-structure") || kpiHtml.includes(" multi<")) {{
+  throw new Error("Multi-structure breakdown leaked into Overview KPIs: " + kpiHtml);
+}}
+if (!kpiHtml.toLowerCase().includes("churn")) {{
+  throw new Error("Churn risk missing from Overview KPIs: " + kpiHtml);
+}}
+
+// Segment cards on Overview must show Classic, Silver, Gold, Platinum, CHF revenue + calculation, churn %, and campaign callout
+const segHtml = elements["seg6Grid"].innerHTML;
+for (const tier of ["Classic", "Silver", "Gold", "Platinum"]) {{
+  if (!segHtml.includes(tier)) throw new Error("Missing card tier " + tier + " in Overview seg6Grid");
+}}
+if (!segHtml.includes("seg-campaign-callout")) throw new Error("Missing prominent campaign callout in seg6Grid");
+if (!segHtml.includes("CHF") || (!segHtml.includes("÷") && !segHtml.includes("/ customer"))) {{
+  throw new Error("Missing CHF revenue per customer explanation in seg6Grid");
+}}
+
+// Alluvial on Overview must have zero 'accts' / 'accounts' label mismatch
+const alluvHtml = elements["alluvialBox"].innerHTML + elements["alluvialKpis"].innerHTML;
+if (alluvHtml.includes(" accts") || alluvHtml.includes("these accounts")) {{
+  throw new Error("Contract vs Behavior still has customer/account label mismatch: " + alluvHtml);
+}}
+
+// 2. Switching overviewSegMode to 'rules' updates heroTakeaway segment bullet
+overviewSegMode = "rules";
+renderHeroAndKPIs(DATA.datasets[currentDs]);
+const heroRules = elements["heroTakeaway"].innerHTML;
+if (!heroRules.includes("Rule-Based")) {{
+  throw new Error("Expected heroTakeaway segment bullet to reflect Rule-Based mode: " + heroRules);
+}}
+
+// 3. Enabling Compare vs reference dataset adds the 5th conditional comparison bullet
+refDs = "Recession 6M";
+renderHeroAndKPIs(DATA.datasets[currentDs]);
+const heroCmp = elements["heroTakeaway"].innerHTML;
+const liCountWithRef = (heroCmp.match(/<li\\b/g) || []).length;
+if (liCountWithRef !== 5) throw new Error("Expected 5 key-fact bullets with Compare vs active, got " + liCountWithRef);
+if (!heroCmp.includes("Recession 6M")) throw new Error("Expected refDs name in comparison bullet");
+"""
+        harness_p = tmp_path / "issues_23_25_dom.js"
+        harness_p.write_text(js_harness, encoding="utf-8")
+        proc = subprocess.run(
+            [node_bin, str(harness_p)], capture_output=True, text=True, check=False
+        )
+        assert proc.returncode == 0, f"Overview #23/#25 JS DOM verification failed:\n{proc.stderr}"
+
+
+
 
 
 
