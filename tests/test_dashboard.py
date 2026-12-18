@@ -1550,12 +1550,15 @@ def test_overview_key_facts_bullets_and_customer_segment_decisions_issues_23_25(
     cust_alluv = ds["customer_alluvial"]
     assert sum(int(v) for v in cust_alluv["counts"].values()) == seg_cust_total
 
-    # 3. Per-segment 4-tier card breakdown (Classic, Silver, Gold, Platinum), revenue ÷ customers, churn %, concise AI narrative
-    expected_tiers = ["Classic", "Silver", "Gold", "Platinum"]
+    # 3. Per-segment 3-tier card breakdown (Classic [incl. Silver], Gold, Platinum), revenue ÷ customers, churn %, concise AI narrative
+    expected_tiers = ["Classic", "Gold", "Platinum"]
     for details_map in (ds["segment_details"], ds["rule_segment_details"]):
         for seg_key, d in details_map.items():
             tiers = d["card_tier_breakdown"]
-            assert [t["tier"] for t in tiers] == expected_tiers, f"Missing 4-tier breakdown on {seg_key}"
+            assert [t["tier"] for t in tiers] == expected_tiers, f"Missing 3-tier breakdown on {seg_key}"
+            assert all(p["product"] in expected_tiers for p in d["card_products"])
+            assert "Silver" not in str(d["narrative_summary"])
+            assert "Silver" not in str(d["ai_insights"]["retention_upsell_strategy"])
             assert d["currency"] == "CHF"
             assert d["reporting_period"] == port["reporting_period"]
             assert "÷" in d["revenue_formula"] or "/" in d["revenue_formula"]
@@ -1664,10 +1667,25 @@ if (!kpiHtml.toLowerCase().includes("churn")) {{
   throw new Error("Churn risk missing from Overview KPIs: " + kpiHtml);
 }}
 
-// Segment cards on Overview must show Classic, Silver, Gold, Platinum, CHF revenue + calculation, churn %, and campaign callout
+// Segment cards on Overview + Segment Profiles + Comparison Table must show 3 tiers (Classic, Gold, Platinum) without Silver
 const segHtml = elements["seg6Grid"].innerHTML;
-for (const tier of ["Classic", "Silver", "Gold", "Platinum"]) {{
+for (const tier of ["Classic", "Gold", "Platinum"]) {{
   if (!segHtml.includes(tier)) throw new Error("Missing card tier " + tier + " in Overview seg6Grid");
+}}
+if (segHtml.includes("Silver")) throw new Error("Silver leaked into Overview seg6Grid: " + segHtml);
+if ((elements["overviewSegHint"].textContent || "").includes("Silver")) {{
+  throw new Error("Silver leaked into overviewSegHint: " + elements["overviewSegHint"].textContent);
+}}
+renderSegmentProfilesTab(DATA.datasets[currentDs]);
+if (elements["segDetailMetrics"].innerHTML.includes("Silver") || elements["segDetailMetrics"].innerHTML.includes("4-tier")) {{
+  throw new Error("Silver or 4-tier leaked into segDetailMetrics: " + elements["segDetailMetrics"].innerHTML);
+}}
+if (elements["segmentCompareTable"].innerHTML.includes("Silver")) {{
+  throw new Error("Silver leaked into segmentCompareTable: " + elements["segmentCompareTable"].innerHTML);
+}}
+renderRuleSegmentsTab(DATA.datasets[currentDs]);
+if (elements["ruleSegDetailMetrics"].innerHTML.toUpperCase().includes("SILVER")) {{
+  throw new Error("SILVER leaked into ruleSegDetailMetrics: " + elements["ruleSegDetailMetrics"].innerHTML);
 }}
 if (!segHtml.includes("seg-campaign-callout")) throw new Error("Missing prominent campaign callout in seg6Grid");
 if (!segHtml.includes("CHF") || (!segHtml.includes("÷") && !segHtml.includes("/ customer"))) {{
@@ -3450,4 +3468,46 @@ if (!cdAi.includes(">Risk<") || !cdAi.includes(">Opportunity<")) {{
             [node_bin, str(harness_p)], capture_output=True, text=True, check=False
         )
         assert proc.returncode == 0, f"Issue #39 JS DOM verification failed:\n{proc.stderr}"
+
+
+def test_classic_and_silver_merged_into_classic_tier_across_dashboard(tmp_path: Path) -> None:
+    """Classic and Silver raw card products merge additively into 'Classic' across the 3-tier dashboard contract."""
+    from hackathon.report.dashboard import CARD_TIER_ORDER, normalize_card_tier
+
+    assert CARD_TIER_ORDER == ("Classic", "Gold", "Platinum")
+    for raw_classic in ("CLASSIC", "SILVER", "  silver ", "Standard", "", None):
+        assert normalize_card_tier(raw_classic) == "Classic"
+    assert normalize_card_tier("GOLD") == "Gold"
+    assert normalize_card_tier("PLATINUM") == "Platinum"
+    assert normalize_card_tier("DIAMOND") == "Platinum"
+
+    ds_dir = tmp_path / "merge_classic_silver"
+    generate_dataset(
+        customers_n=45, months=6, end_ym="2026-11", seed=411, out_dir=ds_dir, scenario="baseline"
+    )
+    bundle = load_dataset(ds_dir)
+    assert (bundle.cards["product"].str.upper() == "SILVER").any()
+    assert (bundle.cards["product"].str.upper() == "CLASSIC").any()
+
+    res = CustomerClassifier(seed=411).fit_predict(bundle)
+    html = render_dashboard_html(datasets={"Merged": (bundle, res)})
+    ds = _extract_embedded_data(html)["datasets"]["Merged"]
+
+    raw_prods = bundle.cards["product"].astype(str).str.strip().str.upper()
+    expected_classic_cards = int(
+        (~raw_prods.str.contains("GOLD|PLATINUM|DIAMOND", regex=True)).sum()
+    )
+    expected_gold_cards = int(raw_prods.str.contains("GOLD", regex=False).sum())
+    expected_plat_cards = int(raw_prods.str.contains("PLATINUM|DIAMOND", regex=True).sum())
+
+    for details_map in (ds["segment_details"], ds["rule_segment_details"]):
+        tot_by_tier = {"Classic": 0, "Gold": 0, "Platinum": 0}
+        for d in details_map.values():
+            tiers = {t["tier"]: int(t["count"]) for t in d["card_tier_breakdown"]}
+            assert list(tiers.keys()) == ["Classic", "Gold", "Platinum"]
+            for k, v in tiers.items():
+                tot_by_tier[k] += v
+        assert tot_by_tier["Classic"] == expected_classic_cards
+        assert tot_by_tier["Gold"] == expected_gold_cards
+        assert tot_by_tier["Platinum"] == expected_plat_cards
 

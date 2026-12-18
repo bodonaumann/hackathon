@@ -1895,7 +1895,7 @@ _CHANNEL_ORDER: tuple[str, ...] = (
     "Cross-Border & FX",
 )
 
-CARD_TIER_ORDER: tuple[str, ...] = ("Classic", "Silver", "Gold", "Platinum")
+CARD_TIER_ORDER: tuple[str, ...] = ("Classic", "Gold", "Platinum")
 
 CHURN_RISK_DEFINITION: str = (
     "Sustained spend/frequency drop (Silent Attrition or >=30% spend decline) or >90 days inactive"
@@ -1908,14 +1908,12 @@ REVENUE_FORMULA_NOTE: str = (
 
 
 def normalize_card_tier(raw_product: Any) -> str:
-    """Map raw card product codes (CLASSIC/SILVER/GOLD/DIAMOND/PLATINUM) to the 4 canonical tiers."""
+    """Map raw card product codes (CLASSIC/SILVER/GOLD/DIAMOND/PLATINUM) to the 3 canonical tiers."""
     tok = str(raw_product or "").strip().upper()
     if "PLATINUM" in tok or "DIAMOND" in tok:
         return "Platinum"
     if "GOLD" in tok:
         return "Gold"
-    if "SILVER" in tok:
-        return "Silver"
     return "Classic"
 
 
@@ -2039,7 +2037,7 @@ def _compose_segment_narrative_and_insights(
         elif seg == "FREQUENT_SHOPPERS":
             s2 = (
                 f"High digital adoption ({round(digital_engagement_pct)}% online or mobile) and {round(full_pay_pct)}% full-pay "
-                f"create clear Gold/Silver tier and retail cashback upsell capacity."
+                f"create clear Gold tier and retail cashback upsell capacity."
             )
         elif seg == "TRAVEL_ORIENTED":
             s2 = (
@@ -2049,7 +2047,7 @@ def _compose_segment_narrative_and_insights(
         elif seg == "DINING_EVERYDAY":
             s2 = (
                 f"Steady habit usage ({round(full_pay_pct)}% full-pay and {round(avg_utilization_pct)}% limit used) "
-                f"supports Classic-to-Silver tier upgrades and mobile-wallet rewards."
+                f"supports Classic-to-Gold tier upgrades and mobile-wallet rewards."
             )
         elif seg == "DECLINING_ACTIVITY":
             s2 = (
@@ -2059,7 +2057,7 @@ def _compose_segment_narrative_and_insights(
         elif seg == "OTHERS":
             s2 = (
                 f"Balanced everyday activity ({round(full_pay_pct)}% full-pay and {round(digital_engagement_pct)}% digital) "
-                f"offers steady nurturing headroom toward Frequent Shoppers and Silver/Gold tiers."
+                f"offers steady nurturing headroom toward Frequent Shoppers and Gold tier."
             )
         else:
             s2 = (
@@ -2074,7 +2072,7 @@ def _compose_segment_narrative_and_insights(
         insights = {
             "campaign_offer": f"VIP Platinum Concierge & 2x Points on {cat_lbl}",
             "retention_upsell_strategy": (
-                f"Upgrade eligible Classic/Silver/Gold holders to Platinum and bundle partner perks "
+                f"Upgrade eligible Classic/Gold holders to Platinum and bundle partner perks "
                 f"({round(full_pay_pct)}% full-pay)"
             ),
             "risk": "Low credit risk; premium competitor poaching or annual-fee sensitivity if VIP perks underdeliver",
@@ -2087,7 +2085,7 @@ def _compose_segment_narrative_and_insights(
         insights = {
             "campaign_offer": f"3% Retail & E-Commerce Cashback Booster on {cat_lbl}",
             "retention_upsell_strategy": (
-                f"Cross-sell Silver/Gold shopping tiers with purchase protection ({round(digital_engagement_pct)}% digital)"
+                f"Cross-sell Gold shopping tier with purchase protection ({round(digital_engagement_pct)}% digital)"
             ),
             "risk": "Low credit risk; wallet fragmentation across rival retail cashback or BNPL cards",
             "opportunity": opp_txt,
@@ -2111,7 +2109,7 @@ def _compose_segment_narrative_and_insights(
         insights = {
             "campaign_offer": "Everyday Spend & TWINT 2x Points Booster",
             "retention_upsell_strategy": (
-                "Lock in top-of-wallet mobile usage and graduate Classic cardholders to Silver rewards"
+                "Lock in top-of-wallet mobile usage and graduate Classic cardholders to Gold rewards"
             ),
             "risk": "Low credit risk; debit or cash substitution on small everyday domestic tickets",
             "opportunity": opp_txt,
@@ -2135,7 +2133,7 @@ def _compose_segment_narrative_and_insights(
         insights = {
             "campaign_offer": f"Habit Builder Bonus — CHF 20 Cashback After 6 Purchases in {cat_lbl}",
             "retention_upsell_strategy": (
-                "Nudge occasional cardholders into monthly mobile-wallet usage and Silver tier benefits"
+                "Nudge occasional cardholders into monthly mobile-wallet usage and Gold tier benefits"
             ),
             "risk": "Moderate dormancy drift if occasional cardholders lack recurring monthly billing habits",
             "opportunity": opp_txt,
@@ -2662,13 +2660,13 @@ def _build_segment_analytics(
                     })
         top_category = categories_out[0]["category"] if categories_out else "None"
 
-        # Card products held by segment + canonical 4-tier breakdown (Classic, Silver, Gold, Platinum)
+        # Card products held by segment + canonical 3-tier breakdown (Classic [incl. Silver], Gold, Platinum)
         card_products_out: list[dict[str, Any]] = []
         if not cards_with_seg.empty:
-            raw_prods_s = cards_with_seg[cards_with_seg["_seg"] == seg]["product"]
+            raw_prods_s = cards_with_seg[cards_with_seg["_seg"] == seg]["product"].map(normalize_card_tier)
             c_sub = raw_prods_s.value_counts()
         elif acct_cnt > 0 and "product" in ctx.columns:
-            raw_prods_s = ctx.loc[seg_aids, "product"].astype(str).str.strip().replace("", "Standard")
+            raw_prods_s = ctx.loc[seg_aids, "product"].map(normalize_card_tier)
             c_sub = raw_prods_s.value_counts()
         else:
             raw_prods_s = pd.Series(dtype=str)
@@ -5464,7 +5462,6 @@ function riskColorForLevel(lvl) {
 function renderCardTierBreakdownHtml(tiers) {
   const list = (tiers && tiers.length) ? tiers : [
     { tier: "Classic", count: 0, share_pct: 0 },
-    { tier: "Silver", count: 0, share_pct: 0 },
     { tier: "Gold", count: 0, share_pct: 0 },
     { tier: "Platinum", count: 0, share_pct: 0 }
   ];
@@ -5479,7 +5476,7 @@ function renderCardTierBreakdownHtml(tiers) {
     return `<span class="seg-tier-pill" title="${esc(t.tier)}: ${t.count || 0} cards"><span class="dot" style="width:7px;height:7px;background:${col}"></span>${esc(t.tier)} <strong>${Number(t.share_pct || 0).toFixed(0)}%</strong></span>`;
   }).join("");
   return `<div class="seg-tier-wrap">
-    <div class="seg-tier-head"><span>Card-Type Mix (Cross-Sell / Upsell)</span><span>Classic · Silver · Gold · Platinum</span></div>
+    <div class="seg-tier-head"><span>Card-Type Mix (Cross-Sell / Upsell)</span><span>Classic · Gold · Platinum</span></div>
     <div class="seg-tier-bar">${barSegs}</div>
     <div class="seg-tier-pills">${pills}</div>
   </div>`;
@@ -5656,7 +5653,7 @@ function renderCustomerSegments(ds) {
   if (hintEl) {
     hintEl.textContent = isRuleMode
       ? `Customer-only view (${currLbl} · ${periodLbl}) · Rule priority: 1. High-Value > 2. Travel > 3. Frequent Shoppers > 4. Declining > 5. Others · Revenue = segment revenue ÷ distinct customers`
-      : `Customer-only view (${currLbl} · ${periodLbl}) · Churn risk %, Classic/Silver/Gold/Platinum card mix, CHF revenue (segment revenue ÷ distinct customers), and campaign recommendations`;
+      : `Customer-only view (${currLbl} · ${periodLbl}) · Churn risk %, Classic/Gold/Platinum card mix, CHF revenue (segment revenue ÷ distinct customers), and campaign recommendations`;
   }
 
   const shiftEl = document.getElementById("seg6ShiftTag");
@@ -6095,7 +6092,7 @@ function renderSegmentComparison(ds) {
     ["Tokens Used (Token_used / Card_used)", s => `<strong>${Number(details[s]?.token_used_pct || 0).toFixed(1)}%</strong> Token_used · <span style="color:var(--muted)">${Number(details[s]?.card_used_pct || 0).toFixed(1)}% Card_used</span>`],
     ["Customers Not Using Wallet / Token", s => `<strong>${Number(details[s]?.non_token_customer_count || 0).toLocaleString()}</strong> / ${Number(details[s]?.customer_count || 0).toLocaleString()} <span style="color:var(--muted)">(${Number(details[s]?.non_token_customer_pct || 0).toFixed(1)}% Card_used only)</span>`],
     ["Top Spend Category", s => esc(details[s]?.top_category || "—")],
-    ["Card Mix (Classic/Silver/Gold/Plat.)", s => (details[s]?.card_tier_breakdown || []).map(t => `${esc(t.tier)} ${Number(t.share_pct || 0).toFixed(0)}%`).join(" · ") || "—"],
+    ["Card Mix (Classic/Gold/Platinum)", s => (details[s]?.card_tier_breakdown || []).map(t => `${esc(t.tier)} ${Number(t.share_pct || 0).toFixed(0)}%`).join(" · ") || "—"],
     ["Repayment & Limit Used", s => `${(details[s]?.full_pay_pct || 0).toFixed(0)}% full-pay · ${(details[s]?.avg_utilization_pct || 0).toFixed(0)}% used`],
     ["Risk", s => {
       const ins = details[s]?.ai_insights || {};
@@ -6215,7 +6212,7 @@ function renderSegmentProfilesTab(ds) {
       <div class="seg-metric-card">
         <span>Card Breakdown (Cross-Sell / Upsell)</span>
         <strong style="font-size:13.5px">${esc(tierMixTxt)}</strong>
-        <small>4-tier card mix across segment customers</small>
+        <small>3-tier card mix across segment customers</small>
       </div>`;
   }
 
@@ -6414,7 +6411,7 @@ function renderRuleSegmentsTab(ds) {
 
   const metricsEl = document.getElementById("ruleSegDetailMetrics");
   if (metricsEl) {
-    const prodListTxt = (d.card_products || []).slice(0, 2).map(p => `${p.product} (${p.share_pct.toFixed(0)}%)`).join(", ") || "Standard";
+    const prodListTxt = (d.card_products || []).slice(0, 2).map(p => `${p.product} (${p.share_pct.toFixed(0)}%)`).join(", ") || "Classic";
     const trPct = Number(d.median_spend_trend_pct || 0);
     const trStr = `${trPct >= 0 ? "+" : ""}${trPct.toFixed(1)}%`;
     metricsEl.innerHTML = `
