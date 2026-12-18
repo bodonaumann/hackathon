@@ -1,6 +1,9 @@
 """Flowable BPMN 2.0 control plane client and task handlers."""
 
 from hackathon.workflow.flowable_client import (
+    CLEARING_BPMN_PATH,
+    CLEARING_DEPLOYMENT_NAME,
+    CLEARING_PROCESS_ID,
     DEFAULT_BPMN_PATH,
     DEFAULT_DEPLOYMENT_NAME,
     DEFAULT_TIMEOUT_S,
@@ -21,6 +24,9 @@ from hackathon.workflow.handlers import (
 
 __all__ = [
     "ALERT_ACTION_MAP",
+    "CLEARING_BPMN_PATH",
+    "CLEARING_DEPLOYMENT_NAME",
+    "CLEARING_PROCESS_ID",
     "DEFAULT_BPMN_PATH",
     "DEFAULT_DEPLOYMENT_NAME",
     "DEFAULT_TIMEOUT_S",

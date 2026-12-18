@@ -18,6 +18,7 @@ from psycopg import sql
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool, PoolTimeout
 
+from hackathon.contract.schema import ISO_MCC_LABELS, MCC_GROUP_LABELS
 from hackathon.live_contracts import (
     ALLOWED_CHANNELS,
     BUCKET_MS_MAP,
@@ -107,6 +108,7 @@ _CANONICAL_7_TABLE_DDL: tuple[str, ...] = (
         segment_code TEXT
     )
     """,
+    "ALTER TABLE accounts ADD COLUMN IF NOT EXISTS tla_id TEXT",
     "CREATE INDEX IF NOT EXISTS idx_accounts_customer ON accounts (customer_id)",
     "CREATE INDEX IF NOT EXISTS idx_accounts_segment ON accounts (segment_code)",
     """
@@ -143,6 +145,7 @@ _CANONICAL_7_TABLE_DDL: tuple[str, ...] = (
         CHECK (valid_to_date IS NULL OR valid_from_date IS NULL OR valid_to_date >= valid_from_date)
     )
     """,
+    "ALTER TABLE cards ADD COLUMN IF NOT EXISTS kost_path TEXT",
     "CREATE INDEX IF NOT EXISTS idx_cards_account ON cards (account_id)",
     "CREATE INDEX IF NOT EXISTS idx_cards_customer ON cards (customer_id)",
     """
@@ -200,6 +203,64 @@ _CANONICAL_7_TABLE_DDL: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_cleared_txns_card_hash ON cleared_transactions (card_number_hash) WHERE card_number_hash IS NOT NULL",
     "CREATE INDEX IF NOT EXISTS idx_cleared_txns_mcc ON cleared_transactions (mcc) WHERE mcc IS NOT NULL",
     "CREATE INDEX IF NOT EXISTS idx_cleared_txns_type ON cleared_transactions (txn_type_code)",
+    """
+    CREATE TABLE IF NOT EXISTS clearing_batches (
+        batch_id TEXT PRIMARY KEY,
+        clearing_date DATE NOT NULL,
+        file_name TEXT NOT NULL,
+        total_records INTEGER NOT NULL,
+        matched_count INTEGER NOT NULL,
+        unmatched_count INTEGER NOT NULL,
+        total_cleared_chf NUMERIC(14, 2) NOT NULL DEFAULT 0,
+        status TEXT NOT NULL CHECK (status IN ('COMPLETED', 'PARTIAL_EXCEPTIONS')),
+        created_ts_ms BIGINT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_clearing_batches_ts ON clearing_batches (created_ts_ms DESC)",
+    """
+    CREATE TABLE IF NOT EXISTS authorized_transactions (
+        auth_id TEXT PRIMARY KEY,
+        account_id TEXT NOT NULL,
+        card_number_hash TEXT,
+        txn_type_code TEXT NOT NULL,
+        auth_date DATE NOT NULL,
+        auth_time TIME,
+        txn_currency TEXT NOT NULL,
+        txn_amount NUMERIC(14, 2) NOT NULL,
+        posting_currency TEXT NOT NULL,
+        posting_amount NUMERIC(14, 2) NOT NULL,
+        debit_credit_code TEXT NOT NULL CHECK (debit_credit_code IN ('DEBT', 'CRED')),
+        mcc TEXT,
+        authorization_code TEXT NOT NULL,
+        merchant_id TEXT,
+        merchant_name TEXT,
+        merchant_city TEXT,
+        merchant_country TEXT,
+        terminal_id TEXT,
+        dcc_flag BOOLEAN NOT NULL DEFAULT FALSE,
+        status TEXT NOT NULL DEFAULT 'PENDING'
+            CHECK (status IN ('PENDING', 'MATCHED', 'UNMATCHED', 'EXPIRED')),
+        clearing_batch_id TEXT REFERENCES clearing_batches (batch_id),
+        matched_transaction_id TEXT,
+        created_ts_ms BIGINT NOT NULL,
+        cleared_ts_ms BIGINT
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_auth_txns_status_date ON authorized_transactions (status, auth_date, created_ts_ms DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_auth_txns_acct_code ON authorized_transactions (account_id, authorization_code)",
+    """
+    CREATE TABLE IF NOT EXISTS user_profiles (
+        username TEXT PRIMARY KEY,
+        display_name TEXT NOT NULL,
+        email TEXT NOT NULL DEFAULT '',
+        role TEXT NOT NULL DEFAULT 'VIEWER',
+        theme TEXT NOT NULL DEFAULT 'dark' CHECK (theme IN ('dark', 'light')),
+        default_speedup INTEGER NOT NULL DEFAULT 1,
+        notes TEXT NOT NULL DEFAULT '',
+        updated_ts_ms BIGINT NOT NULL
+    )
+    """,
+    "DROP VIEW IF EXISTS accounts_chf",
     """
     CREATE OR REPLACE VIEW accounts_chf AS
     SELECT
@@ -1252,6 +1313,21 @@ class PostgresStore:
             for r in rows
         ]
 
+    def fetch_merchant_categories(self) -> dict[str, dict[str, str]]:
+        mccs = dict(ISO_MCC_LABELS)
+        groups = dict(MCC_GROUP_LABELS)
+        with self._pool.connection() as conn:
+            rows = conn.execute(
+                "SELECT mcc, category_name, mcc_group, group_name FROM merchant_categories"
+            ).fetchall()
+        for r in rows:
+            code, cat, grp, gname = str(r[0]).strip(), str(r[1]).strip(), str(r[2]).strip(), str(r[3]).strip()
+            if code and cat:
+                mccs[code] = cat
+            if grp and gname:
+                groups[grp] = gname
+        return {"mccs": mccs, "groups": groups}
+
     def canonical_dataset_summary(self) -> dict[str, Any]:
         counts: dict[str, int] = {}
         with self._pool.connection() as conn:
@@ -1300,6 +1376,366 @@ class PostgresStore:
                 "statement_math_ok_count": stmt_ok,
                 "statement_math_ok_rate": round(stmt_ok / stmt_n, 6) if stmt_n else 1.0,
             },
+        }
+
+    def save_authorized_transactions(self, txns: Sequence[dict[str, Any]]) -> int:
+        if not txns:
+            return 0
+        params = [
+            (
+                str(t["auth_id"]),
+                str(t["account_id"]),
+                str(t["card_number_hash"]) if t.get("card_number_hash") else None,
+                str(t["txn_type_code"]),
+                str(t["auth_date"]),
+                str(t["auth_time"]) if t.get("auth_time") else None,
+                str(t.get("txn_currency") or "756"),
+                float(t["txn_amount"]),
+                str(t.get("posting_currency") or "756"),
+                float(t["posting_amount"]),
+                str(t.get("debit_credit_code") or "DEBT"),
+                str(t["mcc"]) if t.get("mcc") else None,
+                str(t["authorization_code"]),
+                str(t["merchant_id"]) if t.get("merchant_id") else None,
+                str(t["merchant_name"]) if t.get("merchant_name") else None,
+                str(t["merchant_city"]) if t.get("merchant_city") else None,
+                str(t["merchant_country"]) if t.get("merchant_country") else None,
+                str(t["terminal_id"]) if t.get("terminal_id") else None,
+                bool(t.get("dcc_flag", False)),
+                str(t.get("status") or "PENDING"),
+                int(t["created_ts_ms"]),
+            )
+            for t in txns
+        ]
+        with self._pool.connection() as conn, conn.transaction(), conn.cursor() as cur:
+            cur.executemany(
+                """
+                INSERT INTO authorized_transactions (
+                    auth_id, account_id, card_number_hash, txn_type_code, auth_date, auth_time,
+                    txn_currency, txn_amount, posting_currency, posting_amount, debit_credit_code,
+                    mcc, authorization_code, merchant_id, merchant_name, merchant_city,
+                    merchant_country, terminal_id, dcc_flag, status, created_ts_ms
+                )
+                VALUES (
+                    %s, %s, %s, %s, %s::date, %s::time,
+                    %s, %s, %s, %s, %s,
+                    %s, %s, %s, %s, %s,
+                    %s, %s, %s, %s, %s
+                )
+                ON CONFLICT (auth_id) DO NOTHING
+                """,
+                params,
+            )
+            return cur.rowcount if cur.rowcount and cur.rowcount > 0 else len(params)
+
+    def list_authorized_transactions(
+        self, *, status: str | None = None, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        with self._pool.connection() as conn:
+            if status is not None:
+                rows = conn.execute(
+                    """
+                    SELECT auth_id, account_id, card_number_hash, txn_type_code,
+                           auth_date::text, auth_time::text, txn_currency, txn_amount::float8,
+                           posting_currency, posting_amount::float8, debit_credit_code, mcc,
+                           authorization_code, merchant_id, merchant_name, merchant_city,
+                           merchant_country, terminal_id, dcc_flag, status, clearing_batch_id,
+                           matched_transaction_id, created_ts_ms, cleared_ts_ms
+                    FROM authorized_transactions
+                    WHERE status = %s
+                    ORDER BY created_ts_ms DESC, auth_id DESC
+                    LIMIT %s
+                    """,
+                    (status, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT auth_id, account_id, card_number_hash, txn_type_code,
+                           auth_date::text, auth_time::text, txn_currency, txn_amount::float8,
+                           posting_currency, posting_amount::float8, debit_credit_code, mcc,
+                           authorization_code, merchant_id, merchant_name, merchant_city,
+                           merchant_country, terminal_id, dcc_flag, status, clearing_batch_id,
+                           matched_transaction_id, created_ts_ms, cleared_ts_ms
+                    FROM authorized_transactions
+                    ORDER BY created_ts_ms DESC, auth_id DESC
+                    LIMIT %s
+                    """,
+                    (limit,),
+                ).fetchall()
+        cols = (
+            "auth_id", "account_id", "card_number_hash", "txn_type_code",
+            "auth_date", "auth_time", "txn_currency", "txn_amount",
+            "posting_currency", "posting_amount", "debit_credit_code", "mcc",
+            "authorization_code", "merchant_id", "merchant_name", "merchant_city",
+            "merchant_country", "terminal_id", "dcc_flag", "status", "clearing_batch_id",
+            "matched_transaction_id", "created_ts_ms", "cleared_ts_ms",
+        )
+        return [dict(zip(cols, r, strict=True)) for r in rows]
+
+    def run_clearing_batch(
+        self,
+        *,
+        batch_id: str,
+        clearing_date: str,
+        file_name: str,
+        clearing_records: Sequence[dict[str, Any]],
+        now_ms: int,
+    ) -> dict[str, Any]:
+        matched_count = 0
+        unmatched_count = 0
+        total_cleared_chf = 0.0
+        unmatched_items: list[dict[str, Any]] = []
+
+        with self._pool.connection() as conn, conn.transaction(), conn.cursor() as cur:
+            # Insert batch header first so authorized_transactions FK can reference batch_id.
+            cur.execute(
+                """
+                INSERT INTO clearing_batches (
+                    batch_id, clearing_date, file_name, total_records,
+                    matched_count, unmatched_count, total_cleared_chf, status, created_ts_ms
+                )
+                VALUES (%s, %s::date, %s, %s, 0, 0, 0, 'COMPLETED', %s)
+                ON CONFLICT (batch_id) DO NOTHING
+                """,
+                (batch_id, clearing_date, file_name, len(clearing_records), now_ms),
+            )
+
+            # Preload valid FK lookup sets so matched authorizations move cleanly into cleared_transactions.
+            valid_accts = {r[0] for r in cur.execute("SELECT account_id FROM accounts").fetchall()}
+            valid_types = {r[0] for r in cur.execute("SELECT txn_type_code FROM txn_type_codes").fetchall()}
+            valid_mccs = {r[0] for r in cur.execute("SELECT mcc FROM merchant_categories").fetchall()}
+            valid_cards = {r[0] for r in cur.execute("SELECT card_number_hash FROM cards").fetchall()}
+
+            for idx, item in enumerate(clearing_records, start=1):
+                acct_id = str(item.get("account_id", ""))
+                auth_code = str(item.get("authorization_code", ""))
+                clr_amt = float(item.get("posting_amount", 0.0))
+                row = cur.execute(
+                    """
+                    SELECT auth_id, card_number_hash, txn_type_code, auth_date::text,
+                           auth_time::text, txn_currency, txn_amount::float8, posting_currency,
+                           posting_amount::float8, debit_credit_code, mcc, merchant_id,
+                           merchant_name, merchant_city, merchant_country, terminal_id, dcc_flag
+                    FROM authorized_transactions
+                    WHERE status = 'PENDING' AND account_id = %s AND authorization_code = %s
+                    ORDER BY created_ts_ms ASC
+                    LIMIT 1
+                    """,
+                    (acct_id, auth_code),
+                ).fetchone()
+
+                if row is not None and abs(float(row[8]) - clr_amt) <= max(0.05, 0.05 * float(row[8])):
+                    auth_id = str(row[0])
+                    txn_id = str(item.get("transaction_id") or f"CLR-{batch_id}-{idx:06d}")
+                    card_hash = row[1] if row[1] in valid_cards else None
+                    mcc = row[10] if row[10] in valid_mccs else None
+                    txn_type = str(row[2])
+
+                    if acct_id in valid_accts and txn_type in valid_types:
+                        cur.execute(
+                            """
+                            INSERT INTO cleared_transactions (
+                                transaction_id, account_id, txn_type_code, txn_date, txn_currency,
+                                txn_amount, posting_currency, posting_amount, card_number_hash,
+                                debit_credit_code, mcc, on_statement_flag, txn_time,
+                                txn_description, posting_date, authorization_code, merchant_id,
+                                merchant_name, merchant_city, merchant_country, terminal_id, dcc_flag
+                            )
+                            VALUES (
+                                %s, %s, %s, %s::date, %s,
+                                %s, %s, %s, %s,
+                                %s, %s, TRUE, %s::time,
+                                %s, %s::date, %s, %s,
+                                %s, %s, %s, %s, %s
+                            )
+                            ON CONFLICT (transaction_id) DO NOTHING
+                            """,
+                            (
+                                txn_id, acct_id, txn_type, row[3], row[5],
+                                row[6], row[7], clr_amt, card_hash,
+                                row[9], mcc, row[4],
+                                row[12] or "", clearing_date, auth_code, row[11],
+                                row[12], row[13], row[14], row[15], bool(row[16]),
+                            ),
+                        )
+
+                    cur.execute(
+                        """
+                        UPDATE authorized_transactions
+                        SET status = 'MATCHED',
+                            clearing_batch_id = %s,
+                            matched_transaction_id = %s,
+                            cleared_ts_ms = %s
+                        WHERE auth_id = %s
+                        """,
+                        (batch_id, txn_id, now_ms, auth_id),
+                    )
+                    matched_count += 1
+                    total_cleared_chf += clr_amt
+                else:
+                    if row is not None:
+                        cur.execute(
+                            """
+                            UPDATE authorized_transactions
+                            SET status = 'UNMATCHED', clearing_batch_id = %s
+                            WHERE auth_id = %s
+                            """,
+                            (batch_id, str(row[0])),
+                        )
+                    unmatched_count += 1
+                    unmatched_items.append(
+                        {
+                            "account_id": acct_id,
+                            "authorization_code": auth_code,
+                            "auth_amount_chf": round(float(row[8]), 2) if row is not None else None,
+                            "clearing_amount_chf": round(clr_amt, 2),
+                            "variance_chf": round(clr_amt - float(row[8]), 2)
+                            if row is not None
+                            else round(clr_amt, 2),
+                            "merchant_name": str(row[12] or "") if row is not None else "",
+                            "auth_date": str(row[3] or clearing_date)
+                            if row is not None
+                            else clearing_date,
+                            "reason": "AMOUNT_VARIANCE" if row is not None else "NO_MATCHING_AUTH",
+                        }
+                    )
+
+            status = "PARTIAL_EXCEPTIONS" if unmatched_count > 0 else "COMPLETED"
+            cur.execute(
+                """
+                UPDATE clearing_batches
+                SET matched_count = %s,
+                    unmatched_count = %s,
+                    total_cleared_chf = %s,
+                    status = %s
+                WHERE batch_id = %s
+                """,
+                (matched_count, unmatched_count, round(total_cleared_chf, 2), status, batch_id),
+            )
+
+        return {
+            "batch_id": batch_id,
+            "clearing_date": clearing_date,
+            "file_name": file_name,
+            "total_records": len(clearing_records),
+            "matched_count": matched_count,
+            "unmatched_count": unmatched_count,
+            "total_cleared_chf": round(total_cleared_chf, 2),
+            "status": status,
+            "created_ts_ms": now_ms,
+            "unmatched_items": unmatched_items,
+        }
+
+    def clearing_summary(self, *, limit: int = 10) -> dict[str, Any]:
+        with self._pool.connection() as conn:
+            agg = conn.execute(
+                """
+                SELECT
+                    COALESCE(SUM(CASE WHEN status = 'PENDING' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN status = 'PENDING' THEN posting_amount ELSE 0 END), 0)::float8,
+                    COALESCE(SUM(CASE WHEN status = 'MATCHED' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN status = 'UNMATCHED' THEN 1 ELSE 0 END), 0)
+                FROM authorized_transactions
+                """
+            ).fetchone()
+            clr_cnt = conn.execute("SELECT COUNT(*) FROM cleared_transactions").fetchone()
+            batch_rows = conn.execute(
+                """
+                SELECT batch_id, clearing_date::text, file_name, total_records,
+                       matched_count, unmatched_count, total_cleared_chf::float8,
+                       status, created_ts_ms
+                FROM clearing_batches
+                ORDER BY created_ts_ms DESC
+                LIMIT %s
+                """,
+                (limit,),
+            ).fetchall()
+        b_cols = (
+            "batch_id", "clearing_date", "file_name", "total_records",
+            "matched_count", "unmatched_count", "total_cleared_chf",
+            "status", "created_ts_ms",
+        )
+        return {
+            "pending_count": int(agg[0]) if agg else 0,
+            "pending_chf": round(float(agg[1]), 2) if agg else 0.0,
+            "matched_count": int(agg[2]) if agg else 0,
+            "unmatched_count": int(agg[3]) if agg else 0,
+            "cleared_total_count": int(clr_cnt[0]) if clr_cnt else 0,
+            "recent_batches": [dict(zip(b_cols, r, strict=True)) for r in batch_rows],
+            "recent_pending": self.list_authorized_transactions(status="PENDING", limit=limit),
+        }
+
+    def next_clearing_sequence(self, clearing_date: str) -> int:
+        with self._pool.connection() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM clearing_batches WHERE clearing_date = %s::date",
+                (clearing_date,),
+            ).fetchone()
+            return (int(row[0]) if row else 0) + 1
+
+    def get_user_profile(self, username: str) -> dict[str, Any] | None:
+        uname = username.strip().lower()
+        with self._pool.connection() as conn:
+            row = conn.execute(
+                """
+                SELECT username, display_name, email, role, theme, default_speedup,
+                       notes, updated_ts_ms
+                FROM user_profiles
+                WHERE username = %s
+                """,
+                (uname,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "username": str(row[0]),
+            "display_name": str(row[1]),
+            "email": str(row[2]),
+            "role": str(row[3]),
+            "theme": str(row[4]),
+            "default_speedup": int(row[5]),
+            "notes": str(row[6]),
+            "updated_ts_ms": int(row[7]),
+        }
+
+    def upsert_user_profile(self, profile: dict[str, Any]) -> dict[str, Any]:
+        uname = str(profile["username"]).strip().lower()
+        display_name = str(profile.get("display_name") or uname).strip()
+        email = str(profile.get("email") or "").strip()
+        role = str(profile.get("role") or "VIEWER").strip().upper()
+        theme = "light" if str(profile.get("theme", "dark")).lower() == "light" else "dark"
+        default_speedup = max(1, int(profile.get("default_speedup", 1)))
+        notes = str(profile.get("notes") or "")[:500]
+        updated_ts_ms = int(profile.get("updated_ts_ms") or int(time.time() * 1000))
+        with self._pool.connection() as conn, conn.transaction():
+            conn.execute(
+                """
+                INSERT INTO user_profiles (
+                    username, display_name, email, role, theme, default_speedup,
+                    notes, updated_ts_ms
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (username) DO UPDATE SET
+                    display_name = EXCLUDED.display_name,
+                    email = EXCLUDED.email,
+                    role = EXCLUDED.role,
+                    theme = EXCLUDED.theme,
+                    default_speedup = EXCLUDED.default_speedup,
+                    notes = EXCLUDED.notes,
+                    updated_ts_ms = EXCLUDED.updated_ts_ms
+                """,
+                (uname, display_name, email, role, theme, default_speedup, notes, updated_ts_ms),
+            )
+        return {
+            "username": uname,
+            "display_name": display_name,
+            "email": email,
+            "role": role,
+            "theme": theme,
+            "default_speedup": default_speedup,
+            "notes": notes,
+            "updated_ts_ms": updated_ts_ms,
         }
 
     def notify_channel(self, payload: dict[str, Any], channel: str = "hackathon_events") -> None:

@@ -107,7 +107,17 @@ services:
       INGEST_TOKEN: ${INGEST_TOKEN:?INGEST_TOKEN must be set}
       INTERNAL_BPMN_TOKEN: ${INTERNAL_BPMN_TOKEN:?INTERNAL_BPMN_TOKEN must be set}
       ADMIN_TOKEN: ${ADMIN_TOKEN:-}
+      INSPECTOR_URL: http://backend:8080
+      INSPECTOR_PUBLIC_URL: ${INSPECTOR_PUBLIC_URL:-https://pi-hackathon.naumann.cloud}
+      PGADMIN_PUBLIC_URL: ${PGADMIN_PUBLIC_URL:-https://pgadmin-hackathon.naumann.cloud}
+      INSPECTOR_API_USER: ${INSPECTOR_API_USER:-operator}
+      INSPECTOR_API_PASSWORD: ${INSPECTOR_DEV_PASSWORD:-}
+      SESSION_SECRET: ${INTERNAL_BPMN_TOKEN:?INTERNAL_BPMN_TOKEN must be set}
       DEMO_GENERATOR_ENABLED: ${DEMO_GENERATOR_ENABLED:-true}
+      VLM_GATE_URL: ${VLM_GATE_URL:-http://vlm-relay:8791/vlm}
+      VLM_API_KEY: ${VLM_API_KEY:-}
+      WORKSPACE_AGENT_INTERNAL_URL: ${WORKSPACE_AGENT_INTERNAL_URL:-http://vlm-relay:8791/workspace}
+      WORKSPACE_AGENT_TOKEN: ${WORKSPACE_AGENT_TOKEN:-}
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"]
       interval: 15s
@@ -121,6 +131,191 @@ services:
         max-file: "3"
     networks:
       - hackathon_internal
+
+  vlm-relay:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.api
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 128m
+    cpus: "0.5"
+    pids_limit: 32
+    tmpfs:
+      - /tmp:size=8m,noexec,nosuid,nodev
+    command:
+      - python
+      - -m
+      - hackathon.server.vlm_gate
+      - relay
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8791"
+    environment:
+      VLM_UPSTREAM_URL: ${VLM_UPSTREAM_URL:-}
+      WORKSPACE_AGENT_URL: ${WORKSPACE_AGENT_URL:-}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8791/healthz', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - hackathon_internal
+      - vlm_egress
+
+  inspector-bff:
+    image: ghcr.io/x3kcl/process-inspector-bff@sha256:f569ef4a4805ca542a1a3bde56254d4edf891eb69d04acb1bb3ffc6e35f7a0b5
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      flowable:
+        condition: service_healthy
+    environment:
+      SERVER_PORT: "8080"
+      SERVER_FORWARD_HEADERS_STRATEGY: framework
+      SPRING_PROFILES_ACTIVE: hackathon
+      INSPECTOR_DB_URL: jdbc:postgresql://db:5432/${POSTGRES_DB:-hackathon}?currentSchema=inspector
+      INSPECTOR_DB_USER: ${POSTGRES_USER:-hackathon}
+      INSPECTOR_DB_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
+      INSPECTOR_ENGINE_7_BASE_URL: http://flowable:8080/flowable-rest/service
+      FLOWABLE_USER: ${FLOWABLE_USER:-rest-admin}
+      ENGINE_7_PASSWORD: ${FLOWABLE_PASSWORD:?FLOWABLE_PASSWORD must be set}
+      INSPECTOR_DEV_PASSWORD: ${INSPECTOR_DEV_PASSWORD:-}
+      INSPECTOR_SESSION_COOKIE_DOMAIN: ${INSPECTOR_SESSION_COOKIE_DOMAIN:-naumann.cloud}
+    volumes:
+      - ./inspector-hackathon.yml:/app/config/application-hackathon.yml:ro
+    mem_limit: 512m
+    cpus: "1.0"
+    pids_limit: 128
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/actuator/health"]
+      interval: 15s
+      timeout: 5s
+      start_period: 45s
+      retries: 5
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      hackathon_internal:
+        aliases:
+          - backend
+
+  inspector-web:
+    image: ghcr.io/x3kcl/process-inspector-web@sha256:f35816f9a7c362cac59912550a2b75de78a5c6786b8ac0d59068b265de345bf2
+    restart: unless-stopped
+    depends_on:
+      inspector-bff:
+        condition: service_healthy
+    mem_limit: 128m
+    cpus: "0.5"
+    pids_limit: 64
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/"]
+      interval: 15s
+      timeout: 5s
+      start_period: 5s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - docker_discovery
+      - hackathon_internal
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=docker_discovery"
+      - "traefik.http.routers.hackathon-inspector.entrypoints=websecure"
+      - "traefik.http.routers.hackathon-inspector.rule=Host(`pi-hackathon.naumann.cloud`)"
+      - "traefik.http.routers.hackathon-inspector.tls.certresolver=mytlschallenge"
+      - "traefik.http.services.hackathon-inspector.loadbalancer.server.port=80"
+
+  pgadmin:
+    image: dpage/pgadmin4:9.20.0
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    cpus: "1.0"
+    pids_limit: 128
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    environment:
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_DEFAULT_EMAIL:-pgadmin-internal@naumann.cloud}
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_DEFAULT_PASSWORD:-}
+      INSPECTOR_DEV_PASSWORD: ${INSPECTOR_DEV_PASSWORD:-}
+      INTERNAL_BPMN_TOKEN: ${INTERNAL_BPMN_TOKEN:?INTERNAL_BPMN_TOKEN must be set}
+      PGADMIN_SESSION_COOKIE_DOMAIN: ${INSPECTOR_SESSION_COOKIE_DOMAIN:-naumann.cloud}
+      POSTGRES_DB: ${POSTGRES_DB:-hackathon}
+      POSTGRES_USER: ${POSTGRES_USER:-hackathon}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
+      PGADMIN_LISTEN_ADDRESS: "0.0.0.0"
+      PGADMIN_LISTEN_PORT: "8080"
+      PGADMIN_DISABLE_POSTFIX: "true"
+      PGADMIN_REPLACE_SERVERS_ON_STARTUP: "False"
+      PGADMIN_CONFIG_SERVER_MODE: "True"
+      PGADMIN_CONFIG_AUTHENTICATION_SOURCES: "['webserver']"
+      PGADMIN_CONFIG_WEBSERVER_AUTO_CREATE_USER: "True"
+      PGADMIN_CONFIG_WEBSERVER_REMOTE_USER: "'X-Forwarded-User'"
+      PGADMIN_CONFIG_WEBSERVER_REMOTE_USER_FROM_HEADER: "True"
+      PGADMIN_CONFIG_WEBSERVER_TRUSTED_PROXIES: "['172.16.0.0/12', '10.0.0.0/8', '192.168.0.0/16', '::ffff:172.16.0.0/108', '::ffff:10.0.0.0/104', '::ffff:192.168.0.0/112']"
+      PGADMIN_CONFIG_ENHANCED_COOKIE_PROTECTION: "False"
+      PGADMIN_CONFIG_CHECK_EMAIL_DELIVERABILITY: "False"
+    entrypoint: ["/venv/bin/python3", "/pgadmin-bootstrap.py"]
+    volumes:
+      - ./pgadmin-bootstrap.py:/pgadmin-bootstrap.py:ro
+      - hackathon_pgadmin:/var/lib/pgadmin
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/misc/ping"]
+      interval: 15s
+      timeout: 5s
+      start_period: 90s
+      retries: 5
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - docker_discovery
+      - hackathon_internal
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=docker_discovery"
+      - "traefik.http.routers.hackathon-pgadmin.entrypoints=websecure"
+      - "traefik.http.routers.hackathon-pgadmin.rule=Host(`pgadmin-hackathon.naumann.cloud`)"
+      - "traefik.http.routers.hackathon-pgadmin.tls.certresolver=mytlschallenge"
+      - "traefik.http.routers.hackathon-pgadmin.middlewares=hackathon-pgadmin-sso"
+      - "traefik.http.middlewares.hackathon-pgadmin-sso.forwardauth.address=http://hackathon-web-1:8080/api/auth/pgadmin-sso"
+      - "traefik.http.middlewares.hackathon-pgadmin-sso.forwardauth.trustForwardHeader=true"
+      - "traefik.http.middlewares.hackathon-pgadmin-sso.forwardauth.authResponseHeaders=X-Forwarded-User,X-Pgadmin-Webserver-Secret"
+      - "traefik.http.services.hackathon-pgadmin.loadbalancer.server.port=8080"
 
   web:
     image: nginxinc/nginx-unprivileged:1.27-alpine
@@ -169,9 +364,11 @@ services:
 
 volumes:
   hackathon_pgdata:
+  hackathon_pgadmin:
 
 networks:
   docker_discovery:
     external: true
   hackathon_internal:
     internal: true
+  vlm_egress: {}

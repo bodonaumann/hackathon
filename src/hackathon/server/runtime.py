@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import os
 import threading
@@ -10,9 +11,11 @@ import time
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 
 import anyio
+import httpx
 
 from hackathon.live_contracts import (
     ALLOWED_SCENARIOS,
@@ -23,6 +26,7 @@ from hackathon.live_contracts import (
     PortfolioSnapshotEvent,
     TxnEvent,
 )
+from hackathon.server.auth import AuthService
 from hackathon.server.sse import (
     DEFAULT_CLIENT_QUEUE_SIZE,
     DEFAULT_KEEPALIVE_S,
@@ -30,6 +34,7 @@ from hackathon.server.sse import (
     DEFAULT_REPLAY_CAP,
     SseHub,
 )
+from hackathon.server.vlm_gate import VlmGateClient
 from hackathon.store import EventStore, InMemoryEventStore, PostgresStore
 from hackathon.stream.alerts import AlertDetector
 from hackathon.stream.fraud import (
@@ -46,6 +51,9 @@ from hackathon.stream.generator import (
 )
 from hackathon.stream.scorer import TwoSpeedScorer
 from hackathon.workflow import (
+    CLEARING_BPMN_PATH,
+    CLEARING_DEPLOYMENT_NAME,
+    CLEARING_PROCESS_ID,
     DEFAULT_BPMN_PATH,
     PROCESS_ID,
     BpmnCallbackDelegate,
@@ -59,6 +67,7 @@ logger = logging.getLogger(__name__)
 
 _MAX_PENDING_RUN_STATES = 64
 _SEED_MAX_EPOCH_MS = 4_102_444_800_000
+ALLOWED_SPEEDUPS: tuple[int, ...] = (1, 60, 3600, 14400, 86400)
 
 
 def _env_str(env: Mapping[str, str], key: str, default: str = "") -> str:
@@ -120,6 +129,17 @@ class ServerConfig:
     alert_cooldown_s: float = 300.0
     initial_scenario: str = "baseline"
     seed: int = 2026
+    inspector_url: str = ""
+    inspector_public_url: str = ""
+    pgadmin_public_url: str = ""
+    inspector_api_user: str = "operator"
+    inspector_api_password: str = field(default="", repr=False)
+    session_secret: str = field(default="", repr=False)
+    dev_users_password: str = field(default="", repr=False)
+    vlm_gate_url: str = ""
+    vlm_api_key: str = field(default="", repr=False)
+    workspace_agent_url: str = ""
+    workspace_agent_token: str = field(default="", repr=False)
 
     def __post_init__(self) -> None:
         if self.initial_scenario not in ALLOWED_SCENARIOS:
@@ -161,6 +181,22 @@ class ServerConfig:
             alert_cooldown_s=_env_float(env, "ALERT_COOLDOWN_S", 300.0, min_val=0.0),
             initial_scenario=_env_str(env, "INITIAL_SCENARIO", "baseline"),
             seed=_env_int(env, "DEMO_SEED", 2026, min_val=0),
+            inspector_url=_env_str(env, "INSPECTOR_URL"),
+            inspector_public_url=_env_str(env, "INSPECTOR_PUBLIC_URL"),
+            pgadmin_public_url=_env_str(env, "PGADMIN_PUBLIC_URL"),
+            inspector_api_user=_env_str(env, "INSPECTOR_API_USER", "operator"),
+            inspector_api_password=_env_str(env, "INSPECTOR_API_PASSWORD")
+            or _env_str(env, "INSPECTOR_DEV_PASSWORD"),
+            session_secret=_env_str(env, "SESSION_SECRET")
+            or _env_str(env, "INTERNAL_BPMN_TOKEN")
+            or _env_str(env, "ADMIN_TOKEN"),
+            dev_users_password=_env_str(env, "DEV_USERS_PASSWORD")
+            or _env_str(env, "INSPECTOR_DEV_PASSWORD"),
+            vlm_gate_url=_env_str(env, "VLM_GATE_URL") or _env_str(env, "VLM_UPSTREAM_URL"),
+            vlm_api_key=_env_str(env, "VLM_API_KEY") or _env_str(env, "HACKATHON_LLM_API_KEY"),
+            workspace_agent_url=_env_str(env, "WORKSPACE_AGENT_INTERNAL_URL")
+            or _env_str(env, "WORKSPACE_AGENT_URL"),
+            workspace_agent_token=_env_str(env, "WORKSPACE_AGENT_TOKEN"),
         )
 
 
@@ -226,6 +262,26 @@ class LiveRuntime:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._surge_bpmn_inflight = False
         self._started = False
+        now_ms = int(time.time() * 1000)
+        self._speedup: int = 1
+        self._sim_anchor_real_ms: int = now_ms
+        self._sim_anchor_sim_ms: int = now_ms
+        self._last_clearing_sim_day: str = datetime.fromtimestamp(
+            now_ms / 1000.0, tz=UTC
+        ).strftime("%Y-%m-%d")
+        self._clearing_seq: int = 0
+        self._local_tasks: dict[str, dict[str, Any]] = {}
+        self.auth = AuthService(
+            inspector_url=self.config.inspector_url,
+            session_secret=self.config.session_secret,
+            dev_password=self.config.dev_users_password,
+        )
+        self.vlm_gate = VlmGateClient(
+            vlm_gate_url=self.config.vlm_gate_url,
+            vlm_api_key=self.config.vlm_api_key,
+            workspace_agent_url=self.config.workspace_agent_url,
+            workspace_agent_token=self.config.workspace_agent_token,
+        )
 
         self.bpmn_handlers = BpmnTaskHandlers(
             delegate=BpmnCallbackDelegate(
@@ -524,6 +580,11 @@ class LiveRuntime:
         if not broadcast:
             return result
 
+        # Generated live transactions enter authorized_transactions as PENDING until daily clearing matches them.
+        sim_ms = self.sim_now_ms()
+        auth_rows = [self._event_to_authorized_txn(ev, sim_ms) for ev in inserted_events]
+        self.store.save_authorized_transactions(auth_rows)
+
         now_ms = max(ev.ts_ms for ev in inserted_events)
         with self._lock:
             prev_state = self.fraud_surge_monitor.state
@@ -648,9 +709,425 @@ class LiveRuntime:
             or int(rc.get("newAlertCount", 0)) > 0
         ):
             self.bpmn_handlers.handle_triage_alerts(ctx)
+            # In-process fallback also opens a local human review task mirroring Flowable's userTask.
+            self._create_local_task(
+                name="Review Alert Case",
+                task_key="review_triaged_alerts",
+                process_instance_id=run_id,
+                process_definition_key=PROCESS_ID,
+                description=f"Review triaged alerts for scenario {scenario} (trigger={trigger})",
+                variables={"scenario": scenario, "trigger": trigger},
+            )
             return "alert"
         self.bpmn_handlers.handle_publish_snapshot(ctx)
         return "normal"
+
+    # -----------------------------------------------------------------------
+    # Simulation clock, Speedup, Authorized -> Cleared daily clearing engine
+    # -----------------------------------------------------------------------
+
+    def sim_now_ms(self, *, real_now_ms: int | None = None) -> int:
+        now = int(time.time() * 1000) if real_now_ms is None else int(real_now_ms)
+        with self._lock:
+            elapsed = max(0, now - self._sim_anchor_real_ms)
+            return self._sim_anchor_sim_ms + elapsed * self._speedup
+
+    def sim_status(self) -> dict[str, Any]:
+        real_now = int(time.time() * 1000)
+        sim_ms = self.sim_now_ms(real_now_ms=real_now)
+        dt_sim = datetime.fromtimestamp(sim_ms / 1000.0, tz=UTC)
+        with self._lock:
+            speedup = self._speedup
+            last_day = self._last_clearing_sim_day
+        return {
+            "speedup": speedup,
+            "allowed_speedups": list(ALLOWED_SPEEDUPS),
+            "sim_ts_ms": sim_ms,
+            "sim_iso": dt_sim.strftime("%Y-%m-%d %H:%M:%S UTC"),
+            "sim_date": dt_sim.strftime("%Y-%m-%d"),
+            "last_clearing_date": last_day,
+            "server_ts_ms": real_now,
+        }
+
+    def set_speedup(self, speedup: int) -> dict[str, Any]:
+        if isinstance(speedup, bool) or not isinstance(speedup, int) or speedup not in ALLOWED_SPEEDUPS:
+            raise ValueError(f"speedup must be one of {ALLOWED_SPEEDUPS}, got {speedup!r}")
+        real_now = int(time.time() * 1000)
+        with self._lock:
+            current_sim = self._sim_anchor_sim_ms + max(0, real_now - self._sim_anchor_real_ms) * self._speedup
+            self._sim_anchor_real_ms = real_now
+            self._sim_anchor_sim_ms = current_sim
+            self._speedup = speedup
+        return self.sim_status()
+
+    def _event_to_authorized_txn(self, ev: TxnEvent, sim_ts_ms: int) -> dict[str, Any]:
+        p = ev.payload or {}
+        dt_sim = datetime.fromtimestamp(sim_ts_ms / 1000.0, tz=UTC)
+        digest = hashlib.sha256(ev.event_id.encode("utf-8")).hexdigest()
+        auth_code = str(p.get("authorization_code") or f"{int(digest[:8], 16) % 1_000_000:06d}")
+        txn_type = str(p.get("txn_type_code") or "1030")
+        dc_code = str(p.get("debit_credit_code") or ("CRED" if ev.signed_chf < 0 else "DEBT"))
+        if dc_code not in {"DEBT", "CRED"}:
+            dc_code = "DEBT"
+        return {
+            "auth_id": f"AUTH-{ev.event_id}",
+            "account_id": ev.account_id,
+            "card_number_hash": p.get("card_number_hash") or None,
+            "txn_type_code": txn_type,
+            "auth_date": dt_sim.strftime("%Y-%m-%d"),
+            "auth_time": dt_sim.strftime("%H:%M:%S"),
+            "txn_currency": str(p.get("txn_currency") or ("978" if ev.is_fx else "756")),
+            "txn_amount": round(float(p.get("txn_amount") or ev.amount_chf), 2),
+            "posting_currency": "756",
+            "posting_amount": round(float(ev.amount_chf), 2),
+            "debit_credit_code": dc_code,
+            "mcc": str(p.get("mcc")) if p.get("mcc") else None,
+            "authorization_code": auth_code,
+            "merchant_id": str(p.get("merchant_id")) if p.get("merchant_id") else None,
+            "merchant_name": str(p.get("merchant_name")) if p.get("merchant_name") else None,
+            "merchant_city": str(p.get("merchant_city")) if p.get("merchant_city") else None,
+            "merchant_country": str(p.get("merchant_country")) if p.get("merchant_country") else None,
+            "terminal_id": str(p.get("terminal_id")) if p.get("terminal_id") else None,
+            "dcc_flag": bool(p.get("dcc_flag", False)),
+            "status": "PENDING",
+            "created_ts_ms": ev.ts_ms,
+        }
+
+    async def run_daily_clearing(
+        self, *, clearing_date: str | None = None, inject_exception: bool = False
+    ) -> dict[str, Any]:
+        """Generate a daily clearing file from PENDING authorizations, match & move to cleared_transactions."""
+        real_now = int(time.time() * 1000)
+        sim_ms = self.sim_now_ms(real_now_ms=real_now)
+        eff_date = clearing_date or datetime.fromtimestamp(sim_ms / 1000.0, tz=UTC).strftime("%Y-%m-%d")
+
+        pending = await anyio.to_thread.run_sync(
+            lambda: self.store.list_authorized_transactions(status="PENDING", limit=500)
+        )
+        seq = await anyio.to_thread.run_sync(self.store.next_clearing_sequence, eff_date)
+        with self._lock:
+            self._clearing_seq = max(self._clearing_seq + 1, seq)
+            self._last_clearing_sim_day = eff_date
+
+        batch_suffix = uuid.uuid4().hex[:6]
+        batch_id = f"CLR-{eff_date.replace('-', '')}-{seq:04d}-{batch_suffix}"
+        file_name = f"clearing_{eff_date.replace('-', '')}_{seq:04d}.csv"
+
+        records: list[dict[str, Any]] = []
+        for idx, auth in enumerate(pending):
+            amt = float(auth.get("posting_amount", 0.0))
+            if inject_exception and idx == 0:
+                amt = round(amt * 1.35 + 12.0, 2)
+            records.append(
+                {
+                    "transaction_id": f"CLR-{eff_date.replace('-', '')}-{seq:04d}-{batch_suffix}-{idx + 1:05d}",
+                    "account_id": auth["account_id"],
+                    "authorization_code": auth["authorization_code"],
+                    "posting_amount": amt,
+                    "clearing_date": eff_date,
+                }
+            )
+
+        result = await anyio.to_thread.run_sync(
+            lambda: self.store.run_clearing_batch(
+                batch_id=batch_id,
+                clearing_date=eff_date,
+                file_name=file_name,
+                clearing_records=records,
+                now_ms=real_now,
+            )
+        )
+        public_batch = {k: v for k, v in result.items() if k != "unmatched_items"}
+        self._notify_safe(
+            {"kind": "clearing_batch", "data": public_batch},
+            {"kind": "clearing_batch", "data": public_batch},
+        )
+
+        # Spawn Flowable clearingExceptionReview human task with full exception records for analyst review
+        if int(result.get("unmatched_count", 0)) > 0:
+            unmatched_items = list(result.get("unmatched_items") or [])[:25]
+            first_exc = unmatched_items[0] if unmatched_items else {}
+            exc_vars = {
+                "batchId": batch_id,
+                "clearingDate": eff_date,
+                "fileName": file_name,
+                "unmatchedCount": int(result["unmatched_count"]),
+                "matchedCount": int(result["matched_count"]),
+                "exceptionAccountId": str(first_exc.get("account_id") or ""),
+                "exceptionAuthCode": str(first_exc.get("authorization_code") or ""),
+                "exceptionAuthAmountChf": first_exc.get("auth_amount_chf"),
+                "exceptionClearingAmountChf": first_exc.get("clearing_amount_chf"),
+                "exceptionVarianceChf": first_exc.get("variance_chf"),
+                "exceptionMerchant": str(first_exc.get("merchant_name") or ""),
+                "exceptionReason": str(first_exc.get("reason") or "AMOUNT_VARIANCE"),
+                "exceptionRecords": unmatched_items,
+                "scenario": self.scenario,
+            }
+            if self.flowable is not None:
+                try:
+                    proc_id = await self.flowable.start_process(
+                        CLEARING_PROCESS_ID,
+                        variables=exc_vars,
+                        api_base_url=self.config.api_internal_url,
+                        internal_token=self.config.internal_bpmn_token,
+                        trigger="clearing_exception",
+                        scenario=self.scenario,
+                    )
+                    public_batch["exception_process_id"] = proc_id
+                except FlowableError as exc:
+                    logger.warning("Flowable clearingExceptionReview start failed: %s", exc)
+            else:
+                self._create_local_task(
+                    name="Resolve Clearing Exception",
+                    task_key="resolve_clearing_exception",
+                    process_instance_id=f"local-clr-{batch_id}",
+                    process_definition_key=CLEARING_PROCESS_ID,
+                    description=f"Batch {batch_id} ({eff_date}) had {result['unmatched_count']} unmatched clearing item(s).",
+                    variables=exc_vars,
+                )
+
+        return public_batch
+
+    # -----------------------------------------------------------------------
+    # Flowable Human Tasks & Process Inspector Integration
+    # -----------------------------------------------------------------------
+
+    def _create_local_task(
+        self,
+        *,
+        name: str,
+        task_key: str,
+        process_instance_id: str,
+        process_definition_key: str,
+        description: str,
+        variables: dict[str, Any],
+    ) -> dict[str, Any]:
+        tid = f"local-task-{uuid.uuid4().hex[:10]}"
+        task = {
+            "id": tid,
+            "name": name,
+            "task_definition_key": task_key,
+            "description": description,
+            "assignee": None,
+            "create_time": datetime.now(tz=UTC).isoformat(),
+            "process_instance_id": process_instance_id,
+            "process_definition_id": f"{process_definition_key}:1",
+            "variables": dict(variables),
+        }
+        with self._lock:
+            self._local_tasks[tid] = task
+        return dict(task)
+
+    async def list_tasks(
+        self, *, assignee: str | None = None, unassigned: bool = False, size: int = 50
+    ) -> list[dict[str, Any]]:
+        if self.flowable is not None:
+            try:
+                return await self.flowable.list_tasks(
+                    assignee=assignee, unassigned=unassigned, size=size
+                )
+            except FlowableError as exc:
+                logger.warning("Flowable list_tasks failed: %s", exc)
+        with self._lock:
+            tasks = list(self._local_tasks.values())
+        if assignee:
+            tasks = [t for t in tasks if t.get("assignee") == assignee]
+        if unassigned:
+            tasks = [t for t in tasks if not t.get("assignee")]
+        return [dict(t) for t in tasks[:size]]
+
+    async def claim_task(self, task_id: str, username: str) -> dict[str, Any]:
+        if self.flowable is not None and not task_id.startswith("local-task-"):
+            await self.flowable.claim_task(task_id, username)
+        else:
+            with self._lock:
+                t = self._local_tasks.get(task_id)
+                if t is None:
+                    raise KeyError(f"Task not found: {task_id}")
+                t["assignee"] = username
+        payload = {"action": "claim", "task_id": task_id, "assignee": username}
+        self._notify_safe({"kind": "task_update", "data": payload}, {"kind": "task_update", "data": payload})
+        return payload
+
+    async def unclaim_task(self, task_id: str) -> dict[str, Any]:
+        if self.flowable is not None and not task_id.startswith("local-task-"):
+            await self.flowable.unclaim_task(task_id)
+        else:
+            with self._lock:
+                t = self._local_tasks.get(task_id)
+                if t is None:
+                    raise KeyError(f"Task not found: {task_id}")
+                t["assignee"] = None
+        payload = {"action": "unclaim", "task_id": task_id, "assignee": None}
+        self._notify_safe({"kind": "task_update", "data": payload}, {"kind": "task_update", "data": payload})
+        return payload
+
+    async def complete_task(
+        self,
+        task_id: str,
+        *,
+        username: str,
+        decision: str = "APPROVED",
+        comment: str = "",
+    ) -> dict[str, Any]:
+        variables = {
+            "resolvedBy": username,
+            "resolutionDecision": decision,
+            "resolutionComment": comment,
+            "resolvedAt": datetime.now(tz=UTC).isoformat(),
+        }
+        if self.flowable is not None and not task_id.startswith("local-task-"):
+            await self.flowable.complete_task(task_id, variables=variables)
+        else:
+            with self._lock:
+                if task_id not in self._local_tasks:
+                    raise KeyError(f"Task not found: {task_id}")
+                self._local_tasks.pop(task_id, None)
+        payload = {"action": "complete", "task_id": task_id, "resolved_by": username, "decision": decision}
+        self._notify_safe({"kind": "task_update", "data": payload}, {"kind": "task_update", "data": payload})
+        return payload
+
+    async def _inspector_request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+        json_body: Mapping[str, Any] | None = None,
+    ) -> Any | None:
+        base = self.config.inspector_url.rstrip("/")
+        if not base or not self.config.inspector_api_password:
+            return None
+        try:
+            async with httpx.AsyncClient(
+                base_url=base,
+                auth=httpx.BasicAuth(
+                    self.config.inspector_api_user, self.config.inspector_api_password
+                ),
+                timeout=httpx.Timeout(8.0),
+            ) as client:
+                resp = await client.request(method, path, params=params, json=json_body)
+            if resp.status_code == 200:
+                return resp.json()
+        except httpx.HTTPError as exc:
+            logger.warning("Process Inspector %s %s failed: %s", method, path, exc)
+        return None
+
+    async def inspector_overview(self) -> dict[str, Any]:
+        """Query Process Inspector BFF for engines & instances, falling back cleanly to FlowableClient."""
+        engines = await self._inspector_request("GET", "/api/engines")
+        if isinstance(engines, list):
+            search = await self._inspector_request(
+                "POST", "/api/search", json_body={"pageSize": 50}
+            )
+            items = []
+            if isinstance(search, dict):
+                items = (
+                    search.get("rows")
+                    or search.get("items")
+                    or search.get("results")
+                    or search.get("content")
+                    or []
+                )
+            return {
+                "connected": True,
+                "source": "process-inspector",
+                "public_url": self.config.inspector_public_url,
+                "engines": engines,
+                "instances": items if isinstance(items, list) else [],
+            }
+
+        # Graceful fallback directly to Flowable REST when Process Inspector BFF is disabled (e.g. unit tests)
+        instances: list[dict[str, Any]] = []
+        flw_ok = False
+        if self.flowable is not None:
+            try:
+                flw_ok = await self.flowable.health()
+                if flw_ok:
+                    instances = await self.flowable.list_process_instances(size=50)
+            except FlowableError:
+                pass
+        return {
+            "connected": flw_ok,
+            "source": "flowable-direct" if flw_ok else "disabled",
+            "public_url": self.config.inspector_public_url,
+            "engines": (
+                [{"id": "hackathon-flowable", "name": "Hackathon Flowable 7.1", "status": "UP"}]
+                if flw_ok
+                else []
+            ),
+            "instances": instances,
+        }
+
+    async def inspector_instance_detail(self, engine_id: str, instance_id: str) -> dict[str, Any]:
+        detail = await self._inspector_request("GET", f"/api/instances/{engine_id}/{instance_id}")
+        if isinstance(detail, dict):
+            return {"source": "process-inspector", "detail": detail}
+        if self.flowable is not None:
+            trace = await self.flowable.get_process_trace(instance_id)
+            return {
+                "source": "flowable-direct",
+                "detail": {"id": instance_id, "engineId": engine_id, "activities": trace},
+            }
+        raise KeyError(f"Process instance {instance_id} not available")
+
+    async def inspector_instance_diagram(
+        self, engine_id: str, instance_id: str, *, process_key: str = ""
+    ) -> dict[str, Any]:
+        """Return BPMN 2.0 XML (with BPMN-DI coordinates) plus active/completed activity IDs."""
+        diagram = await self._inspector_request(
+            "GET", f"/api/instances/{engine_id}/{instance_id}/diagram"
+        )
+        active_ids: list[str] = []
+        dead_letter_ids: list[str] = []
+        completed_ids: list[str] = []
+        xml = ""
+        source = "local-bpmn-di"
+
+        if isinstance(diagram, dict):
+            raw_xml = str(diagram.get("xml") or "")
+            active_ids = [str(x) for x in (diagram.get("activeActivityIds") or []) if x]
+            dead_letter_ids = [str(x) for x in (diagram.get("deadLetterActivityIds") or []) if x]
+            if "BPMNDiagram" in raw_xml:
+                xml = raw_xml
+                source = "process-inspector"
+            elif not process_key:
+                if f'id="{CLEARING_PROCESS_ID}"' in raw_xml:
+                    process_key = CLEARING_PROCESS_ID
+                elif f'id="{PROCESS_ID}"' in raw_xml:
+                    process_key = PROCESS_ID
+
+        if self.flowable is not None:
+            try:
+                trace = await self.flowable.get_process_trace(instance_id)
+                for act in trace:
+                    aid = str(act.get("activity_id") or "")
+                    if not aid:
+                        continue
+                    if act.get("end_time"):
+                        if aid not in completed_ids:
+                            completed_ids.append(aid)
+                    elif aid not in active_ids:
+                        active_ids.append(aid)
+            except FlowableError:
+                pass
+
+        if not xml:
+            # Fallback to current local BPMN-DI model (covers offline tests & pre-DI historical instances)
+            local_path = (
+                CLEARING_BPMN_PATH if process_key == CLEARING_PROCESS_ID else DEFAULT_BPMN_PATH
+            )
+            if not local_path.is_file():
+                raise KeyError(f"Process diagram for {instance_id} not available")
+            xml = local_path.read_text(encoding="utf-8")
+
+        return {
+            "source": source,
+            "xml": xml,
+            "activeActivityIds": active_ids,
+            "completedActivityIds": completed_ids,
+            "deadLetterActivityIds": dead_letter_ids,
+        }
 
     async def trigger_bpmn(
         self, *, trigger: str = "manual", scenario: str | None = None
@@ -722,6 +1199,17 @@ class LiveRuntime:
                 await anyio.to_thread.run_sync(
                     lambda b=batch: self.ingest_events(b, broadcast=True)
                 )
+                # Trigger daily clearing automatically whenever the simulated day rolls over
+                sim_day = datetime.fromtimestamp(self.sim_now_ms() / 1000.0, tz=UTC).strftime(
+                    "%Y-%m-%d"
+                )
+                with self._lock:
+                    day_rolled = sim_day > self._last_clearing_sim_day
+                if day_rolled:
+                    try:
+                        await self.run_daily_clearing(clearing_date=sim_day)
+                    except Exception as clr_exc:  # noqa: BLE001
+                        logger.warning("Auto daily clearing failed: %s", clr_exc)
                 await asyncio.sleep(1.0 / self.generator.rate_per_sec)
         except Exception as exc:  # noqa: BLE001  # pragma: no cover - defensive background guard
             logger.warning("Demo generator background loop stopped with error: %s", exc)
@@ -779,6 +1267,9 @@ class LiveRuntime:
         if self.flowable is not None:
             try:
                 await self.flowable.deploy_process(DEFAULT_BPMN_PATH)
+                await self.flowable.deploy_process(
+                    CLEARING_BPMN_PATH, deployment_name=CLEARING_DEPLOYMENT_NAME
+                )
             except (FlowableError, FileNotFoundError) as exc:
                 logger.warning("Flowable BPMN deploy deferred (degraded mode): %s", exc)
 

@@ -215,7 +215,7 @@ def map_uci_credit_card(
             elif p_stat == 0:
                 pay_char = "M"
             else:
-                pay_char = "N" if pay_r == 0 else "1"
+                pay_char = str(min(9, p_stat))
             history_chars.append(pay_char)
 
             int_r = (

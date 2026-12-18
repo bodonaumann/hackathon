@@ -107,7 +107,7 @@ def test_bpmn_xml_structure_tasks_headers_and_gateway_juel() -> None:
     assert start_ids == ["startMonitor"]
     assert set(end_ids) == {"endNormal", "endAlert"}
 
-    # Canonical 9 node IDs preserved for Live Monitor BPMN SVG compatibility
+    # Canonical 10 node IDs preserved for Live Monitor BPMN SVG compatibility
     canonical_node_ids = {
         "startMonitor",
         "gather_window",
@@ -116,12 +116,19 @@ def test_bpmn_xml_structure_tasks_headers_and_gateway_juel() -> None:
         "alert_or_drift_gate",
         "publish_snapshot",
         "triage_alerts",
+        "review_triaged_alerts",
         "endNormal",
         "endAlert",
     }
     actual_node_ids = {
         el.attrib["id"]
-        for tag in ("bpmn:startEvent", "bpmn:serviceTask", "bpmn:exclusiveGateway", "bpmn:endEvent")
+        for tag in (
+            "bpmn:startEvent",
+            "bpmn:serviceTask",
+            "bpmn:userTask",
+            "bpmn:exclusiveGateway",
+            "bpmn:endEvent",
+        )
         for el in process.findall(tag, NS)
     }
     assert actual_node_ids == canonical_node_ids
@@ -193,7 +200,8 @@ def test_bpmn_xml_structure_tasks_headers_and_gateway_juel() -> None:
     assert ("alert_or_drift_gate", "publish_snapshot") in edges
     assert ("alert_or_drift_gate", "triage_alerts") in edges
     assert ("publish_snapshot", "endNormal") in edges
-    assert ("triage_alerts", "endAlert") in edges
+    assert ("triage_alerts", "review_triaged_alerts") in edges
+    assert ("review_triaged_alerts", "endAlert") in edges
 
     normal_flow = flows["flow_normal"]
     assert normal_flow.attrib["sourceRef"] == "alert_or_drift_gate"
@@ -948,3 +956,54 @@ def test_live_flowable_deploy_and_execute_both_branches() -> None:
     assert "publish_snapshot" not in alert_ids
     assert "triage_alerts" in surge_ids
     assert "publish_snapshot" not in surge_ids
+
+
+def test_bpmn_files_include_complete_bpmndi_coordinates() -> None:
+    """Both Flowable BPMN models must contain BPMN-DI shapes & edges for Process Inspector (bpmn-js)."""
+    bpmndi_ns = "http://www.omg.org/spec/BPMN/20100524/DI"
+    dc_ns = "http://www.omg.org/spec/DD/20100524/DC"
+    di_ns = "http://www.omg.org/spec/DD/20100524/DI"
+    ns = {**NS, "bpmndi": bpmndi_ns, "omgdc": dc_ns, "omgdi": di_ns}
+
+    for bpmn_file in (
+        REPO_ROOT / "workflows" / "portfolio_monitor.bpmn20.xml",
+        REPO_ROOT / "workflows" / "clearing_exception.bpmn20.xml",
+    ):
+        root = ET.fromstring(bpmn_file.read_text(encoding="utf-8"))
+        proc = root.find("bpmn:process", ns)
+        assert proc is not None, bpmn_file.name
+        proc_id = proc.attrib["id"]
+
+        plane = root.find("bpmndi:BPMNDiagram/bpmndi:BPMNPlane", ns)
+        assert plane is not None, f"{bpmn_file.name} missing BPMNDiagram/BPMNPlane"
+        assert plane.attrib.get("bpmnElement") == proc_id
+
+        node_ids = {
+            el.attrib["id"]
+            for tag in (
+                "bpmn:startEvent",
+                "bpmn:serviceTask",
+                "bpmn:userTask",
+                "bpmn:exclusiveGateway",
+                "bpmn:endEvent",
+            )
+            for el in proc.findall(tag, ns)
+        }
+        flow_ids = {el.attrib["id"] for el in proc.findall("bpmn:sequenceFlow", ns)}
+
+        shapes = {
+            sh.attrib["bpmnElement"]: sh for sh in plane.findall("bpmndi:BPMNShape", ns)
+        }
+        edges = {ed.attrib["bpmnElement"]: ed for ed in plane.findall("bpmndi:BPMNEdge", ns)}
+
+        assert node_ids.issubset(shapes.keys()), f"{bpmn_file.name} missing BPMNShape for {node_ids - shapes.keys()}"
+        assert flow_ids.issubset(edges.keys()), f"{bpmn_file.name} missing BPMNEdge for {flow_ids - edges.keys()}"
+
+        for nid, sh in shapes.items():
+            bounds = sh.find("omgdc:Bounds", ns)
+            assert bounds is not None, f"{bpmn_file.name}:{nid} missing Bounds"
+            assert float(bounds.attrib["width"]) > 0 and float(bounds.attrib["height"]) > 0
+
+        for fid, ed in edges.items():
+            wps = ed.findall("omgdi:waypoint", ns)
+            assert len(wps) >= 2, f"{bpmn_file.name}:{fid} needs >= 2 waypoints"

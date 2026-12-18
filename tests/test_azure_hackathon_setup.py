@@ -43,17 +43,24 @@ def load_vms():
 def save_vms(vms):
     vms_state_path.write_text(json.dumps(vms), encoding="utf-8")
 
-# Capture --custom-data @<file> before the temp file is cleaned up
+# Capture --custom-data <file> before the temp file is cleaned up.
+# NOTE: `az vm create --custom-data` takes a bare file path (NOT `@file`), and on hosts
+# using a containerized `az` wrapper (mounting `$HOME` and `$PWD`, not `/tmp`), the temp
+# file must live under `$HOME` (or `HACKATHON_TMP_ROOT`) and exist with 0600 permissions.
+custom_data_modes = {{}}
 for i, tok in enumerate(args):
-    if tok == "--custom-data" and i + 1 < len(args) and args[i + 1].startswith("@"):
-        src = Path(args[i + 1][1:])
+    if tok == "--custom-data" and i + 1 < len(args) and not args[i + 1].startswith("@"):
+        src = Path(args[i + 1])
         vm_name = "unknown"
         if "--name" in args:
             vm_name = args[args.index("--name") + 1]
         if src.is_file():
+            # Real Azure CLI encodes custom_data with latin-1 before base64-encoding.
+            src.read_text(encoding="utf-8").encode("latin-1")
+            custom_data_modes[vm_name] = oct(src.stat().st_mode & 0o777)
             shutil.copyfile(src, ci_dir / f"{{vm_name}}.sh")
 
-rec = {{"args": args, "azure_config_dir": os.environ.get("AZURE_CONFIG_DIR", "")}}
+rec = {{"args": args, "azure_config_dir": os.environ.get("AZURE_CONFIG_DIR", ""), "custom_data_modes": custom_data_modes}}
 with log_path.open("a", encoding="utf-8") as fh:
     fh.write(json.dumps(rec) + "\\n")
 
@@ -70,10 +77,13 @@ elif args[:2] == ["vm", "create"]:
     if vm_name.startswith("vm-hackathon-h100-"):
         idx = int(vm_name.rsplit("-", 1)[-1])
         vms[vm_name] = {{"name": vm_name, "tags": {{"role": "h100"}}, "hardwareProfile": {{"vmSize": size}}, "powerState": "VM running", "privateIps": f"10.42.1.{{9 + idx}}", "publicIps": ""}}
-    elif vm_name == "vm-hackathon-workspace":
-        vms[vm_name] = {{"name": vm_name, "tags": {{"role": "workspace"}}, "hardwareProfile": {{"vmSize": size}}, "powerState": "VM running", "privateIps": "10.42.1.5", "publicIps": "20.10.20.30"}}
-    elif vm_name == "vm-hackathon-web":
-        vms[vm_name] = {{"name": vm_name, "tags": {{"role": "web"}}, "hardwareProfile": {{"vmSize": size}}, "powerState": "VM running", "privateIps": "10.42.1.50", "publicIps": "20.10.20.40"}}
+    elif vm_name.startswith("vm-hackathon-workspace"):
+        idx = int(vm_name.rsplit("-", 1)[-1]) if vm_name != "vm-hackathon-workspace" else 1
+        role = "workspace-agent" if idx == 3 else "workspace"
+        vms[vm_name] = {{"name": vm_name, "tags": {{"role": role}}, "hardwareProfile": {{"vmSize": size}}, "powerState": "VM running", "privateIps": f"10.42.1.{{20 + idx}}", "publicIps": f"20.10.20.{{30 + idx - 1}}"}}
+    elif vm_name.startswith("vm-hackathon-demo-") or vm_name == "vm-hackathon-web":
+        idx = int(vm_name.rsplit("-", 1)[-1]) if vm_name.startswith("vm-hackathon-demo-") else 1
+        vms[vm_name] = {{"name": vm_name, "tags": {{"role": "demo"}}, "hardwareProfile": {{"vmSize": size}}, "powerState": "VM running", "privateIps": f"10.42.1.{{49 + idx}}", "publicIps": f"20.10.20.{{39 + idx}}"}}
     save_vms(vms)
 elif args[:2] == ["vm", "deallocate"]:
     vm_name = args[args.index("--name") + 1]
@@ -104,10 +114,12 @@ elif args[:2] == ["vm", "list-ip-addresses"]:
     elif vm_name.startswith("vm-hackathon-h100-"):
         idx = int(vm_name.rsplit("-", 1)[-1])
         print(f"10.42.1.{{9 + idx}}" if "privateIp" in query else "")
-    elif vm_name == "vm-hackathon-workspace":
-        print("10.42.1.5" if "privateIp" in query else "20.10.20.30")
-    elif vm_name == "vm-hackathon-web":
-        print("10.42.1.50" if "privateIp" in query else "20.10.20.40")
+    elif vm_name.startswith("vm-hackathon-workspace"):
+        idx = int(vm_name.rsplit("-", 1)[-1]) if vm_name != "vm-hackathon-workspace" else 1
+        print(f"10.42.1.{{20 + idx}}" if "privateIp" in query else f"20.10.20.{{30 + idx - 1}}")
+    elif vm_name.startswith("vm-hackathon-demo-") or vm_name == "vm-hackathon-web":
+        idx = int(vm_name.rsplit("-", 1)[-1]) if vm_name.startswith("vm-hackathon-demo-") else 1
+        print(f"10.42.1.{{49 + idx}}" if "privateIp" in query else f"20.10.20.{{39 + idx}}")
 """,
         encoding="utf-8",
     )
@@ -164,8 +176,12 @@ def test_dry_run_all_mutates_nothing(tmp_path: Path) -> None:
     combined = res.stdout + res.stderr
     assert "vm-hackathon-h100-1" in combined
     assert "vm-hackathon-h100-2" in combined
-    assert "vm-hackathon-workspace" in combined
-    assert "vm-hackathon-web" in combined
+    assert "vm-hackathon-workspace-1" in combined
+    assert "vm-hackathon-workspace-2" in combined
+    assert "vm-hackathon-workspace-3" in combined
+    assert "vm-hackathon-demo-1" in combined
+    assert "vm-hackathon-demo-2" in combined
+    assert "vm-hackathon-demo-3" in combined
 
 
 def test_full_lifecycle_init_key_provision_scale_teardown(tmp_path: Path) -> None:
@@ -205,8 +221,9 @@ def test_full_lifecycle_init_key_provision_scale_teardown(tmp_path: Path) -> Non
     assert "AZURE_CLIENT_SECRET=sp-secret-4444" in env_text
     assert "AZURE_RESOURCE_GROUP=rg-test-hack" in env_text
     assert "HACKATHON_LLM_API_KEY=hk-" in env_text
+    assert "WORKSPACE_AGENT_TOKEN=wsa-" in env_text
 
-    # 2. provision (strictly SP API key -> 2 H100s + Workspace + Web VM + Windows handoff)
+    # 2. provision (strictly SP API key -> 2 H100s via vlm-gate + 3 Workspaces + 3 Demo VMs + Windows handoff)
     r_prov = subprocess.run(
         [
             "bash",
@@ -221,9 +238,9 @@ def test_full_lifecycle_init_key_provision_scale_teardown(tmp_path: Path) -> Non
             "--spot",
             "--model",
             "Qwen/Qwen3-32B-FP8",
-            "--with-web",
-            "--web-domain",
-            "demo.example.com",
+            "--with-demo",
+            "--demo-domains",
+            "demo1.example.com,demo2.example.com,demo3.example.com",
             "--allowed-cidr",
             "203.0.113.5/32",
         ],
@@ -238,9 +255,17 @@ def test_full_lifecycle_init_key_provision_scale_teardown(tmp_path: Path) -> Non
 
     # Verify SP login happened in an isolated AZURE_CONFIG_DIR and all VM creates ran inside it
     vm_creates = [c for c in calls if c["args"][:2] == ["vm", "create"]]
-    assert len(vm_creates) == 4  # 2 H100 + 1 workspace + 1 web
+    assert len(vm_creates) == 8  # 2 H100 + 3 workspaces + 3 demo VMs
     for c in vm_creates:
         assert c["azure_config_dir"], "VM create must run inside isolated SP AZURE_CONFIG_DIR"
+        cd_val = c["args"][c["args"].index("--custom-data") + 1]
+        assert not cd_val.startswith("@"), f"--custom-data must not use @ prefix: {cd_val}"
+        assert not cd_val.startswith("/tmp/"), (
+            f"--custom-data must live under $HOME (not /tmp) so containerized az wrappers see it: {cd_val}"
+        )
+        vm_n = c["args"][c["args"].index("--name") + 1]
+        assert c["custom_data_modes"].get(vm_n) == "0o600"
+        assert not Path(cd_val).exists(), f"temp custom-data file leaked after exit: {cd_val}"
 
     # Verify H100 VMs have NO public IP and Confidential + Spot flags applied
     h100_creates = [
@@ -252,18 +277,32 @@ def test_full_lifecycle_init_key_provision_scale_teardown(tmp_path: Path) -> Non
         assert c["args"][c["args"].index("--public-ip-address") + 1] == ""
         assert "--security-type" in c["args"]
         assert "ConfidentialVM" in c["args"]
+        assert c["args"][c["args"].index("--image") + 1] == "Canonical:ubuntu-24_04-lts:cvm:latest"
         assert "--priority" in c["args"]
         assert "Spot" in c["args"]
 
-    # Verify NSG blocks Internet -> port 8000 on nsg-h100
+    # Verify NSG rules all obey Azure's [100, 4096] priority range and block Internet -> port 8000 on nsg-h100
     nsg_rules = [c["args"] for c in calls if c["args"][:4] == ["network", "nsg", "rule", "create"]]
+    for r in nsg_rules:
+        prio = int(r[r.index("--priority") + 1])
+        assert 100 <= prio <= 4096, f"Azure NSG priority out of [100, 4096]: {prio} in {r}"
     assert any(
         "nsg-h100" in r and "deny-vllm-internet" in r and "Deny" in r and "8000" in r
         for r in nsg_rules
     )
 
-    # Verify captured cloud-init scripts parse cleanly and wire H100 -> Workspace -> Hermes -> Web
-    for vm_name in ("vm-hackathon-h100-1", "vm-hackathon-h100-2", "vm-hackathon-workspace", "vm-hackathon-web"):
+    # Verify captured cloud-init scripts parse cleanly and wire H100 vlm-gate -> 3 Workspaces -> 3 Demo VMs
+    expected_vms = (
+        "vm-hackathon-h100-1",
+        "vm-hackathon-h100-2",
+        "vm-hackathon-workspace-1",
+        "vm-hackathon-workspace-2",
+        "vm-hackathon-workspace-3",
+        "vm-hackathon-demo-1",
+        "vm-hackathon-demo-2",
+        "vm-hackathon-demo-3",
+    )
+    for vm_name in expected_vms:
         ci_script = ci_dir / f"{vm_name}.sh"
         assert ci_script.is_file(), f"missing captured cloud-init for {vm_name}"
         chk = subprocess.run(
@@ -271,29 +310,53 @@ def test_full_lifecycle_init_key_provision_scale_teardown(tmp_path: Path) -> Non
         )
         assert chk.returncode == 0, f"{vm_name} cloud-init syntax error: {chk.stderr}"
 
-    ws_ci = (ci_dir / "vm-hackathon-workspace.sh").read_text(encoding="utf-8")
-    assert "server 10.42.1.10:8000" in ws_ci
-    assert "server 10.42.1.11:8000" in ws_ci
-    assert "hermes-agent" in ws_ci
-    assert "provider: h100-cluster" in ws_ci
-    assert "transport: chat_completions" in ws_ci
+    # VLM machine MUST run loopback vLLM behind scripts/vlm_gate.py + node-bridge (:8787)
+    h100_ci = (ci_dir / "vm-hackathon-h100-1.sh").read_text(encoding="utf-8")
+    assert "127.0.0.1:8000:8000" in h100_ci
+    assert "scripts/vlm_gate.py" in h100_ci
+    assert "hackathon.server.vlm_gate node-bridge" in h100_ci
 
-    web_ci = (ci_dir / "vm-hackathon-web.sh").read_text(encoding="utf-8")
-    assert "scripts/build_site.py" in web_ci
-    assert "docker-compose.standalone.yml" in web_ci
-    assert "WEB_SITE_ADDRESS=demo.example.com" in web_ci
+    # Every workspace VM (1..3) has GitHub repo + Hermes CLI configured for vlm-gate
+    for ws_idx in (1, 2, 3):
+        ws_ci = (ci_dir / f"vm-hackathon-workspace-{ws_idx}.sh").read_text(encoding="utf-8")
+        assert "/srv/hackathon" in ws_ci
+        assert "hermes-agent" in ws_ci
+        assert "provider: vlm-gate" in ws_ci
+        assert "/api/vlm/v1" in ws_ci
+        assert "transport: chat_completions" in ws_ci
+    ws1_ci = (ci_dir / "vm-hackathon-workspace-1.sh").read_text(encoding="utf-8")
+    assert "server 10.42.1.10:8787" in ws1_ci
+    assert "server 10.42.1.11:8787" in ws1_ci
+    ws3_ci = (ci_dir / "vm-hackathon-workspace-3.sh").read_text(encoding="utf-8")
+    assert "hackathon.server.vlm_gate workspace-agent" in ws3_ci
+    assert "8790" in ws3_ci
+
+    for demo_idx, dom in ((1, "demo1.example.com"), (2, "demo2.example.com"), (3, "demo3.example.com")):
+        demo_ci = (ci_dir / f"vm-hackathon-demo-{demo_idx}.sh").read_text(encoding="utf-8")
+        assert "scripts/build_site.py" in demo_ci
+        assert "docker-compose.standalone.yml" in demo_ci
+        assert f"WEB_SITE_ADDRESS={dom}" in demo_ci
+        assert "VLM_UPSTREAM_URL=http://10.42.1.21:8787" in demo_ci
+        assert "WORKSPACE_AGENT_URL=http://10.42.1.23:8790" in demo_ci
 
     # Verify team handoff files written outside git with tight permissions
     endpoints = json.loads((state_dir / "team-handoff" / "endpoints.json").read_text(encoding="utf-8"))
     assert endpoints["workspace_public_ip"] == "20.10.20.30"
+    assert len(endpoints["workspace_vms"]) == 3
+    assert len(endpoints["demo_vms"]) == 3
+    assert endpoints["demo_urls"] == [
+        "https://demo1.example.com",
+        "https://demo2.example.com",
+        "https://demo3.example.com",
+    ]
     assert endpoints["h100_private_ips"] == ["10.42.1.10", "10.42.1.11"]
     assert endpoints["web_public_ip"] == "20.10.20.40"
-    assert endpoints["web_url"] == "https://demo.example.com"
+    assert endpoints["web_url"] == "https://demo1.example.com"
     win_connect = (state_dir / "team-handoff" / "connect-windows.ps1").read_text(encoding="utf-8")
     assert '-WorkspaceHost "20.10.20.30"' in win_connect
     assert '-ModelId "Qwen/Qwen3-32B-FP8"' in win_connect
 
-    # 3. scale-h100 -> 3 nodes + refreshes nginx upstream via az vm run-command invoke
+    # 3. scale-h100 -> 3 nodes + refreshes nginx upstream via az vm run-command invoke on workspace-1
     r_scale = subprocess.run(
         [
             "bash",
@@ -313,12 +376,13 @@ def test_full_lifecycle_init_key_provision_scale_teardown(tmp_path: Path) -> Non
     all_calls = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
     run_cmds = [c["args"] for c in all_calls if c["args"][:3] == ["vm", "run-command", "invoke"]]
     assert len(run_cmds) == 1
+    assert "vm-hackathon-workspace-1" in run_cmds[0]
     script_arg = run_cmds[0][run_cmds[0].index("--scripts") + 1]
     b64_chunk = script_arg.split("'")[3]
     decoded_nginx = base64.b64decode(b64_chunk).decode("utf-8")
-    assert "server 10.42.1.10:8000" in decoded_nginx
-    assert "server 10.42.1.11:8000" in decoded_nginx
-    assert "server 10.42.1.12:8000" in decoded_nginx
+    assert "server 10.42.1.10:8787" in decoded_nginx
+    assert "server 10.42.1.11:8787" in decoded_nginx
+    assert "server 10.42.1.12:8787" in decoded_nginx
 
     # 4. teardown -> deletes RG via SP
     r_down = subprocess.run(
@@ -341,7 +405,7 @@ def test_windows_hermes_script_contract() -> None:
     for required in (
         "uv tool install",
         "hermes-agent",
-        "h100-cluster",
+        "vlm-gate",
         "HACKATHON_LLM_API_KEY",
         "transport: chat_completions",
         "hermes dashboard",
@@ -459,7 +523,7 @@ for a in args:
     )
     assert r_init.returncode == 0, r_init.stdout + r_init.stderr
 
-    # Stage 2: bootstrap-workspace (ONLY Workspace VM created; secret NEVER in cloud-init; copied via scp)
+    # Stage 2: bootstrap-workspace (creates 3 Workspace VMs; secret NEVER in cloud-init; copied via scp to workspace-1)
     r_boot = subprocess.run(
         [
             "bash",
@@ -479,18 +543,21 @@ for a in args:
 
     calls_after_boot = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines()]
     boot_vm_creates = [c for c in calls_after_boot if c["args"][:2] == ["vm", "create"]]
-    assert len(boot_vm_creates) == 1
-    assert boot_vm_creates[0]["args"][boot_vm_creates[0]["args"].index("--name") + 1] == "vm-hackathon-workspace"
+    assert [c["args"][c["args"].index("--name") + 1] for c in boot_vm_creates] == [
+        "vm-hackathon-workspace-1",
+        "vm-hackathon-workspace-2",
+        "vm-hackathon-workspace-3",
+    ]
 
-    ws_ci = (ci_dir / "vm-hackathon-workspace.sh").read_text(encoding="utf-8")
-    assert subprocess.run(["bash", "-n", str(ci_dir / "vm-hackathon-workspace.sh")], check=False).returncode == 0
+    ws_ci = (ci_dir / "vm-hackathon-workspace-1.sh").read_text(encoding="utf-8")
+    assert subprocess.run(["bash", "-n", str(ci_dir / "vm-hackathon-workspace-1.sh")], check=False).returncode == 0
     assert "InstallAzureCLIDeb" in ws_ci
     assert "return 503" in ws_ci
     assert "sp-secret-4444" not in ws_ci, "SP secret must NEVER appear in VM cloud-init"
     copied_env = (scp_dir / "azure.env").read_text(encoding="utf-8")
     assert "SSH_KEY_PATH=/home/hackathon/.config/hackathon/azure-cloud/hackathon_ed25519" in copied_env
 
-    # Stage 3a: operator.sh h100-up (from Workspace VM)
+    # Stage 3a: operator.sh h100-up (from Workspace-1 VM)
     r_h100 = subprocess.run(
         [
             "bash",
@@ -510,10 +577,11 @@ for a in args:
         text=True,
     )
     assert r_h100.returncode == 0, r_h100.stdout + r_h100.stderr
-    assert "server 10.42.1.10:8000" in nginx_conf.read_text(encoding="utf-8")
-    assert "server 10.42.1.11:8000" in nginx_conf.read_text(encoding="utf-8")
+    assert "server 10.42.1.10:8787" in nginx_conf.read_text(encoding="utf-8")
+    assert "server 10.42.1.11:8787" in nginx_conf.read_text(encoding="utf-8")
     assert reload_flag.is_file()
     assert "default: Qwen/Qwen3-32B-FP8" in (hermes_home / "config.yaml").read_text(encoding="utf-8")
+    assert "provider: vlm-gate" in (hermes_home / "config.yaml").read_text(encoding="utf-8")
     assert stat.S_IMODE((hermes_home / ".env").stat().st_mode) == 0o600
 
     # Stage 3b: operator.sh status
@@ -548,19 +616,19 @@ for a in args:
         text=True,
     )
     assert r_start.returncode == 0, r_start.stdout + r_start.stderr
-    assert "server 10.42.1.10:8000" in nginx_conf.read_text(encoding="utf-8")
-    assert "server 10.42.1.11:8000" in nginx_conf.read_text(encoding="utf-8")
+    assert "server 10.42.1.10:8787" in nginx_conf.read_text(encoding="utf-8")
+    assert "server 10.42.1.11:8787" in nginx_conf.read_text(encoding="utf-8")
 
-    # Stage 3e: operator.sh web-up + web-deploy (over private VNet SSH) + team-bundle
+    # Stage 3e: operator.sh demo-up (3 demo VMs) + demo-deploy (over private VNet SSH) + team-bundle
     r_web = subprocess.run(
         [
             "bash",
             str(OPERATOR_SH),
-            "web-up",
+            "demo-up",
             "--state-dir",
             str(state_dir),
-            "--domain",
-            "demo.example.com",
+            "--domains",
+            "d1.example.com,d2.example.com,d3.example.com",
         ],
         env=env,
         check=False,
@@ -569,10 +637,15 @@ for a in args:
     )
     assert r_web.returncode == 0, r_web.stdout + r_web.stderr
     endpoints = json.loads((state_dir / "team-handoff" / "endpoints.json").read_text(encoding="utf-8"))
-    assert endpoints["web_url"] == "https://demo.example.com"
+    assert endpoints["demo_urls"] == [
+        "https://d1.example.com",
+        "https://d2.example.com",
+        "https://d3.example.com",
+    ]
+    assert endpoints["web_url"] == "https://d1.example.com"
 
     r_dep = subprocess.run(
-        ["bash", str(OPERATOR_SH), "web-deploy", "--state-dir", str(state_dir)],
+        ["bash", str(OPERATOR_SH), "demo-deploy", "--state-dir", str(state_dir)],
         env=env,
         check=False,
         capture_output=True,
@@ -580,7 +653,11 @@ for a in args:
     )
     assert r_dep.returncode == 0, r_dep.stdout + r_dep.stderr
     ssh_calls = [json.loads(ln) for ln in ssh_log.read_text(encoding="utf-8").splitlines()]
-    assert any("hackathon@10.42.1.50" in call and any("build_site.py" in a for a in call) for call in ssh_calls)
+    for priv_ip in ("10.42.1.50", "10.42.1.51", "10.42.1.52"):
+        assert any(
+            f"hackathon@{priv_ip}" in call and any("build_site.py" in a for a in call)
+            for call in ssh_calls
+        )
 
     r_bundle = subprocess.run(
         ["bash", str(OPERATOR_SH), "team-bundle", "--state-dir", str(state_dir)],
@@ -592,7 +669,7 @@ for a in args:
     assert r_bundle.returncode == 0, r_bundle.stdout + r_bundle.stderr
     assert "scp -r" in r_bundle.stderr
 
-    # Stage 3f: teardown --keep-workspace deletes H100s + Web only (no group delete)
+    # Stage 3f: teardown --keep-workspace deletes H100s + all 3 Demo VMs only (keeps 3 Workspace VMs)
     r_keep = subprocess.run(
         ["bash", str(OPERATOR_SH), "teardown", "--state-dir", str(state_dir), "--keep-workspace"],
         env=env,
@@ -603,7 +680,13 @@ for a in args:
     assert r_keep.returncode == 0, r_keep.stdout + r_keep.stderr
     calls_keep = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines()]
     vm_deletes = [c["args"][c["args"].index("--name") + 1] for c in calls_keep if c["args"][:2] == ["vm", "delete"]]
-    assert set(vm_deletes) == {"vm-hackathon-h100-1", "vm-hackathon-h100-2", "vm-hackathon-web"}
+    assert set(vm_deletes) == {
+        "vm-hackathon-h100-1",
+        "vm-hackathon-h100-2",
+        "vm-hackathon-demo-1",
+        "vm-hackathon-demo-2",
+        "vm-hackathon-demo-3",
+    }
     assert not any(c["args"][:2] == ["group", "delete"] for c in calls_keep)
 
     # Stage 3g: full teardown deletes RG
@@ -617,3 +700,15 @@ for a in args:
     assert r_all.returncode == 0, r_all.stdout + r_all.stderr
     calls_final = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines()]
     assert any(c["args"][:2] == ["group", "delete"] and "rg-op-test" in c["args"] for c in calls_final)
+
+    # Every NSG rule priority must stay within Azure ARM's [100, 4096] range, and operator.sh
+    # commands (h100-up / web-up) must never clobber allow-ssh's caller CIDR with VirtualNetwork.
+    op_nsg_rules = [
+        c["args"] for c in calls_final if c["args"][:4] == ["network", "nsg", "rule", "create"]
+    ]
+    for r in op_nsg_rules:
+        prio = int(r[r.index("--priority") + 1])
+        assert 100 <= prio <= 4096, f"Azure NSG priority out of [100, 4096]: {prio} in {r}"
+        if r[r.index("--name") + 1] == "allow-ssh":
+            src_prefix = r[r.index("--source-address-prefixes") + 1]
+            assert src_prefix == "203.0.113.5/32", f"allow-ssh clobbered with {src_prefix}"

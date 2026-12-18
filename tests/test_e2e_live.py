@@ -219,12 +219,19 @@ def test_nginx_conf_sse_proxy_security_and_header_inheritance() -> None:
     assert "proxy_http_version 1.1;" in api_loc
     assert "proxy_read_timeout 15s;" in api_loc
 
+    # Dedicated ForwardAuth subrequest location (unthrottled by ctrl_per_ip 1r/s)
+    assert "= /api/auth/pgadmin-sso" in locations, "Missing location = /api/auth/pgadmin-sso block"
+    sso_loc = locations["= /api/auth/pgadmin-sso"]
+    assert "limit_except GET HEAD" in sso_loc
+    assert "ctrl_per_ip" not in sso_loc
+    assert "proxy_pass http://api:8000;" in sso_loc
+
 
 def test_compose_hardening_isolation_and_zero_secrets() -> None:
     compose = (DOCKER_DIR / "docker-compose.dashboard.yml").read_text(encoding="utf-8")
     services = _extract_compose_services(compose)
-    assert {"db", "flowable", "api", "web"}.issubset(services.keys()), (
-        f"Expected db, flowable, api, web services; got {sorted(services.keys())}"
+    assert {"db", "flowable", "api", "web", "pgadmin"}.issubset(services.keys()), (
+        f"Expected db, flowable, api, web, pgadmin services; got {sorted(services.keys())}"
     )
 
     # Networks: docker_discovery (external) + hackathon_internal (internal: true)
@@ -234,9 +241,10 @@ def test_compose_hardening_isolation_and_zero_secrets() -> None:
     assert "hackathon_internal:" in networks_block
     assert "internal: true" in networks_block
 
-    # Volumes: hackathon_pgdata named volume
+    # Volumes: hackathon_pgdata + hackathon_pgadmin named volumes
     volumes_block = _extract_yaml_top_section(compose, "volumes")
     assert "hackathon_pgdata:" in volumes_block
+    assert "hackathon_pgadmin:" in volumes_block
 
     # Internal-only services: zero published ports, zero Traefik labels, hackathon_internal ONLY
     for svc_name in ("db", "flowable", "api"):
@@ -311,6 +319,52 @@ def test_compose_hardening_isolation_and_zero_secrets() -> None:
     assert "no-new-privileges:true" in web_svc
     assert set(_extract_service_networks(web_svc)) == {"docker_discovery", "hackathon_internal"}
     assert "traefik.http.services.hackathon.loadbalancer.responseforwarding.flushinterval=100ms" in web_svc
+
+    # pgadmin service specifics (Traefik TLS edge + internal DB access, preloaded server + pgpass, hardened)
+    pga_svc = services["pgadmin"]
+    assert "dpage/pgadmin4:9.20.0" in pga_svc
+    assert "ports:" not in pga_svc, "pgadmin must not publish host ports"
+    assert "no-new-privileges:true" in pga_svc
+    assert "cap_drop:" in pga_svc
+    assert "cap_add" not in pga_svc
+    assert "mem_limit:" in pga_svc
+    assert "pids_limit:" in pga_svc
+    assert "hackathon_pgadmin:/var/lib/pgadmin" in pga_svc
+    assert set(_extract_service_networks(pga_svc)) == {"docker_discovery", "hackathon_internal"}
+    assert "Host(`pgadmin-hackathon.naumann.cloud`)" in pga_svc
+    assert "traefik.http.routers.hackathon-pgadmin.middlewares=hackathon-pgadmin-sso" in pga_svc
+    assert (
+        "traefik.http.middlewares.hackathon-pgadmin-sso.forwardauth.address="
+        "http://hackathon-web-1:8080/api/auth/pgadmin-sso"
+    ) in pga_svc
+    assert (
+        "traefik.http.middlewares.hackathon-pgadmin-sso.forwardauth.authResponseHeaders="
+        "X-Forwarded-User,X-Pgadmin-Webserver-Secret"
+    ) in pga_svc
+    assert "traefik.http.services.hackathon-pgadmin.loadbalancer.server.port=8080" in pga_svc
+    assert "['webserver']" in pga_svc
+    assert "./pgadmin-bootstrap.py:/pgadmin-bootstrap.py:ro" in pga_svc
+    assert "/misc/ping" in pga_svc
+
+    bootstrap_path = DOCKER_DIR / "pgadmin-bootstrap.py"
+    assert bootstrap_path.is_file(), f"Missing {bootstrap_path}"
+    bootstrap_src = bootstrap_path.read_text(encoding="utf-8")
+    for token in (
+        "add-external-user",
+        "Hackathon PostgreSQL 17",
+        '"Group": "Servers"',
+        '"Host": "db"',
+        '"PassFile": "/.pgpass"',
+        "browser_tree_state",
+        "Browser/Layout",
+        "id-query-tool_",
+        "application_state",
+        "user_macros",
+        "user_preferences",
+        "01_operator_workbench.sql",
+        "02_schema_ddl_templates.sql",
+    ):
+        assert token in bootstrap_src, f"pgadmin-bootstrap.py missing {token!r}"
 
     # Zero hardcoded passwords or tokens in YAML
     secret_env_re = re.compile(
@@ -1923,12 +1977,22 @@ def test_e2e_real_flowable_and_postgres_fraud_surge_escalation() -> None:
                 f"Expected real Flowable processInstanceId, got fallback run_id={run_id!r}"
             )
 
-            # Verify real Flowable 7.1.0 historic trace took flow_alert -> triage_alerts -> endAlert
-            # Poll boundedly so Flowable finishes endAlert & commits its PG CommandContext txn
-            # before trace assertions and server/schema teardown.
+            # Verify real Flowable 7.1.0 historic trace took flow_alert -> triage_alerts ->
+            # review_triaged_alerts (human userTask), then claim/complete it and verify endAlert.
             async with FlowableClient(
                 FLOWABLE_URL, username=flowable_user, password=flowable_pass
             ) as flw:
+                await _wait_for_flowable_trace(
+                    flw, run_id, "review_triaged_alerts", timeout_s=10.0, poll_s=0.1
+                )
+                open_tasks = await flw.list_tasks(size=50)
+                matching_tasks = [t for t in open_tasks if t["process_instance_id"] == run_id]
+                assert matching_tasks, f"Expected review_triaged_alerts userTask for {run_id}"
+                tid = matching_tasks[0]["id"]
+                await flw.claim_task(tid, "operator")
+                await flw.complete_task(
+                    tid, variables={"resolutionDecision": "APPROVED", "resolvedBy": "operator"}
+                )
                 trace = await _wait_for_flowable_trace(
                     flw, run_id, "endAlert", timeout_s=10.0, poll_s=0.1
                 )
@@ -1940,6 +2004,7 @@ def test_e2e_real_flowable_and_postgres_fraud_surge_escalation() -> None:
                     "reclassify_portfolio",
                     "alert_or_drift_gate",
                     "triage_alerts",
+                    "review_triaged_alerts",
                     "endAlert",
                 ):
                     assert expected_id in activity_ids, (

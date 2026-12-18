@@ -32,7 +32,9 @@ SSE_HEADERS: dict[str, str] = {
 }
 
 _DIM_VAL_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-_BROADCAST_KINDS: frozenset[str] = frozenset({"model_snapshot", "alert", "bpmn_state", "fraud_surge"})
+_BROADCAST_KINDS: frozenset[str] = frozenset(
+    {"model_snapshot", "alert", "bpmn_state", "fraud_surge", "clearing_batch", "task_update"}
+)
 
 _QueueItem = tuple[int | None, str, dict[str, Any]] | None
 

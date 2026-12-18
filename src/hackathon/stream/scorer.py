@@ -442,6 +442,7 @@ def _build_bundle_from_events(events: Sequence[TxnEvent]) -> DatasetBundle:
         cycles = sorted(by_acct_cycles.get(aid, []))
         open_bal = 0.0
         synth_hist: list[str] = []
+        consec_late = 0
 
         for ym in cycles:
             crec = cycle_agg[(aid, ym)]
@@ -465,7 +466,19 @@ def _build_bundle_from_events(events: Sequence[TxnEvent]) -> DatasetBundle:
                     "credit_limit_chf": limit_chf,
                 }
             )
-            synth_hist.append("1" if crec["has_late"] else "0")
+            if crec["has_late"]:
+                consec_late = min(9, consec_late + 1)
+                synth_hist.append(str(consec_late))
+            else:
+                consec_late = 0
+                if open_bal <= 1e-6:
+                    synth_hist.append("Z")
+                elif credits >= 0.99 * open_bal:
+                    synth_hist.append("B")
+                elif credits > 0.0:
+                    synth_hist.append("M")
+                else:
+                    synth_hist.append("N")
             open_bal = close_bal
 
         ph = meta["payment_history"] or "".join(reversed(synth_hist))

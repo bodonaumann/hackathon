@@ -16,6 +16,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from hackathon.contract.schema import mcc_label
 from hackathon.live_contracts import (
     ALLOWED_FRAUD_SIGNATURES,
     FraudSurgeEvent,
@@ -643,7 +644,7 @@ class FraudSignatureDetector:
             if burn_ratio >= 0.25 and unseen_in_burst:
                 e4 = min(1.0, 0.80 + 0.40 * min(0.5, burn_ratio - 0.25))
                 reason = "dormant/attriting account" if peer_dormant else "dormancy wakeup (>1d & >3x median gap)"
-                unseen_tag = f"unseen MCC {mcc or 'N/A'}/{country or 'N/A'}"
+                unseen_tag = f"unseen {mcc_label(mcc) if mcc else 'category'}/{country or 'N/A'}"
                 evidence["DORMANT_ATO"] = e4
                 drivers["DORMANT_ATO"] = (
                     f"DORMANT_ATO: {reason}, CHF {burn_1h:.0f} ({burn_ratio * 100.0:.0f}% of limit) in <1h ({unseen_tag})"

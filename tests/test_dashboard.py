@@ -237,3 +237,1050 @@ def test_dashboard_reuses_profile_context_without_duplicate_extract_features(
     ds = _extract_embedded_data(html)["datasets"]["cached"]
     assert ds["total_accounts"] == 30
     assert len(ds["accounts"]) == 30
+
+
+def test_dashboard_customer_view_and_multi_structure_drilldown(tmp_path: Path) -> None:
+    ds_dir = tmp_path / "multi_struct_ds"
+    generate_dataset(customers_n=25, months=12, end_ym="2026-11", seed=31, out_dir=ds_dir)
+
+    # Mutate accounts/cards so customer 0 owns 2 accounts (PRIVATE/FULL + COMMERCIAL/MINP)
+    # and is ALSO a co-cardholder on account 2 (owned by another customer),
+    # while account 0 has physical + virtual + partner cards.
+    accts_p = ds_dir / "accounts.csv"
+    cards_p = ds_dir / "cards.csv"
+    accts_df = pd.read_csv(accts_p, dtype=str, keep_default_na=False)
+    cards_df = pd.read_csv(cards_p, dtype=str, keep_default_na=False)
+
+    acct0_id = accts_df.loc[0, "account_id"]
+    acct1_id = accts_df.loc[1, "account_id"]
+    acct2_id = accts_df.loc[2, "account_id"]
+    multi_cid = accts_df.loc[0, "customer_id"]
+    orig_acct1_cid = accts_df.loc[1, "customer_id"]
+    acct2_owner_cid = accts_df.loc[2, "customer_id"]
+    assert multi_cid != orig_acct1_cid
+    assert multi_cid != acct2_owner_cid
+
+    # Reassign account 1 to multi_cid with distinct segment/contract
+    accts_df.loc[0, "segment_code"] = "PRIVATE"
+    accts_df.loc[0, "fixed_payment_code"] = "FULL"
+    accts_df.loc[1, "customer_id"] = multi_cid
+    accts_df.loc[1, "segment_code"] = "COMMERCIAL"
+    accts_df.loc[1, "fixed_payment_code"] = "MINP"
+
+    # Update account 1 primary card owner to multi_cid
+    acct1_cards = cards_df.index[cards_df["account_id"] == acct1_id]
+    cards_df.loc[acct1_cards[0], "customer_id"] = multi_cid
+
+    # Add a virtual card on account 0 for multi_cid and a co-holder card on account 2 for multi_cid
+    base_card0 = cards_df[cards_df["account_id"] == acct0_id].iloc[0].copy()
+    base_card0["card_id"] = "0CVIRT0000000001"
+    base_card0["card_number_hash"] = "HASH_VIRT_0001"
+    base_card0["pan"] = "4000000000009001"
+    base_card0["is_virtual"] = "1"
+    base_card0["card_status"] = "READY"
+    base_card0["customer_id"] = multi_cid
+
+    base_card2 = cards_df[cards_df["account_id"] == acct2_id].iloc[0].copy()
+    base_card2["card_id"] = "0CCOHOLD00000002"
+    base_card2["card_number_hash"] = "HASH_COHOLD_0002"
+    base_card2["pan"] = "4000000000009002"
+    base_card2["is_virtual"] = "0"
+    base_card2["card_status"] = "READY"
+    base_card2["customer_id"] = multi_cid
+
+    # Also ensure account 0 has a co-holder card belonging to orig_acct1_cid
+    base_card0_co = cards_df[cards_df["account_id"] == acct0_id].iloc[0].copy()
+    base_card0_co["card_id"] = "0CPARTNER0000003"
+    base_card0_co["card_number_hash"] = "HASH_PARTNER_0003"
+    base_card0_co["pan"] = "4000000000009003"
+    base_card0_co["is_virtual"] = "0"
+    base_card0_co["card_status"] = "READY"
+    base_card0_co["customer_id"] = orig_acct1_cid
+
+    cards_df = pd.concat(
+        [cards_df, pd.DataFrame([base_card0, base_card2, base_card0_co])],
+        ignore_index=True,
+    )
+    accts_df.to_csv(accts_p, index=False)
+    cards_df.to_csv(cards_p, index=False)
+
+    bundle = load_dataset(ds_dir)
+    result = CustomerClassifier(seed=31).fit_predict(bundle)
+    html = render_dashboard_html(datasets={"multi": (bundle, result)})
+    ds = _extract_embedded_data(html)["datasets"]["multi"]
+
+    # 1. Portfolio-level customer & multi-structure metrics
+    port = ds["portfolio"]
+    assert port["total_customers"] >= 25
+    assert port["owner_customers"] == 24  # 25 accounts across 24 unique owners
+    assert port["multi_account_customers"] >= 1
+    assert port["multi_structure_customers"] >= 1
+    assert port["multi_card_accounts"] >= 1
+    assert port["shared_accounts"] >= 2
+    assert port["total_cards"] == len(bundle.cards)
+
+    # 2. Enriched account rows include customer link & structure counts
+    acct_by_id = {a["id"]: a for a in ds["accounts"]}
+    assert acct_by_id[acct0_id]["cid"] == multi_cid
+    assert acct_by_id[acct1_id]["cid"] == multi_cid
+    assert acct_by_id[acct0_id]["cust_accts_n"] == 3
+    assert acct_by_id[acct0_id]["cards_n"] >= 3
+    assert acct_by_id[acct0_id]["holders_n"] >= 2
+    assert acct_by_id[acct0_id]["multi_struct"] is True
+
+    # 3. Customer rollup & multi-structure graph
+    assert "customers" in ds
+    cust_by_id = {c["cid"]: c for c in ds["customers"]}
+    assert multi_cid in cust_by_id
+    mc = cust_by_id[multi_cid]
+    assert mc["owned_n"] == 2
+    assert mc["cohold_n"] == 1
+    assert mc["acct_n"] == 3
+    assert mc["multi_acct"] is True
+    assert mc["multi_struct"] is True
+    assert mc["has_virtual"] is True
+    assert mc["has_coholders"] is True
+    assert len(mc["structures"]) == 3
+    rels = {s["aid"]: s["rel"] for s in mc["structures"]}
+    assert rels == {acct0_id: "OWNER", acct1_id: "OWNER", acct2_id: "CO_HOLDER"}
+    assert "3 Accounts" in mc["struct_tags"]
+    assert "Owner + Co-Holder" in mc["struct_tags"]
+    assert "Private + Commercial" in mc["struct_tags"]
+    assert "Mixed Contracts" in mc["struct_tags"]
+    assert "Physical + Virtual" in mc["struct_tags"]
+
+    # Owned totals roll up exact sum of owned accounts
+    expected_spend = round(acct_by_id[acct0_id]["spend"] + acct_by_id[acct1_id]["spend"], 1)
+    expected_limit = round(acct_by_id[acct0_id]["limit"] + acct_by_id[acct1_id]["limit"], 0)
+    assert mc["spend"] == pytest.approx(expected_spend, abs=0.2)
+    assert mc["limit"] == pytest.approx(expected_limit, abs=1.0)
+
+    # Structure cards carry cardholder & virtual/status details
+    s0 = next(s for s in mc["structures"] if s["aid"] == acct0_id)
+    card_ids_s0 = {card["id"] for card in s0["cards"]}
+    assert "0CVIRT0000000001" in card_ids_s0
+    assert "0CPARTNER0000003" in card_ids_s0
+    partner_card = next(card for card in s0["cards"] if card["id"] == "0CPARTNER0000003")
+    assert partner_card["cid"] == orig_acct1_cid
+    assert partner_card["role"] == "CO_HOLDER"
+
+    # Secondary-only co-holder customer is visible too
+    assert orig_acct1_cid in cust_by_id
+    co_c = cust_by_id[orig_acct1_cid]
+    assert co_c["owned_n"] == 0
+    assert co_c["cohold_n"] >= 1
+    assert "Co-Holder Only" in co_c["struct_tags"]
+
+    # 4. Dashboard HTML includes Customer View toggle, Multi-Structure preset, & Drill-Down UI
+    assert 'id="explorerViewToggle"' in html
+    assert 'data-view="customers"' in html
+    assert 'data-view="accounts"' in html
+    assert 'data-preset="multi"' in html
+    assert 'id="customerDetailView"' in html
+    assert 'id="customerStructTree"' in html
+    assert 'id="customerStructuresList"' in html
+    assert "window.openCustomerDrilldown" in html
+    assert "window.openCustomerByAccount" in html
+    assert "window.openCustomerByAccount(aid)" in html
+
+    # 5. Sampling preserves exact full-dataset portfolio customer/structure metrics
+    html_sampled = render_dashboard_html(datasets={"multi": (bundle, result)}, max_accounts=10)
+    ds_sampled = _extract_embedded_data(html_sampled)["datasets"]["multi"]
+    assert len(ds_sampled["accounts"]) == 10
+    assert ds_sampled["portfolio"]["total_customers"] == port["total_customers"]
+    assert ds_sampled["portfolio"]["multi_account_customers"] == port["multi_account_customers"]
+    assert ds_sampled["portfolio"]["multi_structure_customers"] == port["multi_structure_customers"]
+
+
+def test_swiss_hierarchy_private_haka_2ka_zuka_and_commercial_tla_kost(tmp_path: Path) -> None:
+    """Pin TLA -> HAKA/2.KA/ZUKA (PRIVATE) and TLA -> KOST (up to 4 levels) -> HAKA (COMMERCIAL)."""
+    ds_dir = tmp_path / "swiss_hier_ds"
+    generate_dataset(customers_n=20, months=12, end_ym="2026-11", seed=47, out_dir=ds_dir)
+
+    accts_p = ds_dir / "accounts.csv"
+    cards_p = ds_dir / "cards.csv"
+    accts_df = pd.read_csv(accts_p, dtype=str, keep_default_na=False)
+    cards_df = pd.read_csv(cards_p, dtype=str, keep_default_na=False)
+
+    # Account 0: PRIVATE fallback when account_type_code is unmapped/blank -> 1 HAKA, 1 2.KA, 1 ZUKA
+    priv_aid = accts_df.loc[0, "account_id"]
+    priv_cid = accts_df.loc[0, "customer_id"]
+    partner_cid = accts_df.loc[3, "customer_id"]
+    accts_df.loc[0, "segment_code"] = "PRIVATE"
+    accts_df.loc[0, "account_type_code"] = ""
+
+    # Account 1: COMMERCIAL with 3 cards across 2 branches (branch_proxy KOST) — ALL must be HAKA
+    com_aid = accts_df.loc[1, "account_id"]
+    com_cid = accts_df.loc[1, "customer_id"]
+    com_emp_cid = accts_df.loc[4, "customer_id"]
+    accts_df.loc[1, "segment_code"] = "COMMERCIAL"
+
+    # Account 2: COMMERCIAL with explicit 4-level KOST path (L1 TLA -> L2 -> L3 -> L4 -> HAKA)
+    com4_aid = accts_df.loc[2, "account_id"]
+    com4_cid = accts_df.loc[2, "customer_id"]
+    accts_df.loc[2, "segment_code"] = "COMMERCIAL"
+    cards_df["kost_path"] = ""
+
+    # Clean cards on priv_aid so it has 1 physical owner READY card, then add 2.KA + ZUKA
+    priv_cards = cards_df[cards_df["account_id"] == priv_aid].copy()
+    cards_df = cards_df[cards_df["account_id"] != priv_aid].copy()
+    haka_card = priv_cards[priv_cards["customer_id"] == priv_cid].iloc[0].copy()
+    haka_card["is_virtual"] = "0"
+    haka_card["card_status"] = "READY"
+
+    sec_card = haka_card.copy()
+    sec_card["card_id"] = "0C2KA00000000001"
+    sec_card["card_number_hash"] = "HASH_2KA_0001"
+    sec_card["pan"] = "4000000000010001"
+    sec_card["is_virtual"] = "1"
+    sec_card["card_status"] = "READY"
+    sec_card["customer_id"] = priv_cid
+
+    zuka_card = haka_card.copy()
+    zuka_card["card_id"] = "0CZUKA0000000002"
+    zuka_card["card_number_hash"] = "HASH_ZUKA_0002"
+    zuka_card["pan"] = "4000000000010002"
+    zuka_card["is_virtual"] = "0"
+    zuka_card["card_status"] = "READY"
+    zuka_card["customer_id"] = partner_cid
+
+    # Commercial account 1 cards: 2 branches (CHZH, CHGE), 1 owner + 1 employee + 1 virtual — ALL HAKA
+    com_cards = cards_df[cards_df["account_id"] == com_aid].copy()
+    cards_df = cards_df[cards_df["account_id"] != com_aid].copy()
+    c1_a = com_cards.iloc[0].copy()
+    c1_a["customer_id"] = com_cid
+    c1_a["branch_code"] = "CHZH"
+    c1_a["is_virtual"] = "0"
+    c1_a["card_status"] = "READY"
+
+    c1_b = c1_a.copy()
+    c1_b["card_id"] = "0CCOMHAKA0000003"
+    c1_b["card_number_hash"] = "HASH_COM_0003"
+    c1_b["pan"] = "4000000000010003"
+    c1_b["customer_id"] = com_emp_cid
+    c1_b["branch_code"] = "CHGE"
+    c1_b["is_virtual"] = "0"
+
+    c1_c = c1_a.copy()
+    c1_c["card_id"] = "0CCOMHAKA0000004"
+    c1_c["card_number_hash"] = "HASH_COM_0004"
+    c1_c["pan"] = "4000000000010004"
+    c1_c["customer_id"] = com_cid
+    c1_c["branch_code"] = "CHZH"
+    c1_c["is_virtual"] = "1"
+
+    # Commercial account 2 explicit 4-level KOST path with HAKA attached at L2, L3, AND L4
+    com4_cards = cards_df[cards_df["account_id"] == com4_aid].copy()
+    cards_df = cards_df[cards_df["account_id"] != com4_aid].copy()
+    c4_l2 = com4_cards.iloc[0].copy()
+    c4_l2["customer_id"] = com4_cid
+    c4_l2["kost_path"] = "EMEA"
+    c4_l3 = c4_l2.copy()
+    c4_l3["card_id"] = "0CCOM4L300000005"
+    c4_l3["card_number_hash"] = "HASH_COM4_0005"
+    c4_l3["pan"] = "4000000000010005"
+    c4_l3["kost_path"] = "EMEA/CH"
+    c4_l4 = c4_l2.copy()
+    c4_l4["card_id"] = "0CCOM4L400000006"
+    c4_l4["card_number_hash"] = "HASH_COM4_0006"
+    c4_l4["pan"] = "4000000000010006"
+    c4_l4["kost_path"] = "EMEA/CH/TREASURY"
+
+    # Commercial account 5 using explicit kost_id + parent_kost_id adjacency
+    com_adj_aid = accts_df.loc[5, "account_id"]
+    com_adj_cid = accts_df.loc[5, "customer_id"]
+    accts_df.loc[5, "segment_code"] = "COMMERCIAL"
+    cards_df["kost_id"] = ""
+    cards_df["parent_kost_id"] = ""
+    c5_base = cards_df[cards_df["account_id"] == com_adj_aid].iloc[0].copy()
+    cards_df = cards_df[cards_df["account_id"] != com_adj_aid].copy()
+    c5_hq = c5_base.copy()
+    c5_hq["customer_id"] = com_adj_cid
+    c5_hq["kost_id"] = "KOST-HQ"
+    c5_hq["parent_kost_id"] = ""
+    c5_sales = c5_base.copy()
+    c5_sales["card_id"] = "0CADJSALES000007"
+    c5_sales["card_number_hash"] = "HASH_ADJ_0007"
+    c5_sales["pan"] = "4000000000010007"
+    c5_sales["kost_id"] = "KOST-SALES"
+    c5_sales["parent_kost_id"] = "KOST-HQ"
+    c5_field = c5_base.copy()
+    c5_field["card_id"] = "0CADJFIELD000008"
+    c5_field["card_number_hash"] = "HASH_ADJ_0008"
+    c5_field["pan"] = "4000000000010008"
+    c5_field["kost_id"] = "KOST-FIELD"
+    c5_field["parent_kost_id"] = "KOST-SALES"
+
+    # Ensure owner customer of com_aid has branch CHZH so CHZH is L2 parent KOST and CHGE is L3 child KOST
+    custs_p = ds_dir / "customers.csv"
+    custs_df = pd.read_csv(custs_p, dtype=str, keep_default_na=False)
+    custs_df.loc[custs_df["customer_id"] == com_cid, "branch_code"] = "CHZH"
+    custs_df.to_csv(custs_p, index=False)
+
+    cards_df = pd.concat(
+        [
+            cards_df,
+            pd.DataFrame([haka_card, sec_card, zuka_card, c1_a, c1_b, c1_c, c4_l2, c4_l3, c4_l4, c5_hq, c5_sales, c5_field]),
+        ],
+        ignore_index=True,
+    )
+    accts_df.to_csv(accts_p, index=False)
+    cards_df.to_csv(cards_p, index=False)
+
+    bundle = load_dataset(ds_dir)
+    result = CustomerClassifier(seed=47).fit_predict(bundle)
+    html = render_dashboard_html(datasets={"swiss": (bundle, result)})
+    ds = _extract_embedded_data(html)["datasets"]["swiss"]
+
+    # Portfolio hierarchy counts
+    port = ds["portfolio"]
+    assert port["private_tla_count"] >= 1
+    assert port["commercial_tla_count"] >= 3
+    assert port["haka_count"] >= 9
+    assert port["second_card_count"] >= 1
+    assert port["zuka_count"] >= 1
+    assert port["kost_count"] >= 6
+
+    cust_by_id = {c["cid"]: c for c in ds["customers"]}
+
+    # 1. PRIVATE structure: TLA -> HAKA (1), 2.KA (1), ZUKA (1)
+    ps = next(s for s in cust_by_id[priv_cid]["structures"] if s["aid"] == priv_aid)
+    assert ps["struct_type"] == "PRIVATE"
+    assert ps["tla_id"] == priv_aid
+    assert ps["hierarchy_depth"] == 2
+    assert ps["card_counts"] == {"HAKA": 1, "2.KA": 1, "ZUKA": 1}
+    p_roles = {card["id"]: card["card_type"] for card in ps["cards"]}
+    assert p_roles[haka_card["card_id"]] == "HAKA"
+    assert p_roles["0C2KA00000000001"] == "2.KA"
+    assert p_roles["0CZUKA0000000002"] == "ZUKA"
+
+    # 2. COMMERCIAL structure (branch proxy): L1 TLA -> L2 Parent KOST (CHZH, 2 direct HAKA) -> L3 Child KOST (CHGE, 1 direct HAKA)
+    cs = next(s for s in cust_by_id[com_cid]["structures"] if s["aid"] == com_aid)
+    assert cs["struct_type"] == "COMMERCIAL"
+    assert cs["tla_id"] == com_aid
+    assert cs["kost_source"] == "branch_proxy"
+    assert cs["max_levels"] == 4
+    assert cs["hierarchy_depth"] == 3  # L1 TLA -> L2 CHZH -> L3 CHGE
+    assert cs["card_counts"] == {"HAKA": 3, "2.KA": 0, "ZUKA": 0}
+    assert all(card["card_type"] == "HAKA" for card in cs["cards"])
+    assert len(cs["kost_tree"]) == 1
+    k_parent = cs["kost_tree"][0]
+    assert k_parent["level"] == 2 and k_parent["code"] == "CHZH"
+    assert k_parent["parent_code"] == com_aid
+    assert k_parent["direct_haka_count"] == 2
+    assert k_parent["child_kost_count"] == 1
+    assert k_parent["card_count"] == 3
+    k_child = k_parent["children"][0]
+    assert k_child["level"] == 3 and k_child["code"] == "CHGE"
+    assert k_child["parent_code"] == "CHZH"
+    assert k_child["direct_haka_count"] == 1
+    assert k_child["child_kost_count"] == 0
+
+    # 3. COMMERCIAL 4-level explicit hierarchy with HAKA attached at EVERY KOST level (L2, L3, AND L4)
+    cs4 = next(s for s in cust_by_id[com4_cid]["structures"] if s["aid"] == com4_aid)
+    assert cs4["struct_type"] == "COMMERCIAL"
+    assert cs4["kost_source"] == "explicit"
+    assert cs4["hierarchy_depth"] == 4
+    assert all(card["card_type"] == "HAKA" for card in cs4["cards"])
+    l2 = cs4["kost_tree"][0]
+    assert l2["level"] == 2 and l2["code"] == "EMEA"
+    assert l2["direct_haka_count"] == 1 and l2["child_kost_count"] == 1 and l2["card_count"] == 3
+    l3 = l2["children"][0]
+    assert l3["level"] == 3 and l3["code"] == "CH" and l3["parent_code"] == "EMEA"
+    assert l3["direct_haka_count"] == 1 and l3["child_kost_count"] == 1 and l3["card_count"] == 2
+    l4 = l3["children"][0]
+    assert l4["level"] == 4 and l4["code"] == "TREASURY" and l4["parent_code"] == "CH"
+    assert l4["direct_haka_count"] == 1 and l4["child_kost_count"] == 0 and len(l4["cards"]) == 1
+
+    # 4. COMMERCIAL explicit parent_kost_id adjacency resolves L1 TLA -> L2 KOST-HQ -> L3 KOST-SALES -> L4 KOST-FIELD
+    cs_adj = next(s for s in cust_by_id[com_adj_cid]["structures"] if s["aid"] == com_adj_aid)
+    assert cs_adj["kost_source"] == "explicit"
+    assert cs_adj["hierarchy_depth"] == 4
+    hq = cs_adj["kost_tree"][0]
+    assert hq["code"] == "KOST-HQ" and hq["direct_haka_count"] == 1 and hq["child_kost_count"] == 1
+    sales = hq["children"][0]
+    assert sales["code"] == "KOST-SALES" and sales["parent_code"] == "KOST-HQ" and sales["direct_haka_count"] == 1
+    field = sales["children"][0]
+    assert field["code"] == "KOST-FIELD" and field["parent_code"] == "KOST-SALES" and field["direct_haka_count"] == 1
+
+    # 5. Account-level summary also exposes hierarchy counts & type for Account View
+    acct_by_id = {a["id"]: a for a in ds["accounts"]}
+    assert acct_by_id[priv_aid]["struct_type"] == "PRIVATE"
+    assert acct_by_id[priv_aid]["card_counts"] == {"HAKA": 1, "2.KA": 1, "ZUKA": 1}
+    assert acct_by_id[com_aid]["struct_type"] == "COMMERCIAL"
+    assert acct_by_id[com_aid]["card_counts"] == {"HAKA": 3, "2.KA": 0, "ZUKA": 0}
+    assert acct_by_id[com_aid]["kost_n"] == 2
+    assert acct_by_id[com_aid]["hierarchy_depth"] == 3
+
+    # 6. UI contains hierarchy filter, SVG org-chart renderer, and Swiss labels
+    assert 'id="fStructType"' in html
+    assert "renderHierarchySvg" in html
+    assert "hier-svg" in html
+    assert "HAKA" in html
+    assert "2.KA" in html
+    assert "ZUKA" in html
+
+
+def test_account_type_code_identifies_private_haka_2ka_zuka_and_commercial_haka_only(
+    tmp_path: Path,
+) -> None:
+    """Pin accounts.account_type_code -> HAKA (0001), 2.KA (0002), ZUKA (0003) on PRIVATE; COMMERCIAL is HAKA-only with KOST."""
+    ds_dir = tmp_path / "atc_hier_ds"
+    generate_dataset(customers_n=12, months=12, end_ym="2026-11", seed=53, out_dir=ds_dir)
+
+    accts_p = ds_dir / "accounts.csv"
+    cards_p = ds_dir / "cards.csv"
+    accts_df = pd.read_csv(accts_p, dtype=str, keep_default_na=False)
+    cards_df = pd.read_csv(cards_p, dtype=str, keep_default_na=False)
+    cards_df["kost_path"] = ""
+
+    # Account 0: PRIVATE 0001 -> HAKA (even if an extra co-holder plastic is attached to the HAKA account)
+    aid_haka = accts_df.loc[0, "account_id"]
+    cid_owner = accts_df.loc[0, "customer_id"]
+    cid_other = accts_df.loc[4, "customer_id"]
+    accts_df.loc[0, "segment_code"] = "PRIVATE"
+    accts_df.loc[0, "account_type_code"] = "0001"
+    # Even if kost_path is present on a PRIVATE card row, PRIVATE never builds KOST
+    cards_df.loc[cards_df["account_id"] == aid_haka, "kost_path"] = "SHOULD_IGNORE/ON_PRIVATE"
+    c0_extra = cards_df[cards_df["account_id"] == aid_haka].iloc[0].copy()
+    c0_extra["card_id"] = "0CHAKAEXTRA00001"
+    c0_extra["card_number_hash"] = "HASH_HAKA_EXTRA_1"
+    c0_extra["pan"] = "4000000099990001"
+    c0_extra["customer_id"] = cid_other
+
+    # Account 1: PRIVATE 0002 -> 2.KA (single primary physical owner card MUST be 2.KA, NOT HAKA)
+    aid_2ka = accts_df.loc[1, "account_id"]
+    accts_df.loc[1, "customer_id"] = cid_owner
+    accts_df.loc[1, "segment_code"] = "PRIVATE"
+    accts_df.loc[1, "account_type_code"] = "0002"
+    cards_df = cards_df[cards_df["account_id"] != aid_2ka].copy()
+    c_2ka = c0_extra.copy()
+    c_2ka["card_id"] = "0CATC2KA00000002"
+    c_2ka["account_id"] = aid_2ka
+    c_2ka["customer_id"] = cid_owner
+    c_2ka["card_number_hash"] = "HASH_ATC_2KA_002"
+    c_2ka["pan"] = "4000000099990002"
+    c_2ka["is_virtual"] = "0"
+    c_2ka["card_status"] = "READY"
+    c_2ka["kost_path"] = ""
+
+    # Account 2: PRIVATE 0003 -> ZUKA partner card (single primary physical owner-matched card MUST be ZUKA, NOT HAKA)
+    aid_zuka = accts_df.loc[2, "account_id"]
+    cid_zuka = accts_df.loc[2, "customer_id"]
+    accts_df.loc[2, "segment_code"] = "PRIVATE"
+    accts_df.loc[2, "account_type_code"] = "0003"
+    cards_df = cards_df[cards_df["account_id"] != aid_zuka].copy()
+    c_zuka = c_2ka.copy()
+    c_zuka["card_id"] = "0CATCZUKA0000003"
+    c_zuka["account_id"] = aid_zuka
+    c_zuka["customer_id"] = cid_zuka
+    c_zuka["card_number_hash"] = "HASH_ATC_ZUKA_03"
+    c_zuka["pan"] = "4000000099990003"
+
+    # Account 3: COMMERCIAL with account_type_code="0003" and partner customer_id -> MUST still be 100% HAKA with KOST (never 2.KA/ZUKA)
+    aid_com = accts_df.loc[3, "account_id"]
+    cid_com = accts_df.loc[3, "customer_id"]
+    accts_df.loc[3, "segment_code"] = "COMMERCIAL"
+    accts_df.loc[3, "account_type_code"] = "0003"
+    cards_df = cards_df[cards_df["account_id"] != aid_com].copy()
+    c_com1 = c_2ka.copy()
+    c_com1["card_id"] = "0CATCCOM00000004"
+    c_com1["account_id"] = aid_com
+    c_com1["customer_id"] = cid_com
+    c_com1["card_number_hash"] = "HASH_ATC_COM_004"
+    c_com1["pan"] = "4000000099990004"
+    c_com1["kost_path"] = "CH/HQ"
+    c_com2 = c_com1.copy()
+    c_com2["card_id"] = "0CATCCOM00000005"
+    c_com2["customer_id"] = cid_other
+    c_com2["card_number_hash"] = "HASH_ATC_COM_005"
+    c_com2["pan"] = "4000000099990005"
+    c_com2["kost_path"] = "CH/HQ/SALES"
+
+    # Account 5: PRIVATE literal "ZUKA" account_type_code -> ZUKA
+    aid_lit = accts_df.loc[5, "account_id"]
+    accts_df.loc[5, "segment_code"] = "PRIVATE"
+    accts_df.loc[5, "account_type_code"] = "ZUKA"
+
+    cards_df = pd.concat(
+        [cards_df, pd.DataFrame([c0_extra, c_2ka, c_zuka, c_com1, c_com2])],
+        ignore_index=True,
+    )
+    accts_df.to_csv(accts_p, index=False)
+    cards_df.to_csv(cards_p, index=False)
+
+    bundle = load_dataset(ds_dir)
+    result = CustomerClassifier(seed=53).fit_predict(bundle)
+    html = render_dashboard_html(datasets={"atc": (bundle, result)})
+    ds = _extract_embedded_data(html)["datasets"]["atc"]
+
+    acct_by_id = {a["id"]: a for a in ds["accounts"]}
+    cust_by_id = {c["cid"]: c for c in ds["customers"]}
+
+    # PRIVATE 0001 -> all cards on account are HAKA, zero KOST
+    s_haka = next(s for s in cust_by_id[cid_owner]["structures"] if s["aid"] == aid_haka)
+    assert s_haka["struct_type"] == "PRIVATE"
+    assert s_haka["atype"] == "0001"
+    assert s_haka["atype_role"] == "HAKA"
+    assert s_haka["kost_n"] == 0 and s_haka["kost_tree"] == []
+    assert all(c["card_type"] == "HAKA" for c in s_haka["cards"])
+    assert s_haka["card_counts"]["2.KA"] == 0 and s_haka["card_counts"]["ZUKA"] == 0
+
+    # PRIVATE 0002 -> 2.KA (even for single physical READY owner card)
+    s_2ka = next(s for s in cust_by_id[cid_owner]["structures"] if s["aid"] == aid_2ka)
+    assert s_2ka["atype"] == "0002"
+    assert s_2ka["atype_role"] == "2.KA"
+    assert s_2ka["card_counts"] == {"HAKA": 0, "2.KA": 1, "ZUKA": 0}
+    assert [c["card_type"] for c in s_2ka["cards"]] == ["2.KA"]
+    assert acct_by_id[aid_2ka]["card_counts"] == {"HAKA": 0, "2.KA": 1, "ZUKA": 0}
+    assert acct_by_id[aid_2ka]["atype_role"] == "2.KA"
+
+    # PRIVATE 0003 -> ZUKA partner card (even when card customer_id == account customer_id)
+    s_zuka = next(s for s in cust_by_id[cid_zuka]["structures"] if s["aid"] == aid_zuka)
+    assert s_zuka["atype"] == "0003"
+    assert s_zuka["atype_role"] == "ZUKA"
+    assert s_zuka["card_counts"] == {"HAKA": 0, "2.KA": 0, "ZUKA": 1}
+    assert [c["card_type"] for c in s_zuka["cards"]] == ["ZUKA"]
+    assert acct_by_id[aid_zuka]["card_counts"] == {"HAKA": 0, "2.KA": 0, "ZUKA": 1}
+    assert acct_by_id[aid_zuka]["atype_role"] == "ZUKA"
+
+    # PRIVATE literal "ZUKA" -> ZUKA
+    assert acct_by_id[aid_lit]["atype_role"] == "ZUKA"
+    assert acct_by_id[aid_lit]["card_counts"]["HAKA"] == 0
+    assert acct_by_id[aid_lit]["card_counts"]["ZUKA"] >= 1
+
+    # COMMERCIAL with account_type_code="0003" -> still 100% HAKA under KOST (never 2.KA or ZUKA)
+    s_com = next(s for s in cust_by_id[cid_com]["structures"] if s["aid"] == aid_com)
+    assert s_com["struct_type"] == "COMMERCIAL"
+    assert s_com["atype_role"] == "HAKA"
+    assert s_com["kost_n"] == 3
+    assert s_com["card_counts"] == {"HAKA": 2, "2.KA": 0, "ZUKA": 0}
+    assert all(c["card_type"] == "HAKA" for c in s_com["cards"])
+
+    # Static contract invariance: changing account_type_code MUST NOT alter behavioral classifications
+    accts_df["account_type_code"] = "0003"
+    accts_df.to_csv(accts_p, index=False)
+    bundle_shifted = load_dataset(ds_dir)
+    result_shifted = CustomerClassifier(seed=53).fit_predict(bundle_shifted)
+    pd.testing.assert_series_equal(
+        result.predictions["customer_segment"], result_shifted.predictions["customer_segment"]
+    )
+    pd.testing.assert_series_equal(
+        result.predictions["payment_class"], result_shifted.predictions["payment_class"]
+    )
+    assert "KOST" in html
+    assert "TLA" in html
+
+
+def test_dashboard_plastics_transactions_cardless_tla_and_closed_status(tmp_path: Path) -> None:
+    """Pin plastic-level txn visualization, cardless TLA umbrella, and open/closed status counts."""
+    ds_dir = tmp_path / "plastics_ds"
+    generate_dataset(customers_n=20, months=12, end_ym="2026-11", seed=63, out_dir=ds_dir)
+
+    accts_p = ds_dir / "accounts.csv"
+    cards_p = ds_dir / "cards.csv"
+    accts_df = pd.read_csv(accts_p, dtype=str, keep_default_na=False)
+    cards_df = pd.read_csv(cards_p, dtype=str, keep_default_na=False)
+
+    # Mark account 0 OPEN with 1 active PROD plastic + 1 destroyed DEST/CANI plastic; account 1 CLOS
+    open_aid = accts_df.loc[0, "account_id"]
+    open_cid = accts_df.loc[0, "customer_id"]
+    closed_aid = accts_df.loc[1, "account_id"]
+    accts_df.loc[0, "manual_status_code"] = ""
+    accts_df.loc[1, "manual_status_code"] = "CLOS"
+    cards_df.loc[cards_df["account_id"] == closed_aid, "card_status"] = "CLOSED"
+
+    base_c = cards_df[cards_df["account_id"] == open_aid].iloc[0].copy()
+    dest_c = base_c.copy()
+    dest_c["card_id"] = "0CDESTCARD000001"
+    dest_c["plastic_id"] = "0CDESTPLAS000001"
+    dest_c["plastic_issue_nbr"] = "4"
+    dest_c["card_number_hash"] = "HASH_DEST_0001"
+    dest_c["pan"] = "4000000000020001"
+    dest_c["card_status"] = "BLOCKED"
+    dest_c["plastic_status_code"] = "CANI"
+    dest_c["production_status_code"] = "DEST"
+    dest_c["is_virtual"] = "0"
+    cards_df = pd.concat([cards_df, pd.DataFrame([dest_c])], ignore_index=True)
+
+    accts_df.to_csv(accts_p, index=False)
+    cards_df.to_csv(cards_p, index=False)
+
+    bundle = load_dataset(ds_dir)
+    result = CustomerClassifier(seed=63).fit_predict(bundle)
+    html = render_dashboard_html(datasets={"plastics": (bundle, result)})
+    ds = _extract_embedded_data(html)["datasets"]["plastics"]
+
+    port = ds["portfolio"]
+    assert port["active_accounts_count"] + port["closed_accounts_count"] == 20
+    assert port["closed_accounts_count"] >= 1
+    assert port["total_plastics"] == len(bundle.cards)
+    assert port["active_plastics_count"] >= 1
+    assert port["destroyed_plastics_count"] >= 1
+    assert port["plastics_with_txns_count"] >= 1
+
+    cust_by_id = {c["cid"]: c for c in ds["customers"]}
+    s_open = next(s for s in cust_by_id[open_cid]["structures"] if s["aid"] == open_aid)
+    assert s_open["is_closed"] is False
+    assert s_open["plastic_txns"] > 0
+    assert s_open["acct_level_txns"] >= 0
+
+    dest_card = next(card for card in s_open["cards"] if card["id"] == "0CDESTCARD000001")
+    assert dest_card["plastic_id"] == "0CDESTPLAS000001"
+    assert dest_card["issue_nbr"] == "4"
+    assert dest_card["prod_status"] == "DEST"
+    assert dest_card["plastic_st"] == "CANI"
+    assert dest_card["total_txns"] == 0
+    assert len(dest_card["plastics"]) == 1
+    assert dest_card["plastics"][0]["plastic_id"] == "0CDESTPLAS000001"
+
+    prod_card = next(card for card in s_open["cards"] if card["id"] != "0CDESTCARD000001" and card["role"] == "OWNER")
+    assert prod_card["prod_status"] == "PROD"
+    assert prod_card["plastic_id"] != ""
+    assert prod_card["total_txns"] > 0
+    assert prod_card["plastics"][0]["txns"] == prod_card["total_txns"]
+
+    acct_by_id = {a["id"]: a for a in ds["accounts"]}
+    assert acct_by_id[open_aid]["is_closed"] is False
+    assert acct_by_id[closed_aid]["is_closed"] is True
+
+    # UI renders cardless TLA umbrella, Plastic nodes, and Open/Closed account status filter
+    assert 'id="fAcctStatus"' in html
+    assert '"PLASTIC_DEST" : "PLASTIC"' in html
+    assert "0 direct cards" in html
+    assert "Plastic ID" in html
+
+
+def _count_sentences(text: str) -> int:
+    parts = [s.strip() for s in re.split(r"[.!?]+(?:\s+|$)", text.strip()) if s.strip()]
+    return len(parts)
+
+
+def test_issue20_segment_profiles_charts_ai_insights_and_6m_synth(tmp_path: Path) -> None:
+    """Pin Issue #20 acceptance criteria on 6-month synthetic data (+ empty-segment resilience)."""
+    import shutil
+    import subprocess
+
+    ds_dir = tmp_path / "synth_6m"
+    generate_dataset(customers_n=80, months=6, end_ym="2026-11", seed=2026, out_dir=ds_dir)
+    bundle = load_dataset(ds_dir)
+    result = CustomerClassifier(seed=2026).fit_predict(bundle)
+
+    html = render_dashboard_html(datasets={"Synth · Last 6 Months": (bundle, result)})
+    payload = _extract_embedded_data(html)
+    ds = payload["datasets"]["Synth · Last 6 Months"]
+
+    # AC 1: >= 4 required focus segments classified; every customer belongs to 1 primary segment
+    focus_required = {
+        "HIGH_VALUE_HIGH_ENGAGEMENT",
+        "FREQUENT_SHOPPERS",
+        "TRAVEL_ORIENTED",
+        "DECLINING_ACTIVITY",
+    }
+    assert focus_required.issubset(set(payload["focusSegments"]))
+    assert "segment_details" in ds
+    seg_details = ds["segment_details"]
+    assert focus_required.issubset(set(seg_details.keys()))
+
+    total_seg_customers = sum(int(d["customer_count"]) for d in seg_details.values())
+    assert total_seg_customers == ds["portfolio"]["segmented_customers"] == len(bundle.customers)
+    assert len(bundle.customers) >= 80
+    assert sum(int(d["account_count"]) for d in seg_details.values()) == len(bundle.accounts) == 80
+
+    # Sampling cap MUST NOT distort full-dataset primary customer segment counts
+    html_sampled = render_dashboard_html(
+        datasets={"Synth · Last 6 Months": (bundle, result)}, max_accounts=20
+    )
+    ds_sampled = _extract_embedded_data(html_sampled)["datasets"]["Synth · Last 6 Months"]
+    assert (
+        sum(int(d["customer_count"]) for d in ds_sampled["segment_details"].values())
+        == len(bundle.customers)
+    )
+
+    # AC 2 & AC 3: 6-month trend horizon + per-segment spend, frequency, recency, channels, categories
+    trend_months = ds["segment_trend_months"]
+    assert len(trend_months) == 6
+    assert trend_months[0] == "2026-06"
+    assert trend_months[-1] == "2026-11"
+
+    non_empty_segs = 0
+    for seg_key, d in seg_details.items():
+        assert d["segment"] == seg_key
+        assert d["label"] == payload["labels"][seg_key]
+        assert d["definition"] == payload["descriptions"][seg_key]
+        assert isinstance(d["is_focus"], bool)
+        assert len(d["monthly_trend"]) == 6
+
+        # Narrative summary: strictly 2..4 sentences (and naive dot split also 2..4)
+        narrative = str(d["narrative_summary"]).strip()
+        assert 2 <= _count_sentences(narrative) <= 4, f"Bad sentence count for {seg_key}: {narrative}"
+        naive_dots = [s.strip() for s in narrative.split(".") if s.strip()]
+        assert 2 <= len(naive_dots) <= 4, f"Decimals/abbrevs leaked into narrative: {narrative}"
+
+        # AC 4: AI recommendations (campaign/offer, retention/upsell strategy, risk/opportunity)
+        ins = d["ai_insights"]
+        assert str(ins["campaign_offer"]).strip()
+        assert str(ins["retention_upsell_strategy"]).strip()
+        assert str(ins["risk_or_opportunity"]).strip()
+        assert ins["risk_level"] in {"opportunity", "watch", "high_risk"}
+
+        if d["account_count"] > 0:
+            non_empty_segs += 1
+            assert d["total_spend_chf"] > 0
+            assert d["avg_monthly_spend_chf"] > 0
+            assert d["avg_monthly_txns"] > 0
+            assert d["median_recency_days"] >= 0
+            assert 0.0 <= d["active_cycle_pct"] <= 100.0
+            ch_sum = sum(float(ch["share_pct"]) for ch in d["channels"])
+            assert ch_sum == pytest.approx(100.0, abs=0.5)
+            assert d["preferred_channel"] in {ch["channel"] for ch in d["channels"]}
+            assert len(d["categories"]) >= 1
+            assert d["top_category"] == d["categories"][0]["category"]
+            assert len(d["card_products"]) >= 1
+
+    assert non_empty_segs >= 4
+
+    # Empty-segment & zero-reversal resilience (0% FX / 0% travel / 0 spend reversals)
+    txns_p = ds_dir / "cleared_transactions.csv"
+    txns_df = pd.read_csv(txns_p, dtype=str, keep_default_na=False)
+    txns_df = txns_df[txns_df["debit_credit_code"] != "CRED"].copy()
+    txns_df["txn_currency"] = "CHF"
+    txns_df["posting_currency"] = "CHF"
+    txns_df["merchant_country"] = "CHE"
+    txns_df.loc[txns_df["mcc"].isin(["4511", "7011", "7512", "4722"]), "mcc"] = "5411"
+    txns_df.to_csv(txns_p, index=False)
+    no_fx_bundle = load_dataset(ds_dir)
+    no_fx_res = CustomerClassifier(seed=2026).fit_predict(no_fx_bundle)
+    no_fx_ds = _extract_embedded_data(
+        render_dashboard_html(datasets={"no_fx": (no_fx_bundle, no_fx_res)})
+    )["datasets"]["no_fx"]
+    trav_d = no_fx_ds["segment_details"]["TRAVEL_ORIENTED"]
+    assert trav_d["customer_count"] == 0
+    assert trav_d["total_spend_chf"] == 0.0
+    assert 2 <= _count_sentences(trav_d["narrative_summary"]) <= 4
+
+    # AC 2, AC 3, AC 5: UI tabs, click-to-profile, side-by-side comparison, bar/pie/line charts, glossary
+    assert 'id="tab-segments"' in html
+    assert 'id="panel-segments"' in html
+    assert 'id="segmentProfileDetail"' in html
+    assert 'id="segCategoryBarChart"' in html
+    assert 'id="segChannelPieChart"' in html
+    assert 'id="segTrendLineChart"' in html
+    assert 'id="segmentCompareTable"' in html
+    assert 'id="segmentDefinitionsPanel"' in html
+    assert "window.openSegmentProfile" in html
+
+    # Verify emitted JS parses cleanly in Node
+    node_bin = shutil.which("node")
+    if node_bin is not None:
+        m = re.search(r"<script>(.*)</script>", html, flags=re.DOTALL)
+        assert m is not None
+        js_file = tmp_path / "issue20_check.js"
+        js_file.write_text(m.group(1), encoding="utf-8")
+        proc = subprocess.run(
+            [node_bin, "--check", str(js_file)], capture_output=True, text=True, check=False
+        )
+        assert proc.returncode == 0, f"JS syntax error:\n{proc.stderr}"
+
+
+def test_issue21_rule_based_priority_boundaries() -> None:
+    """Pin exact Issue #21 rule thresholds and priority waterfall order."""
+    from hackathon.report import dashboard as dash_mod
+
+    eval_fn = getattr(dash_mod, "evaluate_rule_segment", None)
+    assert callable(eval_fn), "evaluate_rule_segment must be defined in hackathon.report.dashboard"
+
+    assert list(getattr(dash_mod, "RULE_SEGMENTS", ())) == [
+        "HIGH_VALUE_HIGH_ENGAGEMENT",
+        "TRAVEL_ORIENTED",
+        "FREQUENT_SHOPPERS",
+        "DECLINING_ACTIVITY",
+        "OTHERS",
+    ]
+
+    # 1. Exact High-Value / High-Engagement boundary (>=1000, >=6, <=30) & top priority override
+    assert (
+        eval_fn(
+            total_spend_12m=1000.0,
+            txn_count_6m=6,
+            days_since_last_txn=30.0,
+            travel_spend_share=0.9,
+            spend_trend=-0.6,
+        )
+        == "HIGH_VALUE_HIGH_ENGAGEMENT"
+    )
+
+    # 2. Travel-Oriented (>=0.5 travel share, >=2 txns in 6m) overrides Frequent Shoppers & Declining
+    assert (
+        eval_fn(
+            total_spend_12m=850.0,
+            txn_count_6m=8,
+            days_since_last_txn=15.0,
+            travel_spend_share=0.5,
+            spend_trend=-0.5,
+        )
+        == "TRAVEL_ORIENTED"
+    )
+    # Travel share >= 0.5 but txn_count_6m < 2 must NOT match Travel-Oriented
+    assert (
+        eval_fn(
+            total_spend_12m=1500.0,
+            txn_count_6m=1,
+            days_since_last_txn=40.0,
+            travel_spend_share=0.8,
+            spend_trend=0.0,
+        )
+        == "OTHERS"
+    )
+
+    # 3. Frequent Shoppers (>=6 txns in 6m, <1000 CHF 12m spend, <=60 days recency) overrides Declining
+    assert (
+        eval_fn(
+            total_spend_12m=999.99,
+            txn_count_6m=6,
+            days_since_last_txn=60.0,
+            travel_spend_share=0.49,
+            spend_trend=-0.5,
+        )
+        == "FREQUENT_SHOPPERS"
+    )
+    # Frequent shopper with recency > 60 days falls through
+    assert (
+        eval_fn(
+            total_spend_12m=500.0,
+            txn_count_6m=7,
+            days_since_last_txn=61.0,
+            travel_spend_share=0.1,
+            spend_trend=0.0,
+        )
+        == "OTHERS"
+    )
+
+    # 4. Declining Activity (spend_trend <= -0.3 OR days_since_last_txn > 90)
+    assert (
+        eval_fn(
+            total_spend_12m=1400.0,
+            txn_count_6m=4,
+            days_since_last_txn=25.0,
+            travel_spend_share=0.1,
+            spend_trend=-0.3,
+        )
+        == "DECLINING_ACTIVITY"
+    )
+    assert (
+        eval_fn(
+            total_spend_12m=1400.0,
+            txn_count_6m=0,
+            days_since_last_txn=90.1,
+            travel_spend_share=0.0,
+            spend_trend=0.0,
+        )
+        == "DECLINING_ACTIVITY"
+    )
+
+    # 5. Others fallback when none of rules 1..4 match
+    assert (
+        eval_fn(
+            total_spend_12m=1400.0,
+            txn_count_6m=4,
+            days_since_last_txn=90.0,
+            travel_spend_share=0.2,
+            spend_trend=-0.29,
+        )
+        == "OTHERS"
+    )
+
+
+def test_issue21_rule_based_dashboard_views_all_five_segments_and_6m_synth(tmp_path: Path) -> None:
+    """Pin Issue #21 rule-based segmentation, all 5 segments, charts, AI insights, and 6m synth load."""
+    import shutil
+    import subprocess
+
+    ds_dir = tmp_path / "synth_6m_rules"
+    generate_dataset(customers_n=60, months=6, end_ym="2026-11", seed=2026, out_dir=ds_dir)
+
+    # Craft 5 deterministic accounts (0..4) exercising all 5 rule segments end-to-end
+    accts_df = pd.read_csv(ds_dir / "accounts.csv", dtype=str, keep_default_na=False)
+    txns_p = ds_dir / "cleared_transactions.csv"
+    txns_df = pd.read_csv(txns_p, dtype=str, keep_default_na=False)
+    stmts_df = pd.read_csv(ds_dir / "account_statements.csv", dtype=str, keep_default_na=False)
+
+    ref_date_str = max(
+        pd.to_datetime(txns_df["txn_date"], format="mixed", dayfirst=True).max(),
+        pd.to_datetime(stmts_df["period_end_date"], format="mixed", dayfirst=True).max(),
+    ).strftime("%Y-%m-%d")
+    ref_dt = pd.Timestamp(ref_date_str)
+
+    target_aids = [accts_df.loc[i, "account_id"] for i in range(5)]
+    target_cids = [accts_df.loc[i, "customer_id"] for i in range(5)]
+    template_row = txns_df[txns_df["debit_credit_code"] == "DEBT"].iloc[0].copy()
+    txns_df = txns_df[~txns_df["account_id"].isin(target_aids)].copy()
+
+    crafted_rows: list[pd.Series] = []
+    seq = 900000
+
+    def _add_txn(aid: str, days_ago: int, amt: float, mcc: str = "5411") -> None:
+        nonlocal seq
+        seq += 1
+        r = template_row.copy()
+        d_str = (ref_dt - pd.Timedelta(days=days_ago)).strftime("%Y-%m-%d")
+        r["transaction_id"] = f"2026{seq:012d}"
+        r["account_id"] = aid
+        r["txn_type_code"] = "1030"
+        r["debit_credit_code"] = "DEBT"
+        r["txn_date"] = d_str
+        r["posting_date"] = d_str
+        r["txn_amount"] = f"{amt:.2f}"
+        r["posting_amount"] = f"{amt:.2f}"
+        r["txn_currency"] = "CHF"
+        r["posting_currency"] = "CHF"
+        r["merchant_country"] = "CHE"
+        r["mcc"] = mcc
+        crafted_rows.append(r)
+
+    # Account 0 -> HIGH_VALUE_HIGH_ENGAGEMENT (>=1000 CHF, >=6 txns in 6m, <=30d recency)
+    for idx_t in range(6):
+        _add_txn(target_aids[0], 5 + idx_t * 10, 250.0, "5411")
+    # Account 1 -> TRAVEL_ORIENTED (<1000 CHF so not HV, >=50% travel MCC 4511, >=2 txns in 6m)
+    _add_txn(target_aids[1], 10, 400.0, "4511")
+    _add_txn(target_aids[1], 25, 200.0, "7011")
+    _add_txn(target_aids[1], 30, 100.0, "5411")
+    # Account 2 -> FREQUENT_SHOPPERS (>=6 txns, <1000 CHF, <=60d recency, <50% travel)
+    for idx_t in range(7):
+        _add_txn(target_aids[2], 12 + idx_t * 6, 80.0, "5311")
+    # Account 3 -> DECLINING_ACTIVITY (inactive > 90 days)
+    _add_txn(target_aids[3], 120, 300.0, "5411")
+    _add_txn(target_aids[3], 140, 300.0, "5411")
+    # Account 4 -> OTHERS (3 txns < 6, <50% travel, active 20d ago <=90, growing/flat spend_trend > -0.3)
+    _add_txn(target_aids[4], 140, 200.0, "5411")
+    _add_txn(target_aids[4], 45, 150.0, "5411")
+    _add_txn(target_aids[4], 20, 150.0, "5411")
+
+    txns_df = pd.concat([txns_df, pd.DataFrame(crafted_rows)], ignore_index=True)
+    txns_df.to_csv(txns_p, index=False)
+
+    bundle = load_dataset(ds_dir)
+    result = CustomerClassifier(seed=2026).fit_predict(bundle)
+    html = render_dashboard_html(datasets={"Synth · Last 6 Months": (bundle, result)})
+    payload = _extract_embedded_data(html)
+    ds = payload["datasets"]["Synth · Last 6 Months"]
+
+    # AC 1: 5 rule-based segments in exact priority order; every customer in exactly 1 primary segment
+    expected_order = [
+        "HIGH_VALUE_HIGH_ENGAGEMENT",
+        "TRAVEL_ORIENTED",
+        "FREQUENT_SHOPPERS",
+        "DECLINING_ACTIVITY",
+        "OTHERS",
+    ]
+    assert payload["ruleSegments"] == expected_order
+    assert set(payload["ruleFocusSegments"]) == {
+        "HIGH_VALUE_HIGH_ENGAGEMENT",
+        "TRAVEL_ORIENTED",
+        "FREQUENT_SHOPPERS",
+        "DECLINING_ACTIVITY",
+    }
+    rule_details = ds["rule_segment_details"]
+    assert list(rule_details.keys()) == expected_order
+
+    total_rule_custs = sum(int(d["customer_count"]) for d in rule_details.values())
+    assert total_rule_custs == ds["portfolio"]["segmented_customers"] == len(bundle.customers)
+    assert sum(int(d["account_count"]) for d in rule_details.values()) == len(bundle.accounts)
+
+    # Verify crafted customers 0..4 landed in their exact expected rule segments
+    cust_by_id = {c["cid"]: c for c in ds["customers"]}
+    assert cust_by_id[target_cids[0]]["rule_seg"] == "HIGH_VALUE_HIGH_ENGAGEMENT"
+    assert cust_by_id[target_cids[1]]["rule_seg"] == "TRAVEL_ORIENTED"
+    assert cust_by_id[target_cids[2]]["rule_seg"] == "FREQUENT_SHOPPERS"
+    assert cust_by_id[target_cids[3]]["rule_seg"] == "DECLINING_ACTIVITY"
+    assert cust_by_id[target_cids[4]]["rule_seg"] == "OTHERS"
+
+    # Sampling cap invariance for rule-based customer counts
+    ds_sampled = _extract_embedded_data(
+        render_dashboard_html(datasets={"Synth · Last 6 Months": (bundle, result)}, max_accounts=15)
+    )["datasets"]["Synth · Last 6 Months"]
+    assert (
+        sum(int(d["customer_count"]) for d in ds_sampled["rule_segment_details"].values())
+        == len(bundle.customers)
+    )
+
+    # AC 2, AC 3, AC 4: All 5 rule segments populated here; check metrics, trends, 2..4 sentence narrative, AI insights
+    assert len(ds["rule_segment_trend_months"]) == 6
+    for idx_s, seg_key in enumerate(expected_order, start=1):
+        d = rule_details[seg_key]
+        assert d["customer_count"] >= 1
+        assert d["priority_rank"] == idx_s
+        assert str(d["rule_formula"]).strip()
+        assert str(d["definition"]).strip()
+        assert len(d["monthly_trend"]) == 6
+        assert d["total_spend_chf"] > 0
+        assert d["avg_spend_12m_chf"] > 0
+        assert d["avg_txn_count_6m"] >= 0
+        assert 0.0 <= d["avg_travel_spend_share_pct"] <= 100.0
+        ch_sum = sum(float(ch["share_pct"]) for ch in d["channels"])
+        assert ch_sum == pytest.approx(100.0, abs=0.5)
+        assert len(d["categories"]) >= 1
+
+        narrative = str(d["narrative_summary"]).strip()
+        assert 2 <= _count_sentences(narrative) <= 4, f"Bad sentence count for {seg_key}: {narrative}"
+        naive_dots = [s.strip() for s in narrative.split(".") if s.strip()]
+        assert 2 <= len(naive_dots) <= 4, f"Decimals/abbrevs leaked into narrative: {narrative}"
+
+        ins = d["ai_insights"]
+        assert str(ins["campaign_offer"]).strip()
+        assert str(ins["retention_upsell_strategy"]).strip()
+        assert str(ins["risk_or_opportunity"]).strip()
+        assert ins["risk_level"] in {"opportunity", "watch", "high_risk"}
+
+    # AC 5: UI tab, overview switcher, profile detail, 3 SVG chart containers, comparison matrix, rule glossary, lookup filter
+    for elem_id in (
+        "tab-rules",
+        "panel-rules",
+        "overviewSegModeToggle",
+        "ruleSegProfilePicker",
+        "ruleSegmentProfileDetail",
+        "ruleCategoryBarChart",
+        "ruleChannelPieChart",
+        "ruleTrendLineChart",
+        "ruleSegmentCompareTable",
+        "ruleDefinitionsPanel",
+        "fRuleSeg",
+    ):
+        assert f'id="{elem_id}"' in html, f"Missing UI element #{elem_id}"
+    assert "window.openRuleSegmentProfile" in html
+
+    # Verify emitted JS parses cleanly in Node
+    node_bin = shutil.which("node")
+    if node_bin is not None:
+        m = re.search(r"<script>(.*)</script>", html, flags=re.DOTALL)
+        assert m is not None
+        js_file = tmp_path / "issue21_check.js"
+        js_file.write_text(m.group(1), encoding="utf-8")
+        proc = subprocess.run(
+            [node_bin, "--check", str(js_file)], capture_output=True, text=True, check=False
+        )
+        assert proc.returncode == 0, f"JS syntax error:\n{proc.stderr}"
+
+
+def test_dashboard_exposes_24m_payment_history_strip_on_accounts_and_structures(
+    tmp_path: Path,
+) -> None:
+    ds_dir = tmp_path / "ph_ui"
+    generate_dataset(customers_n=30, months=12, end_ym="2026-11", seed=515, out_dir=ds_dir)
+    bundle = load_dataset(ds_dir)
+    res = CustomerClassifier(seed=515).fit_predict(bundle)
+    html = render_dashboard_html(datasets={"Synth": (bundle, res)})
+    payload = _extract_embedded_data(html)
+    ds = payload["datasets"]["Synth"]
+
+    assert all(len(a.get("ph", "")) == 24 for a in ds["accounts"])
+    assert all(
+        len(s.get("ph", "")) == 24 for c in ds["customers"] for s in c.get("structures", [])
+    )
+    assert "renderPaymentHistoryStrip" in html
+    assert "ph_min_pay_rate" in payload["featureBlocks"]["payment_discipline"]
+
+
+
+
+
