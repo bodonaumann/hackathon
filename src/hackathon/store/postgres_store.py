@@ -1763,7 +1763,9 @@ class PostgresStore:
                             alert_type=str(ar[3]),
                             severity=str(ar[4]),
                             recommended_action=str(ar[5]),
-                            drivers=tuple(ar[6]) if isinstance(ar[6], list) else (),
+                            drivers=[str(d) for d in ar[6] if str(d).strip()]
+                            if isinstance(ar[6], list)
+                            else ["risk_state_transition"],
                         ).to_dict()
                     )
         return assemble_customer_detail_dict(

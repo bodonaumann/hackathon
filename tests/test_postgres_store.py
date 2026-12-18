@@ -1268,11 +1268,27 @@ def test_customer_db_upsert_list_get_and_account_resolution_parity(store: EventS
     assert lit_search["total"] == 1
     assert lit_search["customers"][0]["customer_id"] == "CUST-CH-002"
 
+    store.save_alerts(
+        [
+            AlertCaseEvent(
+                case_id="CASE-ANNA-001",
+                ts_ms=1_765_000_004_000,
+                account_id="ACCT-CH-001",
+                alert_type="HIDDEN_RISK",
+                severity="HIGH",
+                recommended_action="Credit Limit & Direct-Debit Review",
+                drivers=["fx_txn_share(+2.1σ)"],
+            )
+        ]
+    )
+
     detail_anna = store.get_customer("CUST-CH-001")
     assert detail_anna is not None
     assert detail_anna["customer"]["email"] == "anna.keller@example.ch"
     assert detail_anna["primary_segment"] == "TRAVEL_ORIENTED"
     assert detail_anna["accounts"][0]["account_id"] == "ACCT-CH-001"
+    assert len(detail_anna["recent_alerts"]) == 1
+    assert detail_anna["recent_alerts"][0]["case_id"] == "CASE-ANNA-001"
 
     by_live_acct = store.get_customer_by_account("ACC-LIVE-9999")
     assert by_live_acct is not None
