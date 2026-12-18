@@ -180,11 +180,9 @@ reload_local_nginx_pool() {
   local tmp_conf
   tmp_conf="$(make_tmp_file)"
   printf '%s\n' "$conf" >"$tmp_conf"
-  chmod 644 "$tmp_conf"
-  mkdir -p "$(dirname "$NGINX_CONF_PATH")"
-  mv "$tmp_conf" "$NGINX_CONF_PATH"
+  _write_root_or_local_file "$NGINX_CONF_PATH" 644 "$tmp_conf"
   bash -c "$NGINX_RELOAD_CMD"
-  op_log "Reloaded local nginx VLM Gate pool ($NGINX_CONF_PATH) -> ${ips[*]:-none}"
+  op_log "Reloaded local nginx VLM Gate pool ($NGINX_CONF_PATH) -> ${ips[*]:-${AZURE_FOUNDRY_NAME:-none}}"
 }
 
 sync_local_hermes_config() {
