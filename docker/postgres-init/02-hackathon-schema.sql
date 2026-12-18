@@ -264,6 +264,8 @@ CREATE TABLE IF NOT EXISTS authorized_transactions (
 );
 CREATE INDEX IF NOT EXISTS idx_auth_txns_status_date
     ON authorized_transactions (status, auth_date, created_ts_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_auth_txns_status_ts
+    ON authorized_transactions (status, created_ts_ms DESC, auth_id DESC);
 CREATE INDEX IF NOT EXISTS idx_auth_txns_acct_code
     ON authorized_transactions (account_id, authorization_code);
 
