@@ -762,6 +762,7 @@ def _sample_nvidia_smi() -> dict[str, Any]:
 DEFAULT_IMDS_TOKEN_URL = "http://169.254.169.254/metadata/identity/oauth2/token"
 FOUNDRY_COGNITIVE_RESOURCE = "https://cognitiveservices.azure.com/"
 FOUNDRY_MAX_COMPLETION_TOKENS = 32_768
+VLLM_MAX_COMPLETION_TOKENS = 8_192
 _REASONING_PREFIXES = ("gpt-5", "o1", "o3", "o4")
 
 
@@ -1495,6 +1496,11 @@ def build_vlm_node_bridge_app(
         gate_body["model"] = resolved_model
         gate_body["stream"] = False
         gate_body.pop("stream_options", None)
+        if use_cluster or not is_foundry:
+            for tok_key in ("max_tokens", "max_completion_tokens"):
+                if tok_key in gate_body and gate_body[tok_key] is not None:
+                    with suppress(TypeError, ValueError):
+                        gate_body[tok_key] = min(VLLM_MAX_COMPLETION_TOKENS, max(1, int(gate_body[tok_key])))
         if use_cluster and req_host and req_host != "auto":
             gate_body["_x_vlm_host"] = req_host
         t0 = time.monotonic()

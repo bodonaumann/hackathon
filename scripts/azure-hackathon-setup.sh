@@ -550,6 +550,8 @@ docker run -d --name hackathon-vllm --restart unless-stopped \
   --host 0.0.0.0 --port 8000 \
   --model '${gpu_model_id}' \
   --trust-remote-code \
+  --enable-auto-tool-choice \
+  --tool-call-parser hermes \
   --gpu-memory-utilization 0.92 \
   ${vllm_extra_flags:+${vllm_extra_flags} }--max-model-len '${MAX_MODEL_LEN}'
 

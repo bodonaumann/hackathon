@@ -1173,6 +1173,8 @@ async def test_hybrid_vlm_gate_aggregates_foundry_and_multinode_azure_vlm_cluste
         async def _chat(req: Request) -> JSONResponse:
             body = await req.json()
             seen_reqs.append(body)
+            if int(body.get("max_tokens") or 0) > 8192 or int(body.get("max_completion_tokens") or 0) > 8192:
+                return JSONResponse({"error": "max_tokens exceeds remaining context budget"}, status_code=400)
             req_m = str(body.get("model") or "auto")
             if req_m not in {"auto", model_id}:
                 return JSONResponse({"error": f"unknown model {req_m} on {node_name}"}, status_code=404)
@@ -1314,13 +1316,13 @@ async def test_hybrid_vlm_gate_aggregates_foundry_and_multinode_azure_vlm_cluste
             assert r_n2.json()["x_vlm_gate"]["host"] == "vm-hackathon-h100-2"
             assert len(node2_reqs) == 1 and len(node1_reqs) == 0
 
-            # 3. Auto host with VLM model round-robins across BOTH Azure GPU VMs
+            # 3. Auto host with VLM model round-robins across BOTH Azure GPU VMs (and clamps Hermes CLI 65536 max_tokens)
             seen_hosts: set[str] = set()
             for idx in range(2):
                 r_rr = await client.post(
                     "/api/vlm/v1/chat/completions",
                     headers=auth_hd,
-                    json={"model": vlm_model, "messages": [{"role": "user", "content": f"rr-{idx}"}]},
+                    json={"model": vlm_model, "max_tokens": 65536, "messages": [{"role": "user", "content": f"rr-{idx}"}]},
                 )
                 assert r_rr.status_code == 200, r_rr.text
                 seen_hosts.add(r_rr.json()["x_vlm_gate"]["host"])
