@@ -893,6 +893,9 @@ def test_foundry_vlm_gate_managed_identity_workspace_and_operator_flow(tmp_path:
     assert "-server-open-" not in v100_ci, "Volta V100 must NOT use -server-open- kernel modules"
     assert "${ADMIN_USER}" not in v100_ci, "Cloud-init must not leave unexpanded ${ADMIN_USER} under set -u"
     assert "systemctl restart docker" in v100_ci, "Must restart docker after nvidia-ctk runtime configure"
+    assert "-p 127.0.0.1:8000:8000" in v100_ci
+    assert "--host 0.0.0.0 --port 8000" in v100_ci, "vLLM inside Docker bridge must listen on 0.0.0.0 while -p restricts to 127.0.0.1"
+    assert '--nvidia-smi ""' in v100_ci, "vlm_gate.py on GPU VM must pass --nvidia-smi '' so vLLM VRAM is not treated as Ollama VRAM"
     assert "--tensor-parallel-size 2" in v100_ci
     assert "--dtype float16" in v100_ci
     assert "--model 'gpt-4.1'" not in v100_ci, "GPU vLLM must not receive Foundry model gpt-4.1"

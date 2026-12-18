@@ -546,9 +546,8 @@ docker run -d --name hackathon-vllm --restart unless-stopped \
   -v /var/cache/hackathon-hf:/root/.cache/huggingface \
   -e HUGGING_FACE_HUB_TOKEN='${HF_TOKEN}' \
   '${VLLM_IMAGE}' \
-  --host 127.0.0.1 --port 8000 \
+  --host 0.0.0.0 --port 8000 \
   --model '${gpu_model_id}' \
-  --api-key '${HACKATHON_LLM_API_KEY}' \
   --trust-remote-code \
   --gpu-memory-utilization 0.92 \
   ${vllm_extra_flags:+${vllm_extra_flags} }--max-model-len '${MAX_MODEL_LEN}'
@@ -569,7 +568,7 @@ After=network-online.target docker.service
 [Service]
 User=${ADMIN_USER}
 EnvironmentFile=/etc/hackathon/vlm-gate.env
-ExecStart=/usr/bin/python3 -I /srv/hackathon/scripts/vlm_gate.py --listen-host 0.0.0.0 --listen-port ${VLM_RAW_GATE_PORT} --llama-upstream-host 127.0.0.1 --llama-upstream-port 8000 --rung-timeout 90
+ExecStart=/usr/bin/python3 -I /srv/hackathon/scripts/vlm_gate.py --listen-host 0.0.0.0 --listen-port ${VLM_RAW_GATE_PORT} --llama-upstream-host 127.0.0.1 --llama-upstream-port 8000 --nvidia-smi "" --rung-timeout 90
 Restart=always
 RestartSec=2
 

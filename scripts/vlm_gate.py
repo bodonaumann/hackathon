@@ -1021,8 +1021,9 @@ async def fetch_upstream(g, method, path, body, timeout, host=None, port=None):
     ur, uw = await asyncio.wait_for(asyncio.open_connection(host, port), timeout)
     try:
         data = body or b""
-        head = "%s %s HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\nContent-Length: %d\r\n\r\n" % (
-            method, path, host, port, len(data))
+        ctype = "Content-Type: application/json\r\n" if data else ""
+        head = "%s %s HTTP/1.1\r\nHost: %s:%d\r\n%sConnection: close\r\nContent-Length: %d\r\n\r\n" % (
+            method, path, host, port, ctype, len(data))
         uw.write(head.encode() + data)
         await asyncio.wait_for(uw.drain(), timeout)
         raw = await asyncio.wait_for(ur.read(), timeout)
