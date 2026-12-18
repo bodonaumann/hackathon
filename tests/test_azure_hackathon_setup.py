@@ -904,6 +904,7 @@ def test_foundry_vlm_gate_managed_identity_workspace_and_operator_flow(tmp_path:
     assert "--host 0.0.0.0 --port 8000" in v100_ci, "vLLM inside Docker bridge must listen on 0.0.0.0 while -p restricts to 127.0.0.1"
     assert "--enable-auto-tool-choice" in v100_ci and "--tool-call-parser hermes" in v100_ci
     assert '--nvidia-smi ""' in v100_ci, "vlm_gate.py on GPU VM must pass --nvidia-smi '' so vLLM VRAM is not treated as Ollama VRAM"
+    assert "--failed-switch-backoff 5" in v100_ci, "GPU VM vlm_gate.py must not lock out vLLM for 30m during cold model download"
     assert "--tensor-parallel-size 2" in v100_ci
     assert "--dtype float16" in v100_ci
     assert "--model 'gpt-4.1'" not in v100_ci and "'gpt-4.1'" not in v100_ci, "GPU vLLM must not receive Foundry model gpt-4.1"

@@ -404,7 +404,7 @@ After=network-online.target
 [Service]
 User=${ADMIN_USER}
 EnvironmentFile=/etc/hackathon/vlm-gate.env
-ExecStart=/usr/bin/python3 -I /srv/hackathon/scripts/vlm_gate.py --listen-host 127.0.0.1 --listen-port ${VLM_RAW_GATE_PORT} --llama-upstream-host 127.0.0.1 --llama-upstream-port ${VLM_FOUNDRY_BRIDGE_PORT} --nvidia-smi "" --rung-timeout 90
+ExecStart=/usr/bin/python3 -I /srv/hackathon/scripts/vlm_gate.py --listen-host 127.0.0.1 --listen-port ${VLM_RAW_GATE_PORT} --llama-upstream-host 127.0.0.1 --llama-upstream-port ${VLM_FOUNDRY_BRIDGE_PORT} --nvidia-smi "" --rung-timeout 90 --failed-switch-backoff 5
 Restart=always
 RestartSec=2
 
@@ -579,7 +579,7 @@ After=network-online.target docker.service
 [Service]
 User=${ADMIN_USER}
 EnvironmentFile=/etc/hackathon/vlm-gate.env
-ExecStart=/usr/bin/python3 -I /srv/hackathon/scripts/vlm_gate.py --listen-host 0.0.0.0 --listen-port ${VLM_RAW_GATE_PORT} --llama-upstream-host 127.0.0.1 --llama-upstream-port 8000 --nvidia-smi "" --rung-timeout 90
+ExecStart=/usr/bin/python3 -I /srv/hackathon/scripts/vlm_gate.py --listen-host 0.0.0.0 --listen-port ${VLM_RAW_GATE_PORT} --llama-upstream-host 127.0.0.1 --llama-upstream-port 8000 --nvidia-smi "" --rung-timeout 90 --failed-switch-backoff 5
 Restart=always
 RestartSec=2
 
