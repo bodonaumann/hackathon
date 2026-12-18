@@ -906,7 +906,8 @@ def test_foundry_vlm_gate_managed_identity_workspace_and_operator_flow(tmp_path:
     assert '--nvidia-smi ""' in v100_ci, "vlm_gate.py on GPU VM must pass --nvidia-smi '' so vLLM VRAM is not treated as Ollama VRAM"
     assert "--tensor-parallel-size 2" in v100_ci
     assert "--dtype float16" in v100_ci
-    assert "--model 'gpt-4.1'" not in v100_ci, "GPU vLLM must not receive Foundry model gpt-4.1"
+    assert "--model 'gpt-4.1'" not in v100_ci and "'gpt-4.1'" not in v100_ci, "GPU vLLM must not receive Foundry model gpt-4.1"
+    assert "--model 'Qwen/" not in v100_ci and "'Qwen/Qwen2.5-VL-7B-Instruct-AWQ'   --host 0.0.0.0 --port 8000" in v100_ci
     assert "--gpu-label 2x-V100-32GB" in v100_ci
 
     gate_env_hybrid = gate_env.read_text(encoding="utf-8")
