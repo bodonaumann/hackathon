@@ -1322,6 +1322,72 @@ def _build_customer_structures(
                 c_card_spend = sum(acct_tok_stats.get(a, (0, 0, 0.0, 0.0))[3] for a in c_aids)
         c_tok_used = bool(c_tok_cnt > 0)
         c_tok_status = TOKEN_USED_LABEL if c_tok_used else CARD_USED_LABEL
+        all_linked_aids = o_aids + c_aids
+        valid_linked = [a for a in all_linked_aids if a in preds.index]
+        worst_pay_all = (
+            max(
+                (str(preds.loc[a, "payment_class"]) for a in valid_linked),
+                key=lambda x: _PAY_SEVERITY.get(x, 0),
+            )
+            if valid_linked
+            else "TRANSACTOR"
+        )
+        worst_tr_all = (
+            max(
+                (str(preds.loc[a, "trajectory_class"]) for a in valid_linked),
+                key=lambda x: _TRAJ_SEVERITY.get(x, 0),
+            )
+            if valid_linked
+            else "STABLE"
+        )
+        all_closed_all = all(
+            acct_meta.get(a, {}).get("man_st", "").upper() == "CLOS" for a in all_linked_aids
+        )
+        util_peak_all = round(
+            max(
+                (float(feat.loc[a, "median_utilization"]) for a in valid_linked if a in feat.index),
+                default=0.0,
+            ),
+            3,
+        )
+        late_max_all = round(
+            max(
+                (float(feat.loc[a, "missed_or_late_rate"]) for a in valid_linked if a in feat.index),
+                default=0.0,
+            ),
+            3,
+        )
+        is_hidden_all = any(
+            (
+                str(ctx.loc[a, "fixed_payment_code"])
+                if a in ctx.index
+                else acct_meta.get(a, {}).get("fp", "FULL")
+            )
+            == "FULL"
+            and (str(preds.loc[a, "payment_class"]) if a in preds.index else "TRANSACTOR")
+            in stress_pay_full
+            for a in all_linked_aids
+        )
+        pool_cards_all = [c_it for a in pool_aids for c_it in cards_by_acct.get(a, [])]
+        all_cards_all = [c_it for a in all_linked_aids for c_it in cards_by_acct.get(a, [])]
+        fb_lead_prod = str(ctx.loc[lead_aid, "product"]) if lead_aid in ctx.index else "Classic"
+        lead_prod_fb, _ = resolve_primary_card_product(
+            cards_by_acct.get(lead_aid, []), fallback=fb_lead_prod
+        )
+        c_prod_sum, _ = resolve_primary_card_product(
+            pool_cards_all if pool_cards_all else all_cards_all, fallback=lead_prod_fb
+        )
+        c_strat_sum = derive_card_product_strategy(
+            product=c_prod_sum,
+            customer_segment=primary_seg_by_cid[cid],
+            payment_class=worst_pay_all,
+            spend_persona=c_sp,
+            trajectory_class=worst_tr_all,
+            utilization=util_peak_all,
+            missed_or_late_rate=late_max_all,
+            fixed_payment_code="FULL" if is_hidden_all else c_fp,
+            is_closed=all_closed_all,
+        )
         cust_summary_by_cid[cid] = {
             "name": cust_info.get(cid, {}).get("name", cid),
             "fp": c_fp,
@@ -1334,6 +1400,8 @@ def _build_customer_structures(
             "watch": is_cust_watch,
             "hidden_risk": bool(c_fp == "FULL" and c_pay in stress_pay_full),
             "silent_good": bool(c_fp == "MINP" and c_pay == "TRANSACTOR"),
+            "risk_level": c_strat_sum["risk_level"],
+            "upgrade_target_product": c_strat_sum["upgrade_target_product"],
             "token_used": c_tok_used,
             "token_status": c_tok_status,
             "token_used_txns": int(c_tok_cnt),
@@ -2075,6 +2143,9 @@ def _compose_segment_narrative_and_insights(
             ),
             "risk_level": "high_risk",
         }
+    insights["insight_type"] = (
+        "risk" if insights["risk_level"] in {"high_risk", "watch"} else "opportunity"
+    )
     return narrative, insights
 
 
@@ -2891,6 +2962,22 @@ def _serialize_dataset(
     silent_cust_sp = round(
         sum(float(cs["spend"]) for cs in cust_summary_by_cid.values() if cs["silent_good"]), 1
     )
+    high_risk_cust_n = sum(
+        1 for cs in cust_summary_by_cid.values() if cs["risk_level"] == "high_risk"
+    )
+    watch_risk_cust_n = sum(
+        1 for cs in cust_summary_by_cid.values() if cs["risk_level"] == "watch"
+    )
+    risk_cust_n = high_risk_cust_n + watch_risk_cust_n
+    opp_cust_n = sum(
+        1 for cs in cust_summary_by_cid.values() if cs["risk_level"] == "opportunity"
+    )
+    upgrade_opp_cust_n = sum(
+        1
+        for cs in cust_summary_by_cid.values()
+        if cs["risk_level"] == "opportunity" and bool(cs["upgrade_target_product"])
+    )
+    loyalty_opp_cust_n = opp_cust_n - upgrade_opp_cust_n
 
     cust_alluv_counts: dict[str, int] = {}
     cust_alluv_spend: dict[str, float] = {}
@@ -2948,6 +3035,14 @@ def _serialize_dataset(
         "silent_good_customers": silent_cust_n,
         "silent_good_spend": round(float(spend_s[silent_good_mask].sum()), 1),
         "silent_good_customer_spend": silent_cust_sp,
+        "risk_customers": risk_cust_n,
+        "risk_customer_pct": round(100.0 * risk_cust_n / seg_cust_n, 1),
+        "high_risk_customers": high_risk_cust_n,
+        "watch_risk_customers": watch_risk_cust_n,
+        "opportunity_customers": opp_cust_n,
+        "opportunity_customer_pct": round(100.0 * opp_cust_n / seg_cust_n, 1),
+        "upgrade_opportunity_customers": upgrade_opp_cust_n,
+        "loyalty_opportunity_customers": loyalty_opp_cust_n,
         **struct_kpis,
     }
 
@@ -3961,6 +4056,40 @@ tr.drill-row.is-active td { background: rgba(56,189,248,.12); }
   .audit-grid { grid-template-columns: repeat(2, 1fr); }
 }
 
+.risk-opp-grid {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin-bottom: 18px;
+}
+@media (max-width: 960px) { .risk-opp-grid { grid-template-columns: 1fr; } }
+.risk-opp-panel { border-top: 3px solid var(--border); }
+.risk-opp-panel.is-risk { border-top-color: var(--danger); }
+.risk-opp-panel.is-opportunity { border-top-color: var(--ok); }
+.ro-summary-chips { display: flex; flex-wrap: wrap; gap: 7px; margin-bottom: 12px; }
+.ro-chip-btn {
+  display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border-radius: 999px;
+  font-size: 11.5px; font-weight: 600; font-family: inherit; cursor: pointer;
+  background: var(--stat-bg); border: 1px solid var(--border); color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+.ro-chip-btn:hover { border-color: var(--accent); background: var(--surface2); }
+.ro-list { display: flex; flex-direction: column; gap: 10px; }
+.ro-item {
+  background: var(--stat-bg); border: 1px solid var(--border); border-left: 4px solid var(--accent);
+  border-radius: 10px; padding: 11px 13px; cursor: pointer; transition: border-color .15s, background .15s;
+}
+.ro-item:hover { border-color: var(--accent); background: var(--surface2); }
+.ro-item-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 5px; }
+.ro-item-title { display: inline-flex; align-items: center; gap: 7px; font-size: 13.5px; font-weight: 700; }
+.ro-type-badge {
+  display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 800;
+  letter-spacing: .02em; text-transform: uppercase;
+}
+.ro-type-badge.high_risk { background: rgba(239,68,68,.16); color: var(--danger); border: 1px solid rgba(239,68,68,.4); }
+.ro-type-badge.watch { background: rgba(245,158,11,.16); color: var(--warn); border: 1px solid rgba(245,158,11,.4); }
+.ro-type-badge.opportunity { background: rgba(16,185,129,.16); color: var(--ok); border: 1px solid rgba(16,185,129,.4); }
+.ro-insight { font-size: 12.5px; font-weight: 700; line-height: 1.35; margin-bottom: 4px; }
+.ro-action { font-size: 11.5px; color: var(--muted); line-height: 1.35; margin-bottom: 7px; }
+.ro-foot { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 11.5px; }
+
   @media print {
   header { position: static; }
   .subbar, .header-right, #globalCustomerSearchWrap, .customer-search-grid, .toggle-group, .filter-bar, .preset-row, .active-chips, .pager, #cdBackBtn, .explorer-head-actions, .cmp-chips, #segProfileJumpBtn, #ruleSegProfileJumpBtn { display: none !important; }
@@ -4118,6 +4247,32 @@ __LIVE_CSS__
         </div>
       </div>
       <div class="seg6-grid" id="seg6Grid"></div>
+    </section>
+
+    <section class="risk-opp-grid" id="overviewRiskOpportunityGrid" aria-label="Separate Risk and Opportunity panels">
+      <div class="card risk-opp-panel is-risk" id="overviewRiskPanel">
+        <div class="card-head">
+          <div>
+            <h2>Risks</h2>
+            <div class="hint" id="overviewRiskHint">Credit, repayment, and churn risks across segments and active cardholders</div>
+          </div>
+          <div id="overviewRiskHeadMeta" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"></div>
+        </div>
+        <div class="ro-summary-chips" id="overviewRiskBreakdown"></div>
+        <div class="ro-list" id="overviewRiskSegments"></div>
+      </div>
+
+      <div class="card risk-opp-panel is-opportunity" id="overviewOpportunityPanel">
+        <div class="card-head">
+          <div>
+            <h2>Opportunities</h2>
+            <div class="hint" id="overviewOpportunityHint">Card tier upgrades, limit headroom, and loyalty growth opportunities</div>
+          </div>
+          <div id="overviewOpportunityHeadMeta" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"></div>
+        </div>
+        <div class="ro-summary-chips" id="overviewOpportunityBreakdown"></div>
+        <div class="ro-list" id="overviewOpportunitySegments"></div>
+      </div>
     </section>
 
     <section class="grid-3" id="axesGrid"></section>
@@ -4365,6 +4520,15 @@ __LIVE_CSS__
           <option value="Gold">2. Gold</option>
           <option value="Silver">3. Silver</option>
           <option value="Classic">4. Classic</option>
+        </select>
+        <select id="fRiskType">
+          <option value="">All Types (Risk &amp; Opportunity)</option>
+          <option value="risk">Risks Only (High Risk &amp; Watch)</option>
+          <option value="high_risk">High Credit / Repayment Risk</option>
+          <option value="watch">Churn &amp; Balance Watch Risk</option>
+          <option value="opportunity">Opportunities Only</option>
+          <option value="upgrade">Card Tier Upgrade Opportunities</option>
+          <option value="loyalty">Loyalty &amp; Wallet-Share Opportunities</option>
         </select>
         <select id="fSeg6"><option value="">All Customer Segments</option></select>
         <select id="fRuleSeg"><option value="">All Rule-Based Segments</option></select>
@@ -4979,6 +5143,10 @@ function applyFilter(patch, {jumpToCustomers = true} = {}) {
     const cpEl = document.getElementById("fCardProd");
     if (cpEl) cpEl.value = patch.cardProd || "";
   }
+  if ("riskType" in patch) {
+    const rtEl = document.getElementById("fRiskType");
+    if (rtEl) rtEl.value = patch.riskType || "";
+  }
   if ("st" in patch) document.getElementById("fStructType").value = patch.st || "";
   if ("ast" in patch) document.getElementById("fAcctStatus").value = patch.ast || "";
   if ("out" in patch) document.getElementById("fOut").checked = !!patch.out;
@@ -5015,7 +5183,7 @@ function clearFilters() {
   const gInp = document.getElementById("globalCustomerSearchInput");
   if (gInp) gInp.value = "";
   closeGlobalSearchDropdown();
-  applyFilter({seg6:"", ruleSeg:"", pay:"", sp:"", tr:"", fp:"", tokenFlag:"", cardProd:"", st:"", ast:"", out:false, watch:false, hidden:false, multi:false, q:"", idQ:"", firstQ:"", lastQ:""}, {jumpToCustomers:false});
+  applyFilter({seg6:"", ruleSeg:"", pay:"", sp:"", tr:"", fp:"", tokenFlag:"", cardProd:"", riskType:"", st:"", ast:"", out:false, watch:false, hidden:false, multi:false, q:"", idQ:"", firstQ:"", lastQ:""}, {jumpToCustomers:false});
   if (activeTab === "technical") renderPCA();
 }
 
@@ -5030,6 +5198,8 @@ function syncPresetButtons() {
   const ftok = ftokEl ? ftokEl.value : "";
   const fcpEl = document.getElementById("fCardProd");
   const fcp = fcpEl ? fcpEl.value : "";
+  const frtEl = document.getElementById("fRiskType");
+  const frt = frtEl ? frtEl.value : "";
   const fst = document.getElementById("fStructType").value;
   const fast = document.getElementById("fAcctStatus").value;
   const fo = document.getElementById("fOut").checked;
@@ -5037,12 +5207,12 @@ function syncPresetButtons() {
   const fh = document.getElementById("fHidden").checked;
   const fm = document.getElementById("fMulti").checked;
   let active = "";
-  if (!f6 && !fr && !fp && !fs && !ft && !fc && !ftok && !fcp && !fst && !fast && !fo && !fw && !fh && !fm) active = "all";
-  else if (fm && !f6 && !fr && !fp && !fs && !ft && !fc && !ftok && !fcp && !fst && !fast && !fo && !fw && !fh) active = "multi";
-  else if (fw && !f6 && !fr && !fp && !fs && !ft && !fc && !ftok && !fcp && !fst && !fast && !fo && !fh && !fm) active = "watch";
-  else if (fh && !f6 && !fr && !fp && !fs && !ft && !fc && !ftok && !fcp && !fst && !fast && !fo && !fw && !fm) active = "hidden";
-  else if (fc === "MINP" && fp === "TRANSACTOR" && !f6 && !fr && !fs && !ft && !ftok && !fcp && !fst && !fast && !fo && !fw && !fh && !fm) active = "upgrade";
-  else if (fo && !f6 && !fr && !fp && !fs && !ft && !fc && !ftok && !fcp && !fst && !fast && !fw && !fh && !fm) active = "outlier";
+  if (!f6 && !fr && !fp && !fs && !ft && !fc && !ftok && !fcp && !frt && !fst && !fast && !fo && !fw && !fh && !fm) active = "all";
+  else if (!frt && fm && !f6 && !fr && !fp && !fs && !ft && !fc && !ftok && !fcp && !fst && !fast && !fo && !fw && !fh) active = "multi";
+  else if (!frt && fw && !f6 && !fr && !fp && !fs && !ft && !fc && !ftok && !fcp && !fst && !fast && !fo && !fh && !fm) active = "watch";
+  else if (!frt && fh && !f6 && !fr && !fp && !fs && !ft && !fc && !ftok && !fcp && !fst && !fast && !fo && !fw && !fm) active = "hidden";
+  else if (!frt && fc === "MINP" && fp === "TRANSACTOR" && !f6 && !fr && !fs && !ft && !ftok && !fcp && !fst && !fast && !fo && !fw && !fh && !fm) active = "upgrade";
+  else if (!frt && fo && !f6 && !fr && !fp && !fs && !ft && !fc && !ftok && !fcp && !fst && !fast && !fw && !fh && !fm) active = "outlier";
   document.querySelectorAll("#presetRow .preset-btn").forEach(b => b.classList.toggle("active", b.dataset.preset === active));
 }
 
@@ -5148,6 +5318,8 @@ function initControls() {
   if (fTokEl) fTokEl.onchange = () => { currentPage = 1; syncPresetButtons(); renderExplorer(); };
   const fCardProdEl = document.getElementById("fCardProd");
   if (fCardProdEl) fCardProdEl.onchange = () => { currentPage = 1; syncPresetButtons(); renderExplorer(); };
+  const fRiskTypeEl = document.getElementById("fRiskType");
+  if (fRiskTypeEl) fRiskTypeEl.onchange = () => { currentPage = 1; syncPresetButtons(); renderExplorer(); };
   document.getElementById("fStructType").onchange = () => { currentPage = 1; syncPresetButtons(); renderExplorer(); };
   document.getElementById("fAcctStatus").onchange = () => { currentPage = 1; syncPresetButtons(); renderExplorer(); };
   document.getElementById("searchInput").oninput = () => { currentPage = 1; renderExplorer(); };
@@ -5181,6 +5353,7 @@ function initControls() {
     const curDsObj = DATA.datasets[currentDs];
     renderHeroAndKPIs(curDsObj);
     renderCustomerSegments(curDsObj);
+    renderRiskAndOpportunityPanels(curDsObj);
   });
   bindToggle("segCompareModeToggle", b => {
     const list = b.dataset.mode === "focus" ? (DATA.focusSegments || []) : (DATA.axes.customer_segment || []);
@@ -6261,6 +6434,158 @@ function renderRuleSegmentsTab(ds) {
   }
 }
 
+function renderRiskAndOpportunityPanels(ds) {
+  const riskSegsEl = document.getElementById("overviewRiskSegments");
+  const oppSegsEl = document.getElementById("overviewOpportunitySegments");
+  if (!riskSegsEl || !oppSegsEl) return;
+
+  const ref = (refDs && refDs !== currentDs) ? DATA.datasets[refDs] : null;
+  const isRuleMode = overviewSegMode === "rules";
+  const order = isRuleMode ? (DATA.ruleSegments || []) : (DATA.axes.customer_segment || []);
+  const details = isRuleMode ? (ds.rule_segment_details || {}) : (ds.segment_details || {});
+  const refDetails = isRuleMode ? ((ref && ref.rule_segment_details) || {}) : ((ref && ref.segment_details) || {});
+  const p = ds.portfolio || {};
+  const modeLbl = isRuleMode ? "Rule-Based (6)" : "AI Clustering (6)";
+  const periodLbl = p.reporting_period || "Reporting Period";
+
+  const riskCust = Number(p.risk_customers || 0);
+  const riskPct = Number(p.risk_customer_pct || 0).toFixed(1);
+  const highRiskCust = Number(p.high_risk_customers || 0);
+  const watchRiskCust = Number(p.watch_risk_customers || 0);
+
+  const oppCust = Number(p.opportunity_customers || 0);
+  const oppPct = Number(p.opportunity_customer_pct || 0).toFixed(1);
+  const upgOppCust = Number(p.upgrade_opportunity_customers || 0);
+  const loyOppCust = Number(p.loyalty_opportunity_customers || 0);
+
+  const riskHintEl = document.getElementById("overviewRiskHint");
+  if (riskHintEl) {
+    riskHintEl.textContent = `${modeLbl} · ${periodLbl} — credit, repayment, and churn risks separated from growth opportunities`;
+  }
+  const oppHintEl = document.getElementById("overviewOpportunityHint");
+  if (oppHintEl) {
+    oppHintEl.textContent = `${modeLbl} · ${periodLbl} — card tier upgrades, limit headroom, and loyalty growth opportunities`;
+  }
+
+  const riskHeadEl = document.getElementById("overviewRiskHeadMeta");
+  if (riskHeadEl) {
+    riskHeadEl.innerHTML = `<span class="ro-type-badge high_risk">${riskCust.toLocaleString()} Risk Customers (${riskPct}%)</span>
+      <button type="button" class="btn-outline" data-ro-filter="risk">View Risks &rarr;</button>`;
+  }
+  const oppHeadEl = document.getElementById("overviewOpportunityHeadMeta");
+  if (oppHeadEl) {
+    oppHeadEl.innerHTML = `<span class="ro-type-badge opportunity">${oppCust.toLocaleString()} Opportunity Customers (${oppPct}%)</span>
+      <button type="button" class="btn-outline" data-ro-filter="opportunity">View Opportunities &rarr;</button>`;
+  }
+
+  const riskBreakEl = document.getElementById("overviewRiskBreakdown");
+  if (riskBreakEl) {
+    riskBreakEl.innerHTML = `
+      <button type="button" class="ro-chip-btn" data-ro-filter="high_risk" title="Filter high credit & repayment risk customers in Customer Lookup">
+        <span class="dot" style="background:var(--danger)"></span>High Credit / Repayment Risk: <strong>${highRiskCust.toLocaleString()}</strong>
+      </button>
+      <button type="button" class="ro-chip-btn" data-ro-filter="watch" title="Filter churn & balance watch customers in Customer Lookup">
+        <span class="dot" style="background:var(--warn)"></span>Churn &amp; Balance Watch: <strong>${watchRiskCust.toLocaleString()}</strong>
+      </button>`;
+  }
+
+  const oppBreakEl = document.getElementById("overviewOpportunityBreakdown");
+  if (oppBreakEl) {
+    oppBreakEl.innerHTML = `
+      <button type="button" class="ro-chip-btn" data-ro-filter="upgrade" title="Filter card tier upgrade-eligible customers in Customer Lookup">
+        <span class="dot" style="background:var(--ok)"></span>Card Tier Upgrades: <strong>${upgOppCust.toLocaleString()}</strong>
+      </button>
+      <button type="button" class="ro-chip-btn" data-ro-filter="loyalty" title="Filter top-tier headroom & loyalty growth customers in Customer Lookup">
+        <span class="dot" style="background:var(--accent)"></span>Loyalty &amp; Spend Growth: <strong>${loyOppCust.toLocaleString()}</strong>
+      </button>`;
+  }
+
+  const classifySegType = seg => {
+    const ins = (details[seg] && details[seg].ai_insights) || {};
+    if (ins.insight_type === "risk" || ins.insight_type === "opportunity") return ins.insight_type;
+    if (ins.risk_level === "high_risk" || ins.risk_level === "watch") return "risk";
+    if (ins.risk_level === "opportunity") return "opportunity";
+    return (seg === "REVOLVER" || seg === "DECLINING_ACTIVITY") ? "risk" : "opportunity";
+  };
+
+  const renderRoSegCard = (seg, bucketType) => {
+    const d = details[seg] || {};
+    const ins = d.ai_insights || {};
+    const custCnt = Number(d.customer_count || 0);
+    const custShare = Number(d.customer_share_pct || 0);
+    const c = colOf(seg);
+    let deltaBadge = "";
+    if (ref && refDetails[seg]) {
+      const dpp = custShare - Number(refDetails[seg].customer_share_pct || 0);
+      const dc = Math.abs(dpp) < 1.0 ? "var(--muted)" : (dpp > 0 ? "var(--accent)" : "var(--warn)");
+      deltaBadge = `<span style="color:${dc};font-weight:700;margin-left:4px">(${dpp >= 0 ? "+" : ""}${dpp.toFixed(0)}pp)</span>`;
+    }
+    const rLvl = ins.risk_level || (bucketType === "risk" ? "watch" : "opportunity");
+    const badgeCls = rLvl === "high_risk" ? "high_risk" : (rLvl === "watch" ? "watch" : "opportunity");
+    const badgeLbl = rLvl === "high_risk" ? "High Risk" : (rLvl === "watch" ? "Churn / Watch" : "Opportunity");
+    const txtCol = riskColorForLevel(rLvl);
+    const insightTxt = ins.risk_or_opportunity || (bucketType === "risk" ? "Elevated segment risk" : "Segment growth opportunity");
+    const actionTxt = ins.retention_upsell_strategy || ins.campaign_offer || (DATA.actions && DATA.actions[seg]) || "";
+    return `<div class="ro-item" data-ro-seg="${esc(seg)}" style="border-left-color:${c}" role="button" tabindex="0">
+      <div class="ro-item-head">
+        <span class="ro-item-title"><span class="dot" style="background:${c}"></span>${esc(lbl(seg))} <span class="ro-type-badge ${badgeCls}">${badgeLbl}</span></span>
+        <span style="font-size:12px;font-variant-numeric:tabular-nums"><strong>${custCnt.toLocaleString()}</strong> customers (${custShare.toFixed(1)}%)${deltaBadge}</span>
+      </div>
+      <div class="ro-insight" style="color:${txtCol}">${esc(insightTxt)}</div>
+      ${actionTxt ? `<div class="ro-action">${esc(actionTxt)}</div>` : ""}
+      <div class="ro-foot">
+        <span style="color:var(--muted)">Avg ${fmtChf(d.avg_monthly_spend_chf || 0)}/mo · Churn ${Number(d.churn_risk_pct || 0).toFixed(1)}%</span>
+        <span style="display:inline-flex;gap:10px;align-items:center">
+          <span style="color:var(--accent);font-weight:700">Profile &rarr;</span>
+          <button type="button" class="drill-link" data-ro-lookup="${esc(seg)}">Customers (${custCnt.toLocaleString()})</button>
+        </span>
+      </div>
+    </div>`;
+  };
+
+  const riskSegs = order.filter(s => classifySegType(s) === "risk");
+  const oppSegs = order.filter(s => classifySegType(s) === "opportunity");
+
+  riskSegsEl.innerHTML = riskSegs.length
+    ? riskSegs.map(s => renderRoSegCard(s, "risk")).join("")
+    : `<div class="hint" style="padding:8px 0">No active risk segments in current dataset.</div>`;
+  oppSegsEl.innerHTML = oppSegs.length
+    ? oppSegs.map(s => renderRoSegCard(s, "opportunity")).join("")
+    : `<div class="hint" style="padding:8px 0">No active opportunity segments in current dataset.</div>`;
+
+  const bindRoContainer = rootEl => {
+    if (!rootEl) return;
+    rootEl.querySelectorAll("[data-ro-filter]").forEach(btn => {
+      btn.onclick = ev => {
+        ev.stopPropagation();
+        applyFilter({
+          seg6: "", ruleSeg: "", pay: "", sp: "", tr: "", fp: "",
+          riskType: btn.dataset.roFilter || "", out: false, watch: false, hidden: false, multi: false, view: "customers"
+        });
+      };
+    });
+    rootEl.querySelectorAll("[data-ro-seg]").forEach(item => {
+      const openProf = () => isRuleMode
+        ? openRuleSegmentProfile(item.dataset.roSeg, { jumpToTab: true })
+        : openSegmentProfile(item.dataset.roSeg, { jumpToTab: true });
+      item.onclick = openProf;
+      item.onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openProf(); } };
+    });
+    rootEl.querySelectorAll("[data-ro-lookup]").forEach(btn => {
+      btn.onclick = ev => {
+        ev.stopPropagation();
+        if (isRuleMode) {
+          applyFilter({ seg6: "", ruleSeg: btn.dataset.roLookup, riskType: "", pay: "", sp: "", tr: "", fp: "", out: false, watch: false, hidden: false });
+        } else {
+          applyFilter({ seg6: btn.dataset.roLookup, ruleSeg: "", riskType: "", pay: "", sp: "", tr: "", fp: "", out: false, watch: false, hidden: false });
+        }
+      };
+    });
+  };
+  bindRoContainer(document.getElementById("overviewRiskPanel"));
+  bindRoContainer(document.getElementById("overviewOpportunityPanel"));
+}
+
 function renderAxes(ds) {
   const ref = (refDs && refDs !== currentDs) ? DATA.datasets[refDs] : null;
   const specs = [
@@ -7164,6 +7489,8 @@ function renderExplorer() {
   const ftok = ftokEl ? ftokEl.value : "";
   const fcpEl = document.getElementById("fCardProd");
   const fcp = fcpEl ? fcpEl.value : "";
+  const frtEl = document.getElementById("fRiskType");
+  const frt = frtEl ? frtEl.value : "";
   const fst = document.getElementById("fStructType").value;
   const fast = document.getElementById("fAcctStatus").value;
   const fo = document.getElementById("fOut").checked;
@@ -7171,6 +7498,18 @@ function renderExplorer() {
   const fh = document.getElementById("fHidden").checked;
   const fm = document.getElementById("fMulti").checked;
   const isCustView = explorerView === "customers" && Array.isArray(ds.customers) && ds.customers.length > 0;
+
+  const matchRiskTypeFilter = rec => {
+    if (!frt) return true;
+    const rl = rec.risk_level || "opportunity";
+    if (frt === "risk") return rl === "high_risk" || rl === "watch";
+    if (frt === "high_risk") return rl === "high_risk";
+    if (frt === "watch") return rl === "watch";
+    if (frt === "opportunity") return rl === "opportunity";
+    if (frt === "upgrade") return rl === "opportunity" && !!rec.upgrade_target_product;
+    if (frt === "loyalty") return rl === "opportunity" && !rec.upgrade_target_product;
+    return true;
+  };
 
   const matchStructFilter = (stTypes, cardCounts, kostN) => {
     if (!fst) return true;
@@ -7195,6 +7534,7 @@ function renderExplorer() {
       const matchFp = !fcon || (c.fp_codes || []).includes(fcon);
       const matchTok = !ftok || (ftok === "CARD_ONLY" ? !c.token_used : !!c.token_used);
       const matchProd = !fcp || c.card_product === fcp || (c.card_products || []).includes(fcp);
+      const matchRt = matchRiskTypeFilter(c);
       const matchSt = matchStructFilter(c.struct_types || [], c.card_counts, c.kost_n);
       const matchAst = !fast || (fast === "OPEN" ? !c.all_closed : !!c.has_closed);
       const matchOut = !fo || c.out;
@@ -7202,7 +7542,7 @@ function renderExplorer() {
       const matchHidden = !fh || c.hidden;
       const matchMulti = !fm || c.multi_struct;
       const matchQ = matchCustomerSearch(c, searchOpts);
-      return matchSeg6 && matchRuleSeg && matchPay && matchSp && matchTr && matchFp && matchTok && matchProd && matchSt && matchAst && matchOut && matchWatch && matchHidden && matchMulti && matchQ;
+      return matchSeg6 && matchRuleSeg && matchPay && matchSp && matchTr && matchFp && matchTok && matchProd && matchRt && matchSt && matchAst && matchOut && matchWatch && matchHidden && matchMulti && matchQ;
     });
   } else {
     filtered = ds.accounts.filter(a =>
@@ -7214,6 +7554,7 @@ function renderExplorer() {
       (!fcon || a.fp === fcon) &&
       (!ftok || (ftok === "CARD_ONLY" ? !a.token_used : !!a.token_used)) &&
       (!fcp || a.card_product === fcp || (a.card_products || []).includes(fcp)) &&
+      matchRiskTypeFilter(a) &&
       matchStructFilter([a.struct_type || "PRIVATE"], a.card_counts, a.kost_n) &&
       (!fast || (fast === "OPEN" ? !a.is_closed : !!a.is_closed)) &&
       (!fo || a.out) &&
@@ -7276,6 +7617,15 @@ function renderExplorer() {
   if (fcon) chips.push(["Contract: " + (fcon === "FULL" ? "Full-Pay" : "Min-Pay"), {fp:""}]);
   if (ftok) chips.push(["Token Flag: " + (ftok === "CARD_ONLY" ? "Not Using Wallet/Token (Card_used)" : "Using Wallet/Token (Token_used)"), {tokenFlag:""}]);
   if (fcp) chips.push([`Card Product: #${CARD_PRODUCT_RANKS[fcp] || ""} ${fcp}`, {cardProd:""}]);
+  const rtLabels = {
+    risk: "Type: Risks Only (High Risk & Watch)",
+    high_risk: "Type: High Credit / Repayment Risk",
+    watch: "Type: Churn & Balance Watch",
+    opportunity: "Type: Opportunities Only",
+    upgrade: "Type: Card Tier Upgrade Opportunities",
+    loyalty: "Type: Loyalty & Wallet-Share Opportunities",
+  };
+  if (frt) chips.push([rtLabels[frt] || ("Type: " + frt), {riskType:""}]);
   if (fm) chips.push(["Multi-structure", {multi:false}]);
   if (fo) chips.push(["Unusual activity", {out:false}]);
   if (fw) chips.push(["Needs attention", {watch:false}]);
@@ -7824,6 +8174,7 @@ function renderAll() {
   document.getElementById("printMeta").textContent = `Dataset: ${currentDs}${refTxt} · Generated: ${new Date().toISOString().slice(0,16)}Z`;
   renderHeroAndKPIs(ds);
   renderCustomerSegments(ds);
+  renderRiskAndOpportunityPanels(ds);
   renderSegmentProfilesTab(ds);
   renderRuleSegmentsTab(ds);
   renderAxes(ds);

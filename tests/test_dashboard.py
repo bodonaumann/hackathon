@@ -2858,13 +2858,266 @@ if (!structsHtml.includes("acct-ai-strategy") || !structsHtml.includes("Diamond"
         assert proc.returncode == 0, f"Issue #34 JS DOM verification failed:\n{proc.stderr}"
 
 
+def test_issue38_separate_risk_and_opportunity_panels(tmp_path: Path) -> None:
+    """Issue #38: Overview separates Risk and Opportunity into two distinct panels by type, synced with mode & filters."""
+    base_dir = tmp_path / "issue38_base"
+    rec_dir = tmp_path / "issue38_recession"
+    generate_dataset(
+        customers_n=60, months=6, end_ym="2026-11", seed=2038, out_dir=base_dir, scenario="baseline"
+    )
+    generate_dataset(
+        customers_n=60,
+        months=6,
+        end_ym="2026-11",
+        seed=2038,
+        out_dir=rec_dir,
+        scenario="recession-stress",
+    )
+    base_bundle = load_dataset(base_dir)
+    rec_bundle = load_dataset(rec_dir)
+    clf = CustomerClassifier(seed=2038)
+    base_res = clf.fit_predict(base_bundle)
+    rec_res = clf.fit_predict(rec_bundle)
 
+    html = render_dashboard_html(
+        datasets={"Baseline": (base_bundle, base_res), "Recession": (rec_bundle, rec_res)}
+    )
+    payload = _extract_embedded_data(html)
+    ds = payload["datasets"]["Baseline"]
 
+    # 1. Segment insights explicitly classify type into 'risk' vs 'opportunity' matching risk_level
+    for details_key in ("segment_details", "rule_segment_details"):
+        risk_segs = set()
+        opp_segs = set()
+        for seg_key, d in ds[details_key].items():
+            ins = d["ai_insights"]
+            assert ins.get("insight_type") in {"risk", "opportunity"}, (
+                f"Missing insight_type on {details_key}.{seg_key}: {ins}"
+            )
+            if ins["risk_level"] in {"high_risk", "watch"}:
+                assert ins["insight_type"] == "risk"
+                risk_segs.add(seg_key)
+            else:
+                assert ins["risk_level"] == "opportunity"
+                assert ins["insight_type"] == "opportunity"
+                opp_segs.add(seg_key)
+        assert risk_segs == {"REVOLVER", "DECLINING_ACTIVITY"}
+        assert opp_segs & risk_segs == set()
+        assert len(opp_segs) == 4
 
+    # 2. Portfolio customer Risk vs Opportunity partition & sampling invariance (max_accounts=12 vs 2500)
+    p = ds["portfolio"]
+    for req_key in (
+        "risk_customers",
+        "risk_customer_pct",
+        "high_risk_customers",
+        "watch_risk_customers",
+        "opportunity_customers",
+        "opportunity_customer_pct",
+        "upgrade_opportunity_customers",
+        "loyalty_opportunity_customers",
+    ):
+        assert req_key in p, f"Missing portfolio key {req_key}"
+    assert p["risk_customers"] == p["high_risk_customers"] + p["watch_risk_customers"]
+    assert (
+        p["opportunity_customers"]
+        == p["upgrade_opportunity_customers"] + p["loyalty_opportunity_customers"]
+    )
+    assert p["risk_customers"] + p["opportunity_customers"] == p["segmented_customers"]
+    assert p["risk_customers"] > 0 and p["opportunity_customers"] > 0
 
+    sampled_html = render_dashboard_html(
+        datasets={"Baseline": (base_bundle, base_res)}, max_accounts=12
+    )
+    sampled_p = _extract_embedded_data(sampled_html)["datasets"]["Baseline"]["portfolio"]
+    for inv_key in (
+        "risk_customers",
+        "high_risk_customers",
+        "watch_risk_customers",
+        "opportunity_customers",
+        "upgrade_opportunity_customers",
+        "loyalty_opportunity_customers",
+    ):
+        assert sampled_p[inv_key] == p[inv_key]
 
+    # 3. 1.8x CHF scale invariance preserves Risk vs Opportunity customer partition
+    scaled_dir = tmp_path / "issue38_scaled"
+    scaled_dir.mkdir(parents=True, exist_ok=True)
+    for csv_p in base_dir.glob("*.csv"):
+        df_s = pd.read_csv(csv_p, dtype=str, keep_default_na=False)
+        if csv_p.name == "accounts.csv":
+            for col in ("credit_limit_amt", "cash_limit_amt", "current_balance_amt", "highest_payment_amt"):
+                vals = pd.to_numeric(df_s[col], errors="coerce") * 1.8
+                df_s[col] = vals.map(lambda x: "" if pd.isna(x) else f"{x:.2f}")
+        elif csv_p.name == "cards.csv":
+            for col in ("spending_limit_amt", "cash_limit_amt", "available_amt", "transferable_credit_amt"):
+                vals = pd.to_numeric(df_s[col], errors="coerce") * 1.8
+                df_s[col] = vals.map(lambda x: "" if pd.isna(x) else f"{x:.2f}")
+        elif csv_p.name == "account_statements.csv":
+            for col in (
+                "opening_balance_amt",
+                "total_debits_amt",
+                "total_credits_amt",
+                "closing_balance_amt",
+                "closing_min_payment_amt",
+                "credit_limit_amt",
+            ):
+                vals = pd.to_numeric(df_s[col], errors="coerce") * 1.8
+                df_s[col] = vals.map(lambda x: "" if pd.isna(x) else f"{round(x)}")
+        elif csv_p.name == "cleared_transactions.csv":
+            for col in ("txn_amount", "posting_amount", "markup_amt"):
+                vals = pd.to_numeric(df_s[col], errors="coerce") * 1.8
+                df_s[col] = vals.map(lambda x: "" if pd.isna(x) else f"{x:.2f}")
+        df_s.to_csv(scaled_dir / csv_p.name, index=False)
+    scaled_bundle = load_dataset(scaled_dir)
+    scaled_res = CustomerClassifier(seed=2038).fit_predict(scaled_bundle)
+    scaled_p = _extract_embedded_data(
+        render_dashboard_html(datasets={"Scaled": (scaled_bundle, scaled_res)})
+    )["datasets"]["Scaled"]["portfolio"]
+    tot_c = max(1, p["segmented_customers"])
+    assert abs(scaled_p["risk_customers"] - p["risk_customers"]) / tot_c <= 0.05
+    assert abs(scaled_p["opportunity_customers"] - p["opportunity_customers"]) / tot_c <= 0.05
 
+    # 4. Overview tab DOM contains two separate panels (#overviewRiskPanel & #overviewOpportunityPanel)
+    ov_start = html.index('id="panel-overview"')
+    ov_end = html.index('id="panel-segments"')
+    ov_html = html[ov_start:ov_end]
+    assert 'id="overviewRiskOpportunityGrid"' in ov_html
+    assert 'id="overviewRiskPanel"' in ov_html
+    assert 'id="overviewOpportunityPanel"' in ov_html
+    assert (
+        ov_html.index('id="customerSegmentsCard"')
+        < ov_html.index('id="overviewRiskOpportunityGrid"')
+        < ov_html.index('id="axesGrid"')
+    )
+    assert 'id="fRiskType"' in html
 
+    # 5. Real Node JS DOM verification of strict separation, mode switching, filters, and empty boundaries
+    node_bin = shutil.which("node")
+    assert node_bin is not None
+    m = re.search(r"<script>(.*)</script>", html, flags=re.DOTALL)
+    assert m is not None
+    js_harness = f"""
+const elements = {{}};
+function makeEl(id) {{
+  return {{
+    id,
+    innerHTML: "",
+    textContent: "",
+    value: "",
+    checked: false,
+    hidden: false,
+    style: {{}},
+    dataset: {{}},
+    classList: {{ toggle() {{}}, add() {{}}, remove() {{}}, contains() {{ return false; }} }},
+    setAttribute() {{}},
+    getAttribute() {{ return null; }},
+    appendChild() {{}},
+    insertBefore() {{}},
+    addEventListener() {{}},
+    removeEventListener() {{}},
+    getBoundingClientRect() {{ return {{ width: 640, height: 420, left: 0, top: 0 }}; }},
+    getContext() {{ return new Proxy({{}}, {{ get: () => () => ({{ width: 24 }}) }}); }},
+    scrollIntoView() {{}},
+    querySelector() {{ return null; }},
+    querySelectorAll() {{ return []; }},
+  }};
+}}
+global.window = {{
+  addEventListener() {{}},
+  location: {{ protocol: "file:", hash: "", search: "", pathname: "/dashboard.html" }},
+  history: {{ pushState() {{}}, replaceState() {{}} }},
+}};
+global.location = global.window.location;
+global.history = global.window.history;
+global.requestAnimationFrame = () => {{}};
+global.document = {{
+  hidden: false,
+  documentElement: {{ getAttribute() {{ return "dark"; }}, setAttribute() {{}} }},
+  getElementById(id) {{
+    if (!elements[id]) elements[id] = makeEl(id);
+    return elements[id];
+  }},
+  querySelector() {{ return makeEl("qs"); }},
+  querySelectorAll() {{ return []; }},
+  createElement(tag) {{ return makeEl(tag); }},
+  addEventListener() {{}},
+}};
+{m.group(1)}
+
+// A. Initial AI Clustering mode: Risk panel has ONLY risk segments; Opportunity panel has ONLY opportunity segments
+const riskSegHtml = elements["overviewRiskSegments"].innerHTML;
+const oppSegHtml = elements["overviewOpportunitySegments"].innerHTML;
+for (const rSeg of ["REVOLVER", "DECLINING_ACTIVITY"]) {{
+  if (!riskSegHtml.includes('data-ro-seg="' + rSeg + '"')) {{
+    throw new Error("Expected risk segment " + rSeg + " in #overviewRiskSegments: " + riskSegHtml);
+  }}
+  if (oppSegHtml.includes('data-ro-seg="' + rSeg + '"')) {{
+    throw new Error("Risk segment " + rSeg + " leaked into #overviewOpportunitySegments!");
+  }}
+}}
+for (const oSeg of ["HIGH_VALUE_HIGH_ENGAGEMENT", "FREQUENT_SHOPPERS", "TRAVEL_ORIENTED", "DINING_EVERYDAY"]) {{
+  if (!oppSegHtml.includes('data-ro-seg="' + oSeg + '"')) {{
+    throw new Error("Expected opportunity segment " + oSeg + " in #overviewOpportunitySegments: " + oppSegHtml);
+  }}
+  if (riskSegHtml.includes('data-ro-seg="' + oSeg + '"')) {{
+    throw new Error("Opportunity segment " + oSeg + " leaked into #overviewRiskSegments!");
+  }}
+}}
+
+// B. Switching overviewSegMode to 'rules' updates both Risk & Opportunity panels
+overviewSegMode = "rules";
+renderRiskAndOpportunityPanels(DATA.datasets[currentDs]);
+const riskRuleHtml = elements["overviewRiskSegments"].innerHTML;
+const oppRuleHtml = elements["overviewOpportunitySegments"].innerHTML;
+if (!oppRuleHtml.includes('data-ro-seg="OTHERS"') || oppRuleHtml.includes('data-ro-seg="DINING_EVERYDAY"')) {{
+  throw new Error("Rule-based Opportunity panel did not switch DINING_EVERYDAY -> OTHERS: " + oppRuleHtml);
+}}
+if (!riskRuleHtml.includes('data-ro-seg="REVOLVER"') || !riskRuleHtml.includes('data-ro-seg="DECLINING_ACTIVITY"')) {{
+  throw new Error("Rule-based Risk panel missing REVOLVER or DECLINING_ACTIVITY: " + riskRuleHtml);
+}}
+
+// C. Customer Lookup #fRiskType filter works across risk, high_risk, watch, opportunity, upgrade in Customer & Account views
+explorerView = "customers";
+applyFilter({{ riskType: "risk" }}, {{ jumpToCustomers: false }});
+if (!lastFiltered.length || !lastFiltered.every(c => c.risk_level === "high_risk" || c.risk_level === "watch")) {{
+  throw new Error("Expected riskType=risk to filter only risk customers");
+}}
+applyFilter({{ riskType: "opportunity" }}, {{ jumpToCustomers: false }});
+if (!lastFiltered.length || !lastFiltered.every(c => c.risk_level === "opportunity")) {{
+  throw new Error("Expected riskType=opportunity to filter only opportunity customers");
+}}
+applyFilter({{ riskType: "upgrade" }}, {{ jumpToCustomers: false }});
+if (!lastFiltered.every(c => c.risk_level === "opportunity" && !!c.upgrade_target_product)) {{
+  throw new Error("Expected riskType=upgrade to filter only upgrade-eligible opportunity customers");
+}}
+explorerView = "accounts";
+applyFilter({{ riskType: "risk" }}, {{ jumpToCustomers: false }});
+if (!lastFiltered.length || !lastFiltered.every(a => a.risk_level === "high_risk" || a.risk_level === "watch")) {{
+  throw new Error("Expected riskType=risk in Account View to filter only risk accounts");
+}}
+clearFilters();
+if (elements["fRiskType"].value !== "") {{
+  throw new Error("Expected clearFilters() to reset #fRiskType");
+}}
+
+// D. Empty / zero-count dataset resilience (no NaN or crash)
+renderRiskAndOpportunityPanels({{
+  portfolio: {{ segmented_customers: 0, risk_customers: 0, risk_customer_pct: 0, high_risk_customers: 0, watch_risk_customers: 0, opportunity_customers: 0, opportunity_customer_pct: 0, upgrade_opportunity_customers: 0, loyalty_opportunity_customers: 0 }},
+  segment_details: {{}},
+  rule_segment_details: {{}},
+  profiles: [],
+}});
+if (elements["overviewRiskSegments"].innerHTML.includes("NaN") || elements["overviewOpportunitySegments"].innerHTML.includes("NaN")) {{
+  throw new Error("NaN rendered on empty dataset in Risk/Opportunity panels");
+}}
+"""
+    harness_p = tmp_path / "issue38_dom.js"
+    harness_p.write_text(js_harness, encoding="utf-8")
+    proc = subprocess.run(
+        [node_bin, str(harness_p)], capture_output=True, text=True, check=False
+    )
+    assert proc.returncode == 0, f"Issue #38 JS DOM verification failed:\n{proc.stderr}"
 
 
 def test_account_gmm_train_and_reuse(tmp_path: Path) -> None:
