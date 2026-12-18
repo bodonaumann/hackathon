@@ -724,6 +724,7 @@ def _sample_nvidia_smi() -> dict[str, Any]:
 
 DEFAULT_IMDS_TOKEN_URL = "http://169.254.169.254/metadata/identity/oauth2/token"
 FOUNDRY_COGNITIVE_RESOURCE = "https://cognitiveservices.azure.com/"
+FOUNDRY_MAX_COMPLETION_TOKENS = 32_768
 _REASONING_PREFIXES = ("gpt-5", "o1", "o3", "o4")
 
 
@@ -755,13 +756,18 @@ def _normalize_foundry_payload(body: dict[str, Any], *, default_model: str) -> d
         if cur_max is not None:
             with suppress(TypeError, ValueError):
                 # ponytail: 512 floor prevents reasoning tokens from starving short max_tokens budgets
-                out["max_completion_tokens"] = max(512, int(cur_max))
+                out["max_completion_tokens"] = min(FOUNDRY_MAX_COMPLETION_TOKENS, max(512, int(cur_max)))
         if "temperature" in out:
             with suppress(TypeError, ValueError):
                 if float(out["temperature"]) != 1.0:
                     out.pop("temperature", None)
         if chosen.lower().startswith(("gpt-5", "o3", "o4")):
             out.setdefault("reasoning_effort", "low")
+    else:
+        for tok_key in ("max_tokens", "max_completion_tokens"):
+            if tok_key in out and out[tok_key] is not None:
+                with suppress(TypeError, ValueError):
+                    out[tok_key] = min(FOUNDRY_MAX_COMPLETION_TOKENS, max(1, int(out[tok_key])))
     return out
 
 

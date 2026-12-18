@@ -577,6 +577,18 @@ async def test_vlm_node_bridge_with_real_vlm_gate_and_azure_ai_foundry(tmp_path:
                 {"error": {"message": "stream_options only valid when stream=true"}},
                 status_code=400,
             )
+        if model.startswith("gpt-4") and max(
+            int(body.get("max_tokens") or 0), int(body.get("max_completion_tokens") or 0)
+        ) > 32768:
+            return JSONResponse(
+                {
+                    "error": {
+                        "message": "max_tokens is too large: 65536. This model supports at most 32768 completion tokens.",
+                        "code": "invalid_request_error",
+                    }
+                },
+                status_code=400,
+            )
         if model.startswith("gpt-5"):
             if "max_tokens" in body:
                 return JSONResponse(
@@ -774,6 +786,7 @@ async def test_vlm_node_bridge_with_real_vlm_gate_and_azure_ai_foundry(tmp_path:
                 json={
                     "model": "gpt-4.1",
                     "stream": True,
+                    "max_completion_tokens": 65536,
                     "stream_options": {"include_usage": True},
                     "tools": [
                         {
