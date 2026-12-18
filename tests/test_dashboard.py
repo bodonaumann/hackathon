@@ -37,7 +37,11 @@ def test_render_dashboard_html_embeds_profiles_pca_weights_and_accounts(tmp_path
     assert '<html lang="en" data-theme="light">' in html
     assert 'id="themeBtn" title="Switch light / dark theme">Dark Mode</button>' in html
     assert "--brand-red: #E60000;" in html
-    assert "Swiss Card Behavioral" in html
+    assert "<title>Segment X Behavioral &amp; Payment Intelligence</title>" in html
+    assert "<h1>Segment X Behavioral &amp; Payment Intelligence</h1>" in html
+    assert "Sign In — Segment X Intelligence" in html
+    assert "Swiss Card Behavioral" not in html
+    assert "Swiss Card Intelligence" not in html
     assert "pcaCanvas" in html
     assert "pca_poles" in html
     assert "alluvialBox" in html

@@ -2795,7 +2795,7 @@ def render_dashboard_html(
     *,
     datasets: dict[str, tuple[DatasetBundle, ClassificationResult]],
     benchmark: BenchmarkReport | None = None,
-    title: str = "Swiss Card Behavioral & Payment Intelligence",
+    title: str = "Segment X Behavioral & Payment Intelligence",
     max_accounts: int = 2500,
 ) -> str:
     """Render a zero-dependency, self-explanatory single-file HTML dashboard & printable report."""

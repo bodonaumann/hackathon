@@ -113,7 +113,7 @@ Every model revision is scored blind (ground truth withheld from training/fittin
 
 ## [REPORT-1] Interactive Visual Dashboard & Printable Report
 
-- `src/hackathon/report/dashboard.py` renders a zero-dependency single-file interactive HTML/SVG/Canvas dashboard (`dashboard.html` per CLI run, or multi-dataset portfolio site via `scripts/build_site.py`):
+- `src/hackathon/report/dashboard.py` renders a zero-dependency single-file interactive HTML/SVG/Canvas dashboard (`dashboard.html` per CLI run, or multi-dataset portfolio site via `scripts/build_site.py`, default brand title `"Segment X Behavioral & Payment Intelligence"` and sign-in modal `"Sign In — Segment X Intelligence"`):
   - Multi-dataset switcher + `Compare vs` baseline reference with Jensen-Shannon Divergence (`JSD`), scannable `<ul class="hero-facts">` Key Facts top summary (`#heroTakeaway`, Issue #23) synced with `#overviewSegModeToggle` (`AI Clustering (6)` vs `Rule-Based (5)`) and conditional comparison shift bullet, customer-only Overview KPIs & 3-axis bars (`customer_axis_profiles`, zero multi-structure breakdowns on `#panel-overview`, Issue #25), and All-Worlds 100% category-shift strips.
   - Customer-aligned Contract vs Actual Payment Behavior alluvial flow (`customer_alluvial`, Issue #25) with exact `Hidden Risk` (`FULL` + stressed payment) and `Silent Good-Payer` (`MINP` + `TRANSACTOR`) distinct customer counts & click-through drill-down.
   - HiDPI 2D PCA cluster map with pixel-space 68% covariance ellipses, collision-free centroid pills, semantic biplot pole labels, and click-to-open Customer View drill-down.
