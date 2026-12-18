@@ -404,7 +404,7 @@ After=network-online.target
 [Service]
 User=${ADMIN_USER}
 EnvironmentFile=/etc/hackathon/vlm-gate.env
-ExecStart=/usr/bin/python3 -I /srv/hackathon/scripts/vlm_gate.py --listen-host 127.0.0.1 --listen-port ${VLM_RAW_GATE_PORT} --llama-upstream-host 127.0.0.1 --llama-upstream-port ${VLM_FOUNDRY_BRIDGE_PORT} --nvidia-smi "" --rung-timeout 90
+ExecStart=/usr/bin/python3 -I /srv/hackathon/scripts/vlm_gate.py --listen-host 127.0.0.1 --listen-port ${VLM_RAW_GATE_PORT} --llama-upstream-host 127.0.0.1 --llama-upstream-port ${VLM_FOUNDRY_BRIDGE_PORT} --nvidia-smi "" --rung-timeout 90 --failed-switch-backoff 5
 Restart=always
 RestartSec=2
 
@@ -491,14 +491,18 @@ resolve_gpu_sku_profile() {
     fi
   fi
 
-  printf '%s\t%s\t%s\t%s' "$mod_flavor" "$gpu_label" "$extra_flags" "$gpu_model"
+  printf '%s|%s|%s|%s' "$mod_flavor" "$gpu_label" "$extra_flags" "$gpu_model"
 }
 
 render_h100_cloud_init() {
   local out_file="$1"
   local vm_label="${2:-vm-hackathon-h100-1}"
-  local mod_flavor gpu_label vllm_extra_flags gpu_model_id
-  IFS=$'\t' read -r mod_flavor gpu_label vllm_extra_flags gpu_model_id <<<"$(resolve_gpu_sku_profile "$H100_SKU")"
+  local mod_flavor gpu_label vllm_extra_flags gpu_model_id eff_max_model_len
+  IFS='|' read -r mod_flavor gpu_label vllm_extra_flags gpu_model_id <<<"$(resolve_gpu_sku_profile "$H100_SKU")"
+  eff_max_model_len="$MAX_MODEL_LEN"
+  if [[ "$gpu_model_id" == *Qwen3-* ]] && [ "${eff_max_model_len:-0}" -gt 40960 ]; then
+    eff_max_model_len=40960
+  fi
   cat >"$out_file" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
@@ -557,7 +561,7 @@ docker run -d --name hackathon-vllm --restart unless-stopped \
   --enable-auto-tool-choice \
   --tool-call-parser hermes \
   --gpu-memory-utilization 0.92 \
-  ${vllm_extra_flags:+${vllm_extra_flags} }--max-model-len '${MAX_MODEL_LEN}'
+  ${vllm_extra_flags:+${vllm_extra_flags} }--max-model-len '${eff_max_model_len}'
 
 umask 077
 cat >/etc/hackathon/vlm-gate.env <<'VLM_ENV_EOF'
@@ -575,7 +579,7 @@ After=network-online.target docker.service
 [Service]
 User=${ADMIN_USER}
 EnvironmentFile=/etc/hackathon/vlm-gate.env
-ExecStart=/usr/bin/python3 -I /srv/hackathon/scripts/vlm_gate.py --listen-host 0.0.0.0 --listen-port ${VLM_RAW_GATE_PORT} --llama-upstream-host 127.0.0.1 --llama-upstream-port 8000 --nvidia-smi "" --rung-timeout 90
+ExecStart=/usr/bin/python3 -I /srv/hackathon/scripts/vlm_gate.py --listen-host 0.0.0.0 --listen-port ${VLM_RAW_GATE_PORT} --llama-upstream-host 127.0.0.1 --llama-upstream-port 8000 --nvidia-smi "" --rung-timeout 90 --failed-switch-backoff 5
 Restart=always
 RestartSec=2
 

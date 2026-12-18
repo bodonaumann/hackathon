@@ -104,6 +104,7 @@ Live public demo: **https://hackathon.naumann.cloud**
 ## Documentation Contract
 
 - [`docs/architecture.md`](docs/architecture.md) — end-to-end solution architecture, diagrams, data/control flows, security, and deployment topologies.
+- [`docs/spend-persona-clustering.md`](docs/spend-persona-clustering.md) — plain-English executive summary, 1-minute management speaker notes, and Rule-of-7 visual clustering flow.
 - [`docs/azure-hackathon-setup.md`](docs/azure-hackathon-setup.md) — Azure VNet, Workspace VM, H100 vLLM, and Web VM operator runbook.
 - `SPEC.md` — WHAT the system does (data contract, 3-axis taxonomy, adaptive weighting, live/fraud contracts, eval bars).
 - `AGENTS.md` — coordination & engineering rules.

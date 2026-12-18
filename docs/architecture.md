@@ -5,6 +5,7 @@
 > **Companion documents:**
 > - [`SPEC.md`](../SPEC.md) — Normative behavioral specification, formulas, wire contracts, and acceptance bars.
 > - [`README.md`](../README.md) — Setup, CLI commands, and dashboard screenshots.
+> - [`docs/spend-persona-clustering.md`](./spend-persona-clustering.md) — Executive summary, 1-minute management speaker notes, and Rule-of-7 visual clustering flow.
 > - [`docs/azure-hackathon-setup.md`](./azure-hackathon-setup.md) — Step-by-step Azure VNet, Workspace VM, H100 vLLM, and Web VM operator runbook.
 > - [`AGENTS.md`](../AGENTS.md) — Engineering contract (TDD, derived thresholds, stdlib boundary, ponytail discipline).
 
