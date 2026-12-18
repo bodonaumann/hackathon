@@ -955,7 +955,7 @@ create_h100_vm() {
     --custom-data "${ci_file}" \
     --tags role=h100 project=hackathon \
     "${extra_args[@]}" \
-    --output none
+    --output none || die "Failed to create or allocate $vm_name ($H100_SKU)"
 
   if [ "$DRY_RUN" = "true" ]; then
     printf '10.42.1.%d' "$((9 + idx))"

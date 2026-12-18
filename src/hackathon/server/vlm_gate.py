@@ -1010,7 +1010,7 @@ def build_vlm_node_bridge_app(
             with suppress(httpx.HTTPError, ValueError, OSError):
                 async with httpx.AsyncClient(
                     transport=vlm_cluster_transport,
-                    timeout=httpx.Timeout(3.5),
+                    timeout=httpx.Timeout(2.2, connect=1.0),
                 ) as client:
                     r = await client.get(f"{base_u}{path}", headers=hd)
                     if r.status_code == 200 and isinstance(r.json(), dict):

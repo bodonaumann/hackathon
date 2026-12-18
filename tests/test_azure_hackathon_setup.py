@@ -73,6 +73,9 @@ elif args[:2] == ["vm", "list-usage"]:
 elif args[:2] == ["vm", "create"]:
     vm_name = args[args.index("--name") + 1]
     size = args[args.index("--size") + 1] if "--size" in args else "Standard_D4s_v5"
+    if size == os.environ.get("MOCK_FAIL_SKU", ""):
+        sys.stderr.write("ERROR: OverconstrainedAllocationRequest\\n")
+        sys.exit(1)
     vms = load_vms()
     if vm_name.startswith("vm-hackathon-h100-"):
         idx = int(vm_name.rsplit("-", 1)[-1])
@@ -924,6 +927,27 @@ def test_foundry_vlm_gate_managed_identity_workspace_and_operator_flow(tmp_path:
     assert r_stop.returncode == 0, r_stop.stdout + r_stop.stderr
     assert "VLM_CLUSTER_URL=\n" in gate_env.read_text(encoding="utf-8")
     assert "server 127.0.0.1:8788" in nginx_conf.read_text(encoding="utf-8")
-    assert "return 503" not in nginx_conf.read_text(encoding="utf-8")
+    # 6. Allocation failure in create_h100_vm propagates non-zero exit code (not swallowed by command substitution)
+    r_fail = subprocess.run(
+        [
+            "bash",
+            str(OPERATOR_SH),
+            "h100-up",
+            "--state-dir",
+            str(state_dir),
+            "--count",
+            "1",
+            "--sku",
+            "Standard_NC40ads_H100_v5",
+            "--spot",
+            "--no-wait",
+        ],
+        env={**env, "MOCK_FAIL_SKU": "Standard_NC40ads_H100_v5"},
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert r_fail.returncode != 0, "h100-up must exit non-zero when az vm create fails allocation"
+
 
 

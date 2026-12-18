@@ -420,7 +420,7 @@ op_cmd_h100_up() {
 
   local h100_ips=() i ip
   for ((i = 1; i <= H100_COUNT; i++)); do
-    ip="$(create_h100_vm "$i")"
+    ip="$(create_h100_vm "$i")" || exit 1
     h100_ips+=("$ip")
   done
 
