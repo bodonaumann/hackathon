@@ -26,9 +26,11 @@ from hackathon.live_contracts import (
 )
 from hackathon.store.protocol import (
     CANONICAL_LOAD_ORDER,
+    DEFAULT_WALLET_TOKEN_RATE,
     FIXED_ROLLUP_TABLES,
     RETENTION_MS,
     MutableRollup,
+    WalletIdAssigner,
     cycle_ym_to_ts_ms,
     encode_notify_payload,
     iter_canonical_csv_tables,
@@ -73,6 +75,7 @@ class InMemoryEventStore:
     def init_schema(self) -> None:
         with self._lock:
             self._closed = False
+            self.backfill_wallet_ids()
 
     def ingest_batch(self, events: Sequence[TxnEvent], notify: bool = True) -> IngestResult:
         notify_msg: dict[str, Any] | None = None
@@ -356,8 +359,92 @@ class InMemoryEventStore:
                 for row in rows:
                     pk_val = row[pk_col]
                     if pk_val not in bucket:
-                        bucket[pk_val] = dict(row)
+                        rec = dict(row)
+                        if tbl == "cleared_transactions":
+                            rec.setdefault("wallet_id", "")
+                        bucket[pk_val] = rec
+            self.backfill_wallet_ids()
             return {tbl: len(self._canonical_tables[tbl]) for tbl in CANONICAL_LOAD_ORDER}
+
+    def backfill_wallet_ids(
+        self, *, token_rate: float = DEFAULT_WALLET_TOKEN_RATE, seed: int = 2026
+    ) -> int:
+        with self._lock:
+            cleared_bucket = self._canonical_tables["cleared_transactions"]
+            existing_pairs = [
+                (r.get("card_number_hash"), r.get("wallet_id"))
+                for r in cleared_bucket.values()
+                if str(r.get("wallet_id") or "").strip()
+            ]
+            assigner = WalletIdAssigner(
+                existing_pairs=existing_pairs, token_rate=token_rate, seed=seed
+            )
+            updated = 0
+            for txn_id in sorted(cleared_bucket):
+                row = cleared_bucket[txn_id]
+                cur_wid = str(row.get("wallet_id") or "").strip()
+                if cur_wid:
+                    continue
+                wid = assigner.assign_transaction(
+                    transaction_id=txn_id,
+                    txn_type_code=str(row.get("txn_type_code") or ""),
+                    card_number_hash=row.get("card_number_hash"),
+                )
+                if wid is not None:
+                    row["wallet_id"] = wid
+                    updated += 1
+            return updated
+
+    def list_cleared_transactions(
+        self,
+        *,
+        account_id: str | None = None,
+        txn_type_code: str | None = None,
+        wallet_only: bool = False,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError(f"limit must be an integer >= 1, got {limit!r}")
+        eff_limit = min(limit, 50_000)
+        with self._lock:
+            out: list[dict[str, Any]] = []
+            for row in self._canonical_tables["cleared_transactions"].values():
+                if account_id is not None and str(row.get("account_id") or "") != str(account_id):
+                    continue
+                if txn_type_code is not None and str(row.get("txn_type_code") or "") != str(txn_type_code):
+                    continue
+                wid_raw = str(row.get("wallet_id") or "").strip()
+                wid = wid_raw if wid_raw else None
+                if wallet_only and wid is None:
+                    continue
+                chash_raw = str(row.get("card_number_hash") or "").strip()
+                mcc_raw = str(row.get("mcc") or "").strip()
+                out.append(
+                    {
+                        "transaction_id": str(row.get("transaction_id") or ""),
+                        "account_id": str(row.get("account_id") or ""),
+                        "txn_type_code": str(row.get("txn_type_code") or ""),
+                        "txn_date": str(row.get("txn_date") or ""),
+                        "txn_currency": str(row.get("txn_currency") or ""),
+                        "txn_amount": float(row.get("txn_amount") or 0.0),
+                        "posting_currency": str(row.get("posting_currency") or ""),
+                        "posting_amount": float(row.get("posting_amount") or 0.0),
+                        "card_number_hash": chash_raw or None,
+                        "debit_credit_code": str(row.get("debit_credit_code") or ""),
+                        "mcc": mcc_raw or None,
+                        "posting_date": str(row.get("posting_date") or "") or None,
+                        "authorization_code": str(row.get("authorization_code") or "") or None,
+                        "merchant_id": str(row.get("merchant_id") or "") or None,
+                        "merchant_name": str(row.get("merchant_name") or "") or None,
+                        "merchant_city": str(row.get("merchant_city") or "") or None,
+                        "merchant_country": str(row.get("merchant_country") or "") or None,
+                        "terminal_id": str(row.get("terminal_id") or "") or None,
+                        "dcc_flag": str(row.get("dcc_flag") or "0") in {"1", "true", "True", "TRUE"},
+                        "wallet_id": wid,
+                    }
+                )
+        out.sort(key=lambda r: (str(r["txn_date"]), str(r["transaction_id"])), reverse=True)
+        return out[:eff_limit]
 
     def fetch_canonical_accounts(self, limit: int = 500) -> list[dict[str, Any]]:
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
@@ -483,6 +570,12 @@ class InMemoryEventStore:
                     pending_by_key[key] = rec
 
             cleared_bucket = self._canonical_tables["cleared_transactions"]
+            existing_wallet_pairs = [
+                (r.get("card_number_hash"), r.get("wallet_id"))
+                for r in cleared_bucket.values()
+                if str(r.get("wallet_id") or "").strip()
+            ]
+            wallet_assigner = WalletIdAssigner(existing_pairs=existing_wallet_pairs)
             for idx, item in enumerate(clearing_records, start=1):
                 key = (str(item.get("account_id", "")), str(item.get("authorization_code", "")))
                 auth = pending_by_key.get(key)
@@ -495,6 +588,12 @@ class InMemoryEventStore:
                     auth["clearing_batch_id"] = batch_id
                     auth["matched_transaction_id"] = txn_id
                     auth["cleared_ts_ms"] = now_ms
+                    wid = wallet_assigner.assign_transaction(
+                        transaction_id=txn_id,
+                        txn_type_code=str(auth["txn_type_code"]),
+                        card_number_hash=str(auth.get("card_number_hash") or ""),
+                        existing_wallet_id=item.get("wallet_id"),
+                    )
                     cleared_bucket[txn_id] = {
                         "transaction_id": txn_id,
                         "account_id": str(auth["account_id"]),
@@ -521,6 +620,7 @@ class InMemoryEventStore:
                         "merchant_country": str(auth.get("merchant_country") or ""),
                         "terminal_id": str(auth.get("terminal_id") or ""),
                         "dcc_flag": "1" if auth.get("dcc_flag") else "0",
+                        "wallet_id": wid or "",
                     }
                     matched_count += 1
                     total_cleared_chf += clr_amt

@@ -652,6 +652,11 @@ def test_postgres_canonical_7_table_csv_schema_and_chf_views() -> None:
     ):
         assert col in schema_sql, f"Missing view column {col} in 02-hackathon-schema.sql"
 
+    # 6. Tokenized wallet_id migration on cleared_transactions (Issue #24)
+    assert "ALTER TABLE cleared_transactions ADD COLUMN IF NOT EXISTS wallet_id TEXT" in schema_sql
+    assert "chk_cleared_transactions_wallet_id_hex16" in schema_sql
+    assert "idx_cleared_txns_wallet_id" in schema_sql
+
 
 def test_postgres_canonical_7_table_schema_live_load(tmp_path: Path) -> None:
     """When DATABASE_URL is set, apply 02-hackathon-schema.sql idempotently and load 7 synth CSVs."""

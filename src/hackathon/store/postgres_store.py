@@ -33,8 +33,10 @@ from hackathon.live_contracts import (
 )
 from hackathon.store.protocol import (
     CANONICAL_LOAD_ORDER,
+    DEFAULT_WALLET_TOKEN_RATE,
     FIXED_ROLLUP_TABLES,
     RETENTION_MS,
+    WalletIdAssigner,
     convert_canonical_cell,
     cycle_ym_to_ts_ms,
     encode_notify_payload,
@@ -198,11 +200,28 @@ _CANONICAL_7_TABLE_DDL: tuple[str, ...] = (
         dcc_flag BOOLEAN NOT NULL DEFAULT FALSE
     )
     """,
+    "ALTER TABLE cleared_transactions ADD COLUMN IF NOT EXISTS wallet_id TEXT",
+    """
+    DO $$
+    BEGIN
+        IF NOT EXISTS (
+            SELECT 1
+            FROM pg_constraint
+            WHERE conname = 'chk_cleared_transactions_wallet_id_hex16'
+              AND conrelid = 'cleared_transactions'::regclass
+        ) THEN
+            ALTER TABLE cleared_transactions
+                ADD CONSTRAINT chk_cleared_transactions_wallet_id_hex16
+                CHECK (wallet_id IS NULL OR wallet_id ~ '^[0-9A-F]{16}$');
+        END IF;
+    END $$
+    """,
     "CREATE INDEX IF NOT EXISTS idx_cleared_txns_account_posting ON cleared_transactions (account_id, posting_date)",
     "CREATE INDEX IF NOT EXISTS idx_cleared_txns_account_txn_date ON cleared_transactions (account_id, txn_date)",
     "CREATE INDEX IF NOT EXISTS idx_cleared_txns_card_hash ON cleared_transactions (card_number_hash) WHERE card_number_hash IS NOT NULL",
     "CREATE INDEX IF NOT EXISTS idx_cleared_txns_mcc ON cleared_transactions (mcc) WHERE mcc IS NOT NULL",
     "CREATE INDEX IF NOT EXISTS idx_cleared_txns_type ON cleared_transactions (txn_type_code)",
+    "CREATE INDEX IF NOT EXISTS idx_cleared_txns_wallet_id ON cleared_transactions (wallet_id) WHERE wallet_id IS NOT NULL",
     """
     CREATE TABLE IF NOT EXISTS clearing_batches (
         batch_id TEXT PRIMARY KEY,
@@ -598,6 +617,7 @@ class PostgresStore:
                 "CREATE INDEX IF NOT EXISTS idx_fraud_surge_ts "
                 "ON fraud_surge_events (ts_ms DESC, surge_id DESC)"
             )
+        self.backfill_wallet_ids()
 
     def _ingest_on_conn(
         self,
@@ -1277,7 +1297,105 @@ class PostgresStore:
                     sql.SQL("SELECT COUNT(*) FROM {tbl}").format(tbl=tbl_id)
                 ).fetchone()
                 counts[tbl] = int(cnt_row[0]) if cnt_row else 0
+        self.backfill_wallet_ids()
         return counts
+
+    def backfill_wallet_ids(
+        self, *, token_rate: float = DEFAULT_WALLET_TOKEN_RATE, seed: int = 2026
+    ) -> int:
+        """Idempotently populate wallet_id on ~token_rate of eligible 1030/1040 rows while preserving existing data."""
+        with self._pool.connection() as conn, conn.transaction(), conn.cursor() as cur:
+            existing_pairs = [
+                (r[0], r[1])
+                for r in cur.execute(
+                    """
+                    SELECT DISTINCT card_number_hash, wallet_id
+                    FROM cleared_transactions
+                    WHERE wallet_id IS NOT NULL
+                    ORDER BY card_number_hash NULLS LAST, wallet_id ASC
+                    """
+                ).fetchall()
+            ]
+            assigner = WalletIdAssigner(
+                existing_pairs=existing_pairs, token_rate=token_rate, seed=seed
+            )
+            candidates = cur.execute(
+                """
+                SELECT transaction_id, txn_type_code, card_number_hash
+                FROM cleared_transactions
+                WHERE wallet_id IS NULL
+                  AND txn_type_code IN ('1030', '1040')
+                  AND card_number_hash IS NOT NULL
+                  AND card_number_hash <> ''
+                ORDER BY transaction_id ASC
+                """
+            ).fetchall()
+            updates: list[tuple[str, str]] = []
+            for txn_id, txn_type, card_hash in candidates:
+                wid = assigner.assign_transaction(
+                    transaction_id=str(txn_id),
+                    txn_type_code=str(txn_type),
+                    card_number_hash=str(card_hash),
+                )
+                if wid is not None:
+                    updates.append((wid, str(txn_id)))
+            if updates:
+                cur.executemany(
+                    """
+                    UPDATE cleared_transactions
+                    SET wallet_id = %s
+                    WHERE transaction_id = %s AND wallet_id IS NULL
+                    """,
+                    updates,
+                )
+            return len(updates)
+
+    def list_cleared_transactions(
+        self,
+        *,
+        account_id: str | None = None,
+        txn_type_code: str | None = None,
+        wallet_only: bool = False,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError(f"limit must be an integer >= 1, got {limit!r}")
+        eff_limit = min(limit, 50_000)
+        clauses: list[str] = []
+        params: list[Any] = []
+        if account_id is not None:
+            clauses.append("account_id = %s")
+            params.append(str(account_id))
+        if txn_type_code is not None:
+            clauses.append("txn_type_code = %s")
+            params.append(str(txn_type_code))
+        if wallet_only:
+            clauses.append("wallet_id IS NOT NULL")
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(eff_limit)
+        with self._pool.connection() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT transaction_id, account_id, txn_type_code, txn_date::text,
+                       txn_currency, txn_amount::float8, posting_currency, posting_amount::float8,
+                       card_number_hash, debit_credit_code, mcc, posting_date::text,
+                       authorization_code, merchant_id, merchant_name, merchant_city,
+                       merchant_country, terminal_id, dcc_flag, wallet_id
+                FROM cleared_transactions
+                {where_sql}
+                ORDER BY txn_date DESC, transaction_id DESC
+                LIMIT %s
+                """,
+                tuple(params),
+            ).fetchall()
+        cols = (
+            "transaction_id", "account_id", "txn_type_code", "txn_date",
+            "txn_currency", "txn_amount", "posting_currency", "posting_amount",
+            "card_number_hash", "debit_credit_code", "mcc", "posting_date",
+            "authorization_code", "merchant_id", "merchant_name", "merchant_city",
+            "merchant_country", "terminal_id", "dcc_flag", "wallet_id",
+        )
+        return [dict(zip(cols, r, strict=True)) for r in rows]
 
     def fetch_canonical_accounts(self, limit: int = 500) -> list[dict[str, Any]]:
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
@@ -1501,11 +1619,23 @@ class PostgresStore:
                 (batch_id, clearing_date, file_name, len(clearing_records), now_ms),
             )
 
-            # Preload valid FK lookup sets so matched authorizations move cleanly into cleared_transactions.
+            # Preload valid FK lookup sets & wallet_id mappings so matched authorizations move cleanly into cleared_transactions.
             valid_accts = {r[0] for r in cur.execute("SELECT account_id FROM accounts").fetchall()}
             valid_types = {r[0] for r in cur.execute("SELECT txn_type_code FROM txn_type_codes").fetchall()}
             valid_mccs = {r[0] for r in cur.execute("SELECT mcc FROM merchant_categories").fetchall()}
             valid_cards = {r[0] for r in cur.execute("SELECT card_number_hash FROM cards").fetchall()}
+            existing_wallet_pairs = [
+                (r[0], r[1])
+                for r in cur.execute(
+                    """
+                    SELECT DISTINCT card_number_hash, wallet_id
+                    FROM cleared_transactions
+                    WHERE wallet_id IS NOT NULL
+                    ORDER BY card_number_hash NULLS LAST, wallet_id ASC
+                    """
+                ).fetchall()
+            ]
+            wallet_assigner = WalletIdAssigner(existing_pairs=existing_wallet_pairs)
 
             for idx, item in enumerate(clearing_records, start=1):
                 acct_id = str(item.get("account_id", ""))
@@ -1533,6 +1663,12 @@ class PostgresStore:
                     txn_type = str(row[2])
 
                     if acct_id in valid_accts and txn_type in valid_types:
+                        wid = wallet_assigner.assign_transaction(
+                            transaction_id=txn_id,
+                            txn_type_code=txn_type,
+                            card_number_hash=card_hash,
+                            existing_wallet_id=item.get("wallet_id"),
+                        )
                         cur.execute(
                             """
                             INSERT INTO cleared_transactions (
@@ -1540,14 +1676,16 @@ class PostgresStore:
                                 txn_amount, posting_currency, posting_amount, card_number_hash,
                                 debit_credit_code, mcc, on_statement_flag, txn_time,
                                 txn_description, posting_date, authorization_code, merchant_id,
-                                merchant_name, merchant_city, merchant_country, terminal_id, dcc_flag
+                                merchant_name, merchant_city, merchant_country, terminal_id, dcc_flag,
+                                wallet_id
                             )
                             VALUES (
                                 %s, %s, %s, %s::date, %s,
                                 %s, %s, %s, %s,
                                 %s, %s, TRUE, %s::time,
                                 %s, %s::date, %s, %s,
-                                %s, %s, %s, %s, %s
+                                %s, %s, %s, %s, %s,
+                                %s
                             )
                             ON CONFLICT (transaction_id) DO NOTHING
                             """,
@@ -1557,6 +1695,7 @@ class PostgresStore:
                                 row[9], mcc, row[4],
                                 row[12] or "", clearing_date, auth_code, row[11],
                                 row[12], row[13], row[14], row[15], bool(row[16]),
+                                wid,
                             ),
                         )
 

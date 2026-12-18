@@ -945,3 +945,214 @@ def test_canonical_7_table_import_and_summary_parity(store: EventStore, tmp_path
     assert summary["statements_chf"]["statement_math_ok_rate"] == 1.0
     assert summary["accounts_chf"]["count"] == 8
 
+
+def test_wallet_id_collision_handling_and_card_hash_bijection() -> None:
+    """Collision on 8-byte wallet_id candidates must retry so distinct hashes never share an ID."""
+    from hackathon.store.protocol import WALLET_ID_RE, WalletIdAssigner
+
+    # Force hash_a and hash_b to collide on attempt 0 ("CAFEBABE00000001"), then diverge on attempt 1
+    def colliding_gen(card_hash: str, attempt: int) -> str:
+        if attempt == 0:
+            return "CAFEBABE00000001"
+        return f"CAFEBABE{attempt:04X}{len(card_hash):04X}"
+
+    assigner = WalletIdAssigner(
+        existing_pairs=[("HASH_PREEXISTING", "CAFEBABE00000001")],
+        token_rate=1.0,
+        candidate_fn=colliding_gen,
+    )
+    w_pre = assigner.wallet_for_card("HASH_PREEXISTING")
+    w_a1 = assigner.wallet_for_card("HASH_ALPHA")
+    w_a2 = assigner.wallet_for_card("HASH_ALPHA")
+    w_b = assigner.wallet_for_card("HASH_BETA_LONG")
+
+    assert w_pre == "CAFEBABE00000001"
+    assert w_a1 == w_a2
+    assert len({w_pre, w_a1, w_b}) == 3
+    for wid in (w_pre, w_a1, w_b):
+        assert WALLET_ID_RE.fullmatch(wid), f"Invalid 16-hex wallet_id: {wid}"
+
+
+def test_cleared_transactions_wallet_id_backfill_and_new_clearing_parity(
+    store: EventStore, tmp_path: Path
+) -> None:
+    """Issue #24: ~40% of 1030/1040 cleared_transactions get consistent 16-hex wallet_id; others stay NULL."""
+    import re
+
+    from hackathon.synth.generate import generate_dataset
+
+    hex16_re = re.compile(r"^[0-9A-F]{16}$")
+    data_dir = tmp_path / "wallet_seed"
+    generate_dataset(
+        customers_n=25,
+        months=4,
+        end_ym="2026-11",
+        seed=2026,
+        out_dir=data_dir,
+        scenario="recession-stress",  # includes both 1030 retail and 1040 gambling + fees/interest/ATM/TWINT
+    )
+
+    store.import_dataset_zip(data_dir)
+    # Second backfill call must be strictly idempotent (0 additional mutations)
+    assert store.backfill_wallet_ids() == 0
+
+    rows = store.list_cleared_transactions(limit=10_000)
+    assert len(rows) >= 200
+
+    eligible = [
+        r for r in rows if r["txn_type_code"] in {"1030", "1040"} and r["card_number_hash"]
+    ]
+    non_eligible = [
+        r for r in rows if r["txn_type_code"] not in {"1030", "1040"} or not r["card_number_hash"]
+    ]
+    assert len(eligible) >= 100
+    assert len(non_eligible) > 0
+
+    # All non-1030/1040 (or hashless) rows MUST remain NULL
+    assert all(r["wallet_id"] is None for r in non_eligible)
+
+    populated = [r for r in eligible if r["wallet_id"] is not None]
+    pop_rate = len(populated) / len(eligible)
+    # Configured 40% tokenization share: meaningful sample populated, majority (>50%) remain NULL
+    assert 0.28 <= pop_rate < 0.50, f"Expected ~40% populated (<50% majority NULL), got {pop_rate:.3f}"
+
+    # Verify 16-hex format, same ID per card_number_hash, and distinct IDs across distinct hashes
+    by_hash: dict[str, str] = {}
+    by_wallet: dict[str, str] = {}
+    for r in populated:
+        wid = r["wallet_id"]
+        chash = r["card_number_hash"]
+        assert wid is not None and hex16_re.fullmatch(wid), f"Expected 16 uppercase hex chars, got {wid!r}"
+        if chash in by_hash:
+            assert by_hash[chash] == wid, f"Same card_number_hash {chash} got multiple wallet_ids"
+        else:
+            by_hash[chash] = wid
+        if wid in by_wallet:
+            assert by_wallet[wid] == chash, f"Wallet collision: {wid} shared by {by_wallet[wid]} and {chash}"
+        else:
+            by_wallet[wid] = chash
+
+    # Verify NEW cleared transactions via run_clearing_batch also populate ~40% of 1030/1040
+    # and reuse the exact wallet_id of an existing card_number_hash while leaving 1160 (TWINT) NULL.
+    known_hash, known_wallet = next(iter(by_hash.items()))
+    known_acct = next(r["account_id"] for r in populated if r["card_number_hash"] == known_hash)
+
+    auth_batch: list[dict[str, object]] = []
+    clr_batch: list[dict[str, object]] = []
+    for i in range(40):
+        t_code = "1030" if i < 20 else ("1040" if i < 32 else "1160")
+        acode = f"WA{i:04d}"
+        tid = f"CLR-WALLET-TEST-{i:04d}"
+        auth_batch.append(
+            {
+                "auth_id": f"AUTH-W-{i:04d}",
+                "account_id": known_acct,
+                "card_number_hash": known_hash,
+                "txn_type_code": t_code,
+                "auth_date": "2026-12-01",
+                "auth_time": "12:15:00",
+                "txn_currency": "756",
+                "txn_amount": 42.50,
+                "posting_currency": "756",
+                "posting_amount": 42.50,
+                "debit_credit_code": "DEBT",
+                "mcc": "5411" if t_code != "1040" else "7995",
+                "authorization_code": acode,
+                "merchant_id": "M-WALLET-1",
+                "merchant_name": "ALPEN MARKT",
+                "merchant_city": "ZURICH",
+                "merchant_country": "CHE",
+                "terminal_id": "TERM01",
+                "dcc_flag": False,
+                "status": "PENDING",
+                "created_ts_ms": 1_765_000_000_000 + i,
+            }
+        )
+        clr_batch.append(
+            {
+                "transaction_id": tid,
+                "account_id": known_acct,
+                "authorization_code": acode,
+                "posting_amount": 42.50,
+            }
+        )
+
+    store.save_authorized_transactions(auth_batch)
+    res = store.run_clearing_batch(
+        batch_id="BATCH-WALLET-01",
+        clearing_date="2026-12-02",
+        file_name="clearing_20261202.csv",
+        clearing_records=clr_batch,
+        now_ms=1_765_086_400_000,
+    )
+    assert res["matched_count"] == 40
+
+    acct_rows = {
+        r["transaction_id"]: r
+        for r in store.list_cleared_transactions(account_id=known_acct, limit=5000)
+        if r["transaction_id"].startswith("CLR-WALLET-TEST-")
+    }
+    assert len(acct_rows) == 40
+    new_1030_1040 = [r for r in acct_rows.values() if r["txn_type_code"] in {"1030", "1040"}]
+    new_1160 = [r for r in acct_rows.values() if r["txn_type_code"] == "1160"]
+    assert all(r["wallet_id"] is None for r in new_1160)
+    new_pop = [r for r in new_1030_1040 if r["wallet_id"] is not None]
+    assert 4 <= len(new_pop) <= 22  # some populated, most NULL
+    assert all(r["wallet_id"] == known_wallet for r in new_pop)
+
+    # Verify explicit pre-populated wallet_id via clearing_records is preserved 100% across re-init/backfill
+    custom_wid = "BEEF001122334455"
+    store.save_authorized_transactions(
+        [
+            {
+                "auth_id": "AUTH-W-CUSTOM",
+                "account_id": known_acct,
+                "card_number_hash": known_hash,
+                "txn_type_code": "1030",
+                "auth_date": "2026-12-03",
+                "auth_time": "14:00:00",
+                "txn_currency": "756",
+                "txn_amount": 19.90,
+                "posting_currency": "756",
+                "posting_amount": 19.90,
+                "debit_credit_code": "DEBT",
+                "mcc": "5411",
+                "authorization_code": "WACUST",
+                "merchant_id": "M-WALLET-1",
+                "merchant_name": "ALPEN MARKT",
+                "merchant_city": "ZURICH",
+                "merchant_country": "CHE",
+                "terminal_id": "TERM01",
+                "dcc_flag": False,
+                "status": "PENDING",
+                "created_ts_ms": 1_765_100_000_000,
+            }
+        ]
+    )
+    store.run_clearing_batch(
+        batch_id="BATCH-WALLET-02",
+        clearing_date="2026-12-03",
+        file_name="clearing_20261203.csv",
+        clearing_records=[
+            {
+                "transaction_id": "CLR-WALLET-CUSTOM-01",
+                "account_id": known_acct,
+                "authorization_code": "WACUST",
+                "posting_amount": 19.90,
+                "wallet_id": custom_wid,
+            }
+        ],
+        now_ms=1_765_100_100_000,
+    )
+    store.init_schema()
+    store.backfill_wallet_ids()
+    preserved = [
+        r
+        for r in store.list_cleared_transactions(account_id=known_acct, wallet_only=True, limit=5000)
+        if r["transaction_id"] == "CLR-WALLET-CUSTOM-01"
+    ]
+    assert len(preserved) == 1
+    assert preserved[0]["wallet_id"] == custom_wid
+    assert preserved[0]["posting_amount"] == pytest.approx(19.90)
+
+

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
+import re
 import zipfile
-from collections.abc import AsyncIterator, Iterator, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -56,6 +58,102 @@ CANONICAL_LOAD_ORDER: tuple[str, ...] = (
     "account_statements",
     "cleared_transactions",
 )
+
+WALLET_ELIGIBLE_TXN_TYPES: frozenset[str] = frozenset({"1030", "1040"})
+DEFAULT_WALLET_TOKEN_RATE: float = 0.40
+WALLET_ID_RE: re.Pattern[str] = re.compile(r"^[0-9A-F]{16}$")
+
+
+class WalletIdAssigner:
+    """Deterministic, collision-free 8-byte (16-hex) wallet_id assigner per card_number_hash."""
+
+    def __init__(
+        self,
+        *,
+        existing_pairs: Sequence[tuple[str | None, str | None]] = (),
+        token_rate: float = DEFAULT_WALLET_TOKEN_RATE,
+        seed: int = 2026,
+        candidate_fn: Callable[[str, int], str] | None = None,
+    ) -> None:
+        if not (0.0 <= token_rate <= 1.0):
+            raise ValueError(f"token_rate must be in [0.0, 1.0], got {token_rate!r}")
+        self.token_rate = float(token_rate)
+        self.seed = int(seed)
+        self._candidate_fn = candidate_fn
+        self.card_to_wallet: dict[str, str] = {}
+        self.used_wallets: set[str] = set()
+        for raw_hash, raw_wid in existing_pairs:
+            wid = str(raw_wid or "").strip().upper()
+            if not wid:
+                continue
+            self.used_wallets.add(wid)
+            chash = str(raw_hash or "").strip()
+            if chash and chash not in self.card_to_wallet:
+                self.card_to_wallet[chash] = wid
+
+    def _generate_candidate(self, card_hash: str, attempt: int) -> str:
+        if self._candidate_fn is not None:
+            return str(self._candidate_fn(card_hash, attempt)).strip().upper()
+        digest = hashlib.sha256(
+            f"wallet-id:{self.seed}:{card_hash}:{attempt}".encode()
+        ).digest()
+        return digest[:8].hex().upper()
+
+    def wallet_for_card(self, card_number_hash: str) -> str:
+        chash = str(card_number_hash or "").strip()
+        if not chash:
+            raise ValueError("card_number_hash must be non-empty")
+        existing = self.card_to_wallet.get(chash)
+        if existing is not None:
+            return existing
+        attempt = 0
+        while True:
+            cand = self._generate_candidate(chash, attempt)
+            attempt += 1
+            if (
+                WALLET_ID_RE.fullmatch(cand)
+                and cand != "0000000000000000"
+                and cand not in self.used_wallets
+            ):
+                self.card_to_wallet[chash] = cand
+                self.used_wallets.add(cand)
+                return cand
+            if attempt > 10_000:
+                raise RuntimeError(f"Unable to allocate unique 16-hex wallet_id for {chash!r}")
+
+    def should_tokenize(self, transaction_id: str) -> bool:
+        if self.token_rate <= 0.0:
+            return False
+        if self.token_rate >= 1.0:
+            return True
+        digest = hashlib.sha256(
+            f"wallet-elig:{self.seed}:{transaction_id}".encode()
+        ).digest()
+        u = int.from_bytes(digest[:8], "big") / float(1 << 64)
+        return u < self.token_rate
+
+    def assign_transaction(
+        self,
+        *,
+        transaction_id: str,
+        txn_type_code: str,
+        card_number_hash: str | None,
+        existing_wallet_id: str | None = None,
+    ) -> str | None:
+        cur = str(existing_wallet_id or "").strip().upper()
+        chash = str(card_number_hash or "").strip()
+        if cur:
+            self.used_wallets.add(cur)
+            if chash and chash not in self.card_to_wallet:
+                self.card_to_wallet[chash] = cur
+            return cur
+        if str(txn_type_code or "").strip() not in WALLET_ELIGIBLE_TXN_TYPES:
+            return None
+        if not chash:
+            return None
+        if not self.should_tokenize(str(transaction_id)):
+            return None
+        return self.wallet_for_card(chash)
 
 
 def convert_canonical_cell(col: str, raw: str) -> str | None:
@@ -301,6 +399,17 @@ class EventStore(Protocol):
     def upsert_account_states(self, states: Sequence[dict[str, Any]]) -> None: ...
     def list_account_states(self, limit: int = 500) -> list[dict[str, Any]]: ...
     def import_dataset_zip(self, source: str | Path) -> dict[str, int]: ...
+    def backfill_wallet_ids(
+        self, *, token_rate: float = DEFAULT_WALLET_TOKEN_RATE, seed: int = 2026
+    ) -> int: ...
+    def list_cleared_transactions(
+        self,
+        *,
+        account_id: str | None = None,
+        txn_type_code: str | None = None,
+        wallet_only: bool = False,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]: ...
     def fetch_canonical_accounts(self, limit: int = 500) -> list[dict[str, Any]]: ...
     def fetch_merchant_categories(self) -> dict[str, dict[str, str]]: ...
     def canonical_dataset_summary(self) -> dict[str, Any]: ...

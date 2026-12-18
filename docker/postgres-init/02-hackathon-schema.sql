@@ -183,6 +183,20 @@ CREATE TABLE IF NOT EXISTS cleared_transactions (
     terminal_id TEXT,
     dcc_flag BOOLEAN NOT NULL DEFAULT FALSE
 );
+ALTER TABLE cleared_transactions ADD COLUMN IF NOT EXISTS wallet_id TEXT;
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1
+        FROM pg_constraint
+        WHERE conname = 'chk_cleared_transactions_wallet_id_hex16'
+          AND conrelid = 'cleared_transactions'::regclass
+    ) THEN
+        ALTER TABLE cleared_transactions
+            ADD CONSTRAINT chk_cleared_transactions_wallet_id_hex16
+            CHECK (wallet_id IS NULL OR wallet_id ~ '^[0-9A-F]{16}$');
+    END IF;
+END $$;
 CREATE INDEX IF NOT EXISTS idx_cleared_txns_account_posting
     ON cleared_transactions (account_id, posting_date);
 CREATE INDEX IF NOT EXISTS idx_cleared_txns_account_txn_date
@@ -193,6 +207,8 @@ CREATE INDEX IF NOT EXISTS idx_cleared_txns_mcc
     ON cleared_transactions (mcc) WHERE mcc IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_cleared_txns_type
     ON cleared_transactions (txn_type_code);
+CREATE INDEX IF NOT EXISTS idx_cleared_txns_wallet_id
+    ON cleared_transactions (wallet_id) WHERE wallet_id IS NOT NULL;
 
 -- A8. Clearing Batches (daily clearing file audit log)
 CREATE TABLE IF NOT EXISTS clearing_batches (
