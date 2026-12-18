@@ -46,11 +46,14 @@ def test_render_dashboard_html_embeds_profiles_pca_weights_and_accounts(tmp_path
     assert "Swiss Card Intelligence" not in html
     assert "pcaCanvas" in html
     assert "pca_poles" in html
-    assert "alluvialBox" not in html
-    assert "alluvialModeToggle" not in html
+    assert "alluvialBox" in html
+    assert "alluvialModeToggle" in html
+    assert "kpiHiddenRisk" in html
+    assert "kpiSilentUpgrade" in html
     assert "kpiMismatch" not in html
-    assert "Contract vs Real Payment Behavior" not in html
+    assert "Contract vs Real Payment Behavior" in html
     assert 'id="fFp"' in html
+    assert 'id="fSilent"' in html
     assert "shiftStripBox" in html
     assert "exportCsvBtn" in html
     assert "feature_weights" in html
@@ -1650,21 +1653,56 @@ if (hero1.toLowerCase().includes("multi-structure") || hero1.toLowerCase().inclu
   throw new Error("Multi-structure breakdown leaked into Overview hero: " + hero1);
 }}
 const liCountNoRef = (hero1.match(/<li\\b/g) || []).length;
-if (liCountNoRef !== 3) throw new Error("Expected 3 key-fact bullets without Compare vs, got " + liCountNoRef);
-if (hero1.toLowerCase().includes("contract vs")) {{
-  throw new Error("Contract vs Behavior leaked into Overview hero: " + hero1);
+if (liCountNoRef !== 4) throw new Error("Expected 4 key-fact bullets without Compare vs, got " + liCountNoRef);
+if (!hero1.toLowerCase().includes("contract vs")) {{
+  throw new Error("Contract vs Behavior missing from Overview hero: " + hero1);
 }}
 
-// KPI Grid on Overview must be customer-only (no Multi-Structures breakdown, no Contract vs Behavior filter)
+// KPI Grid on Overview must be customer-only and split Contract vs Behavior into two separate clickable filters
 const kpiHtml = elements["kpiGrid"].innerHTML;
 if (kpiHtml.toLowerCase().includes("multi-structure") || kpiHtml.includes(" multi<")) {{
   throw new Error("Multi-structure breakdown leaked into Overview KPIs: " + kpiHtml);
 }}
-if (kpiHtml.toLowerCase().includes("contract vs")) {{
-  throw new Error("Contract vs Behavior filter leaked into Overview KPIs: " + kpiHtml);
+if (kpiHtml.includes("kpiMismatch")) {{
+  throw new Error("Legacy combined kpiMismatch still rendered in Overview KPIs: " + kpiHtml);
+}}
+if (!kpiHtml.includes('id="kpiHiddenRisk"') || !kpiHtml.includes('id="kpiSilentUpgrade"')) {{
+  throw new Error("Expected two separate Overview filters (#kpiHiddenRisk and #kpiSilentUpgrade): " + kpiHtml);
 }}
 if (!kpiHtml.toLowerCase().includes("churn")) {{
   throw new Error("Churn risk missing from Overview KPIs: " + kpiHtml);
+}}
+
+// Clicking #kpiHiddenRisk vs #kpiSilentUpgrade filters Customer Lookup independently with exact customer_alluvial parity
+explorerView = "customers";
+elements["kpiHiddenRisk"].onclick();
+const expectedHid = DATA.datasets[currentDs].customers.filter(c => c.hidden).length;
+if (lastFiltered.length !== expectedHid || !lastFiltered.every(c => c.hidden)) {{
+  throw new Error("Expected #kpiHiddenRisk to filter strictly hidden-risk customers");
+}}
+if (elements["fSilent"].checked || !elements["fHidden"].checked) {{
+  throw new Error("Expected #kpiHiddenRisk to set fHidden=true and fSilent=false");
+}}
+elements["kpiSilentUpgrade"].onclick();
+const expectedSil = DATA.datasets[currentDs].customers.filter(c => c.silent).length;
+if (lastFiltered.length !== expectedSil || !lastFiltered.every(c => c.silent)) {{
+  throw new Error("Expected #kpiSilentUpgrade to filter strictly silent-good upgrade customers");
+}}
+if (!elements["fSilent"].checked || elements["fHidden"].checked) {{
+  throw new Error("Expected #kpiSilentUpgrade to set fSilent=true and fHidden=false");
+}}
+clearFilters();
+if (elements["fSilent"].checked || elements["fHidden"].checked) {{
+  throw new Error("Expected clearFilters() to reset both fHidden and fSilent");
+}}
+
+// Alluvial on Overview renders both separate filter banners (#akHidden, #akSilent) with zero account-label mismatch
+const alluvHtml = elements["alluvialBox"].innerHTML + elements["alluvialKpis"].innerHTML;
+if (!alluvHtml.includes('id="akHidden"') || !alluvHtml.includes('id="akSilent"')) {{
+  throw new Error("Expected separate #akHidden and #akSilent filter cards in alluvialKpis");
+}}
+if (alluvHtml.includes(" accts") || alluvHtml.includes("these accounts")) {{
+  throw new Error("Contract vs Behavior has customer/account label mismatch: " + alluvHtml);
 }}
 
 // Segment cards on Overview + Segment Profiles + Comparison Table must show 3 tiers (Classic, Gold, Platinum) without Silver
@@ -1700,12 +1738,12 @@ if (!heroRules.includes("Rule-Based")) {{
   throw new Error("Expected heroTakeaway segment bullet to reflect Rule-Based mode: " + heroRules);
 }}
 
-// 3. Enabling Compare vs reference dataset adds the 4th conditional comparison bullet
+// 3. Enabling Compare vs reference dataset adds the 5th conditional comparison bullet
 refDs = "Recession 6M";
 renderHeroAndKPIs(DATA.datasets[currentDs]);
 const heroCmp = elements["heroTakeaway"].innerHTML;
 const liCountWithRef = (heroCmp.match(/<li\\b/g) || []).length;
-if (liCountWithRef !== 4) throw new Error("Expected 4 key-fact bullets with Compare vs active, got " + liCountWithRef);
+if (liCountWithRef !== 5) throw new Error("Expected 5 key-fact bullets with Compare vs active, got " + liCountWithRef);
 if (!heroCmp.includes("Recession 6M")) throw new Error("Expected refDs name in comparison bullet");
 """
         harness_p = tmp_path / "issues_23_25_dom.js"

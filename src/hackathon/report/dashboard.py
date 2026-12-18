@@ -1808,6 +1808,8 @@ def _build_customer_structures(
 
         cs_tok = cust_summary_by_cid.get(cid, {})
         c_tok_flag = bool(cs_tok.get("token_used", False))
+        c_hidden_flag = bool(cs_tok.get("hidden_risk", is_hidden))
+        c_silent_flag = bool(cs_tok.get("silent_good", False))
         customers_list.append({
             "cid": cid,
             "name": ci["name"],
@@ -1852,7 +1854,8 @@ def _build_customer_structures(
             "tr_c": lead["tr_c"],
             "fp_codes": sorted(fp_codes_set),
             "watch": is_watch,
-            "hidden": is_hidden,
+            "hidden": c_hidden_flag,
+            "silent": c_silent_flag,
             "out": is_out,
             "all_closed": all_closed_flag,
             "has_closed": any(s["is_closed"] for s in structures),
@@ -3532,7 +3535,7 @@ main { max-width: 1360px; margin: 0 auto; padding: 20px 24px 64px; }
 .seg-campaign-title { font-size: 12.5px; font-weight: 800; color: var(--text); line-height: 1.35; }
 
 .kpi-grid {
-  display: grid; grid-template-columns: repeat(auto-fit, minmax(225px, 1fr));
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(205px, 1fr));
   gap: 14px; margin-bottom: 20px;
 }
 .kpi {
@@ -3633,6 +3636,17 @@ main { max-width: 1360px; margin: 0 auto; padding: 20px 24px 64px; }
 .strip-bar { display: flex; height: 20px; border-radius: 6px; overflow: hidden; background: var(--stat-bg); }
 .strip-seg { height: 100%; transition: width .25s; }
 .strip-jsd { text-align: right; font-size: 11.5px; color: var(--muted); white-space: nowrap; }
+
+.alluvial-kpis { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 12px; }
+.akpi {
+  flex: 1; min-width: 240px; background: var(--stat-bg); border: 1px solid var(--border);
+  border-radius: 10px; padding: 12px 14px; font-size: 12.5px; cursor: pointer;
+}
+.akpi:hover { border-color: var(--accent); }
+.akpi strong { display: block; font-size: 15.5px; margin-top: 3px; font-variant-numeric: tabular-nums; }
+.alluvial-svg { width: 100%; max-width: 680px; height: auto; display: block; margin: 0 auto; }
+.alluvial-ribbon { cursor: pointer; transition: opacity .15s; }
+.alluvial-ribbon:hover { opacity: 0.95 !important; }
 
 .preset-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
 .preset-btn {
@@ -4339,6 +4353,21 @@ __LIVE_CSS__
       <div id="shiftStripBox"></div>
       <div class="legend" id="stripLegend"></div>
     </section>
+
+    <section class="card" id="overviewContractBehaviorCard">
+      <div class="card-head">
+        <div>
+          <h2>Contract vs Real Payment Behavior</h2>
+          <div class="hint">A customer's contract (Full Pay vs Minimum Pay) often differs from how they actually pay — click either filter or any flow ribbon to inspect those customers</div>
+        </div>
+        <div class="toggle-group" id="alluvialModeToggle">
+          <button class="tbtn active" data-mode="count" type="button">By Customers</button>
+          <button class="tbtn" data-mode="spend" type="button">By Monthly Spend</button>
+        </div>
+      </div>
+      <div class="alluvial-kpis" id="alluvialKpis"></div>
+      <div id="alluvialBox"></div>
+    </section>
   </div>
 
   <!-- ==================== TAB 1B: AI CUSTOMER SEGMENT PROFILES & COMPARISON ==================== -->
@@ -4586,6 +4615,7 @@ __LIVE_CSS__
         <input type="checkbox" id="fOut" style="display:none" />
         <input type="checkbox" id="fWatch" style="display:none" />
         <input type="checkbox" id="fHidden" style="display:none" />
+        <input type="checkbox" id="fSilent" style="display:none" />
         <input type="checkbox" id="fMulti" style="display:none" />
       </div>
       <div class="active-chips" id="activeChips"></div>
@@ -4750,6 +4780,7 @@ let stripAxis = "customer_segment";
 let pcaAxis = "seg6";
 let pcaHighlight = null;
 let selectedAccountId = null;
+let alluvialMode = "count";
 let hmMode = "count";
 let profileAxis = "customer_segment";
 let explorerView = "customers";
@@ -5096,6 +5127,7 @@ const esc = s => String(s).replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>'
 const isWatch = a => a.tr === "EMERGING_STRESS" || a.tr === "SILENT_ATTRITION" || a.pay === "DELINQUENT_DISTRESSED";
 const STRESS_PAY = new Set(["CHRONIC_REVOLVER", "CASH_GAMBLING_STRESS", "DELINQUENT_DISTRESSED"]);
 const isHiddenRisk = a => a.fp === "FULL" && STRESS_PAY.has(a.pay);
+const isSilentGood = a => a.fp === "MINP" && a.pay === "TRANSACTOR";
 const niceFeat = f => String(f).replace(/_/g, " ").replace(/\bmcc\b/g, "MCC").replace(/\bfx\b/g, "FX").replace(/\bdcc\b/g, "DCC").replace(/\btxn\b/g, "").replace(/\s+/g, " ").trim();
 
 function shiftWord(jsd) {
@@ -5255,6 +5287,12 @@ function applyFilter(patch, {jumpToCustomers = true} = {}) {
   if ("out" in patch) document.getElementById("fOut").checked = !!patch.out;
   if ("watch" in patch) document.getElementById("fWatch").checked = !!patch.watch;
   if ("hidden" in patch) document.getElementById("fHidden").checked = !!patch.hidden;
+  const fsEl = document.getElementById("fSilent");
+  if ("silent" in patch) {
+    if (fsEl) fsEl.checked = !!patch.silent;
+  } else if ("hidden" in patch && Object.keys(patch).length > 1) {
+    if (fsEl) fsEl.checked = false;
+  }
   if ("multi" in patch) document.getElementById("fMulti").checked = !!patch.multi;
   if ("q" in patch) document.getElementById("searchInput").value = patch.q || "";
   if ("idQ" in patch) document.getElementById("fSearchId").value = patch.idQ || "";
@@ -5286,7 +5324,7 @@ function clearFilters() {
   const gInp = document.getElementById("globalCustomerSearchInput");
   if (gInp) gInp.value = "";
   closeGlobalSearchDropdown();
-  applyFilter({seg6:"", ruleSeg:"", pay:"", sp:"", tr:"", fp:"", tokenFlag:"", cardProd:"", riskType:"", st:"", ast:"", out:false, watch:false, hidden:false, multi:false, q:"", idQ:"", firstQ:"", lastQ:""}, {jumpToCustomers:false});
+  applyFilter({seg6:"", ruleSeg:"", pay:"", sp:"", tr:"", fp:"", tokenFlag:"", cardProd:"", riskType:"", st:"", ast:"", out:false, watch:false, hidden:false, silent:false, multi:false, q:"", idQ:"", firstQ:"", lastQ:""}, {jumpToCustomers:false});
   if (activeTab === "technical") renderPCA();
 }
 
@@ -5308,14 +5346,16 @@ function syncPresetButtons() {
   const fo = document.getElementById("fOut").checked;
   const fw = document.getElementById("fWatch").checked;
   const fh = document.getElementById("fHidden").checked;
+  const fsilEl = document.getElementById("fSilent");
+  const fsil = fsilEl ? fsilEl.checked : false;
   const fm = document.getElementById("fMulti").checked;
   let active = "";
-  if (!f6 && !fr && !fp && !fs && !ft && !fc && !ftok && !fcp && !frt && !fst && !fast && !fo && !fw && !fh && !fm) active = "all";
-  else if (!frt && fm && !f6 && !fr && !fp && !fs && !ft && !fc && !ftok && !fcp && !fst && !fast && !fo && !fw && !fh) active = "multi";
-  else if (!frt && fw && !f6 && !fr && !fp && !fs && !ft && !fc && !ftok && !fcp && !fst && !fast && !fo && !fh && !fm) active = "watch";
-  else if (!frt && fh && !f6 && !fr && !fp && !fs && !ft && !fc && !ftok && !fcp && !fst && !fast && !fo && !fw && !fm) active = "hidden";
-  else if (!frt && fc === "MINP" && fp === "TRANSACTOR" && !f6 && !fr && !fs && !ft && !ftok && !fcp && !fst && !fast && !fo && !fw && !fh && !fm) active = "upgrade";
-  else if (!frt && fo && !f6 && !fr && !fp && !fs && !ft && !fc && !ftok && !fcp && !fst && !fast && !fw && !fh && !fm) active = "outlier";
+  if (!f6 && !fr && !fp && !fs && !ft && !fc && !ftok && !fcp && !frt && !fst && !fast && !fo && !fw && !fh && !fsil && !fm) active = "all";
+  else if (!frt && fm && !f6 && !fr && !fp && !fs && !ft && !fc && !ftok && !fcp && !fst && !fast && !fo && !fw && !fh && !fsil) active = "multi";
+  else if (!frt && fw && !f6 && !fr && !fp && !fs && !ft && !fc && !ftok && !fcp && !fst && !fast && !fo && !fh && !fsil && !fm) active = "watch";
+  else if (!frt && fh && !fsil && !f6 && !fr && !fp && !fs && !ft && !fc && !ftok && !fcp && !fst && !fast && !fo && !fw && !fm) active = "hidden";
+  else if (!frt && ((fsil && !fc && !fp) || (!fsil && fc === "MINP" && fp === "TRANSACTOR")) && !f6 && !fr && !fs && !ft && !ftok && !fcp && !fst && !fast && !fo && !fw && !fh && !fm) active = "upgrade";
+  else if (!frt && fo && !f6 && !fr && !fp && !fs && !ft && !fc && !ftok && !fcp && !fst && !fast && !fw && !fh && !fsil && !fm) active = "outlier";
   document.querySelectorAll("#presetRow .preset-btn").forEach(b => b.classList.toggle("active", b.dataset.preset === active));
 }
 
@@ -5394,12 +5434,12 @@ function initControls() {
   document.querySelectorAll("#presetRow .preset-btn").forEach(btn => {
     btn.onclick = () => {
       const p = btn.dataset.preset;
-      if (p === "all") applyFilter({seg6:"", ruleSeg:"", pay:"", sp:"", tr:"", fp:"", tokenFlag:"", st:"", out:false, watch:false, hidden:false, multi:false, q:"", idQ:"", firstQ:"", lastQ:""}, {jumpToCustomers:false});
-      else if (p === "multi") applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", st:"", out:false, watch:false, hidden:false, multi:true}, {jumpToCustomers:false});
-      else if (p === "watch") applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", st:"", out:false, watch:true, hidden:false, multi:false}, {jumpToCustomers:false});
-      else if (p === "hidden") applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", st:"", out:false, watch:false, hidden:true, multi:false}, {jumpToCustomers:false});
-      else if (p === "upgrade") applyFilter({seg6:"", pay:"TRANSACTOR", sp:"", tr:"", fp:"MINP", st:"", out:false, watch:false, hidden:false, multi:false}, {jumpToCustomers:false});
-      else if (p === "outlier") applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", st:"", out:true, watch:false, hidden:false, multi:false}, {jumpToCustomers:false});
+      if (p === "all") applyFilter({seg6:"", ruleSeg:"", pay:"", sp:"", tr:"", fp:"", tokenFlag:"", cardProd:"", riskType:"", st:"", ast:"", out:false, watch:false, hidden:false, silent:false, multi:false, q:"", idQ:"", firstQ:"", lastQ:""}, {jumpToCustomers:false});
+      else if (p === "multi") applyFilter({seg6:"", ruleSeg:"", pay:"", sp:"", tr:"", fp:"", tokenFlag:"", cardProd:"", riskType:"", st:"", out:false, watch:false, hidden:false, silent:false, multi:true}, {jumpToCustomers:false});
+      else if (p === "watch") applyFilter({seg6:"", ruleSeg:"", pay:"", sp:"", tr:"", fp:"", tokenFlag:"", cardProd:"", riskType:"", st:"", out:false, watch:true, hidden:false, silent:false, multi:false}, {jumpToCustomers:false});
+      else if (p === "hidden") applyFilter({seg6:"", ruleSeg:"", pay:"", sp:"", tr:"", fp:"", tokenFlag:"", cardProd:"", riskType:"", st:"", out:false, watch:false, hidden:true, silent:false, multi:false}, {jumpToCustomers:false});
+      else if (p === "upgrade") applyFilter({seg6:"", ruleSeg:"", pay:"", sp:"", tr:"", fp:"", tokenFlag:"", cardProd:"", riskType:"", st:"", out:false, watch:false, hidden:false, silent:true, multi:false}, {jumpToCustomers:false});
+      else if (p === "outlier") applyFilter({seg6:"", ruleSeg:"", pay:"", sp:"", tr:"", fp:"", tokenFlag:"", cardProd:"", riskType:"", st:"", out:true, watch:false, hidden:false, silent:false, multi:false}, {jumpToCustomers:false});
     };
   });
 
@@ -5445,6 +5485,7 @@ function initControls() {
   };
   bindToggle("stripAxisToggle", b => { stripAxis = b.dataset.axis; renderShiftStrip(); });
   bindToggle("pcaColorToggle", b => { pcaAxis = b.dataset.axis; pcaHighlight = null; renderPCA(); });
+  bindToggle("alluvialModeToggle", b => { alluvialMode = b.dataset.mode; renderAlluvial(DATA.datasets[currentDs]); });
   bindToggle("hmModeToggle", b => { hmMode = b.dataset.mode; renderHeatmap(DATA.datasets[currentDs]); });
   bindToggle("profileAxisToggle", b => { profileAxis = b.dataset.axis; renderProfiles(); });
   bindToggle("explorerViewToggle", b => { setExplorerView(b.dataset.view); });
@@ -5560,6 +5601,14 @@ function renderHeroAndKPIs(ds) {
   const churnCustPct = (p.churn_risk_pct ?? ((churnCustCnt / totCust) * 100)).toFixed(1);
   const churnDef = p.churn_risk_definition || "Sustained spend/frequency drop or >90 days inactive";
 
+  const custAlluv = ds.customer_alluvial || {};
+  const hiddenCustCnt = Number(custAlluv.hidden_risk_customers ?? p.hidden_risk_customers ?? p.hidden_risk_count ?? 0);
+  const hiddenCustPct = ((hiddenCustCnt / totCust) * 100).toFixed(1);
+  const hiddenCustLim = Number(custAlluv.hidden_risk_limit ?? p.hidden_risk_customer_limit ?? p.hidden_risk_limit ?? 0);
+  const silentCustCnt = Number(custAlluv.silent_good_customers ?? p.silent_good_customers ?? p.silent_good_count ?? 0);
+  const silentCustPct = ((silentCustCnt / totCust) * 100).toFixed(1);
+  const silentCustSp = Number(custAlluv.silent_good_spend ?? p.silent_good_customer_spend ?? p.silent_good_spend ?? 0);
+
   // Segment summary bullet synced with #overviewSegModeToggle (AI Clustering 6 vs Rule-Based 6)
   const segOrder = isRuleMode ? (DATA.ruleSegments || []) : (DATA.axes.customer_segment || []);
   const segDetails = isRuleMode ? (ds.rule_segment_details || {}) : (ds.segment_details || {});
@@ -5608,11 +5657,12 @@ function renderHeroAndKPIs(ds) {
       <li><strong>Customers, Spend &amp; Revenue (${esc(periodLbl)}):</strong> <strong>${totCust.toLocaleString()} distinct customers</strong> generating <strong>${fmtChf(p.total_spend)}/mo</strong> spend and <strong>${fmtChf(totRev)}</strong> segment revenue (<strong>${fmtChfPrecise(revPerCust)}/customer</strong>; total revenue ÷ distinct customers in ${esc(currLbl)}).</li>
       <li><strong>Segment Mix (${esc(modeTag)}):</strong> Largest customer segment is <strong>${esc(topSegTxt)}</strong>${segWatchExtras}.</li>
       <li><strong>Payment Health &amp; Churn Risk (${esc(periodLbl)}):</strong> <strong>${fullCustPct}%</strong> of customers (${fullCustCnt.toLocaleString()}) pay in full, while <strong>${churnCustPct}%</strong> (<strong>${churnCustCnt.toLocaleString()} customers</strong>) are at risk of churn (<em>${esc(churnDef)}</em>).</li>
+      <li><strong>Contract vs. Behavior (${esc(currLbl)}):</strong> <strong>${hiddenCustCnt.toLocaleString()} Full-Pay customers</strong> show payment stress (<strong>${fmtChf(hiddenCustLim)}</strong> credit limit), while <strong>${silentCustCnt.toLocaleString()} Min-Pay customers</strong> consistently pay in full (<strong>${fmtChf(silentCustSp)}/mo</strong> upsell base).</li>
       ${compareLiHtml}
     </ul>
     <div class="hero-sub">${esc(ds.description || "")}</div>`;
 
-  let revDelta = "", fullDelta = "", churnDelta = "";
+  let revDelta = "", fullDelta = "", churnDelta = "", hiddenDelta = "", silentDelta = "";
   if (ref) {
     const rp = ref.portfolio;
     const rCust = Math.max(1, rp.segmented_customers || rp.total_customers || dsTotalAccounts(ref));
@@ -5625,6 +5675,13 @@ function renderHeroAndKPIs(ds) {
     const rChurnPct = Number(rp.churn_risk_pct ?? (((rp.churn_risk_customers ?? 0) / rCust) * 100));
     const dChurn = Number(churnCustPct) - rChurnPct;
     churnDelta = `<span class="delta-pill" style="background:${dChurn > 2 ? "#ef444422" : "#10b98122"};color:${dChurn > 2 ? "var(--danger)" : "var(--ok)"}">${dChurn >= 0 ? "+" : ""}${dChurn.toFixed(1)}pp</span>`;
+    const rAlluv = ref.customer_alluvial || {};
+    const rHidPct = ((Number(rAlluv.hidden_risk_customers ?? rp.hidden_risk_customers ?? rp.hidden_risk_count ?? 0)) / rCust) * 100;
+    const dHid = Number(hiddenCustPct) - rHidPct;
+    hiddenDelta = `<span class="delta-pill" style="background:${dHid > 1 ? "#ef444422" : "#10b98122"};color:${dHid > 1 ? "var(--danger)" : "var(--ok)"}">${dHid >= 0 ? "+" : ""}${dHid.toFixed(1)}pp</span>`;
+    const rSilPct = ((Number(rAlluv.silent_good_customers ?? rp.silent_good_customers ?? rp.silent_good_count ?? 0)) / rCust) * 100;
+    const dSil = Number(silentCustPct) - rSilPct;
+    silentDelta = `<span class="delta-pill" style="background:${dSil < -1 ? "#f59e0b22" : "#10b98122"};color:${dSil < -1 ? "var(--warn)" : "var(--ok)"}">${dSil >= 0 ? "+" : ""}${dSil.toFixed(1)}pp</span>`;
   }
 
   document.getElementById("kpiGrid").innerHTML = `
@@ -5642,11 +5699,23 @@ function renderHeroAndKPIs(ds) {
       <div class="label">Customers at Risk of Churn (${esc(periodLbl)})</div>
       <div class="val">${churnCustPct}% ${churnDelta}</div>
       <div class="sub">${churnCustCnt.toLocaleString()} customers · ${esc(churnDef)}</div>
+    </div>
+    <div class="kpi warn clickable" id="kpiHiddenRisk" role="button" tabindex="0" title="Full-Pay contract customers exhibiting revolving, cash/gambling, or delinquency stress">
+      <div class="label">Contract vs Behavior · Hidden Risk</div>
+      <div class="val">${hiddenCustCnt.toLocaleString()} <span class="delta-pill" style="background:rgba(245,158,11,.15);color:var(--warn)">${hiddenCustPct}%</span> ${hiddenDelta}</div>
+      <div class="sub">Full-Pay contract, stressed behavior · ${fmtChf(hiddenCustLim)} limit · Click to filter</div>
+    </div>
+    <div class="kpi ok clickable" id="kpiSilentUpgrade" role="button" tabindex="0" title="Min-Pay contract customers consistently paying 100% of statement balance in full">
+      <div class="label">Contract vs Behavior · Upgrade Pool</div>
+      <div class="val">${silentCustCnt.toLocaleString()} <span class="delta-pill" style="background:rgba(16,185,129,.15);color:var(--ok)">${silentCustPct}%</span> ${silentDelta}</div>
+      <div class="sub">Min-Pay contract, pays 100% full · ${fmtChf(silentCustSp)}/mo spend · Click to filter</div>
     </div>`;
 
-  document.getElementById("kpiCustomers").onclick = () => applyFilter({seg6:"", pay:"", sp:"", tr:"", fp:"", out:false, watch:false, hidden:false, multi:false, view:"customers"});
-  document.getElementById("kpiHealthy").onclick = () => applyFilter({seg6:"", pay:"TRANSACTOR", sp:"", tr:"", fp:"", out:false, watch:false, hidden:false, multi:false, view:"customers"});
-  document.getElementById("kpiWatch").onclick = () => applyFilter({seg6:"", pay:"", sp:"", tr:"SILENT_ATTRITION", fp:"", out:false, watch:false, hidden:false, multi:false, view:"customers"});
+  document.getElementById("kpiCustomers").onclick = () => applyFilter({seg6:"", ruleSeg:"", pay:"", sp:"", tr:"", fp:"", tokenFlag:"", cardProd:"", riskType:"", out:false, watch:false, hidden:false, silent:false, multi:false, view:"customers"});
+  document.getElementById("kpiHealthy").onclick = () => applyFilter({seg6:"", ruleSeg:"", pay:"TRANSACTOR", sp:"", tr:"", fp:"", tokenFlag:"", cardProd:"", riskType:"", out:false, watch:false, hidden:false, silent:false, multi:false, view:"customers"});
+  document.getElementById("kpiWatch").onclick = () => applyFilter({seg6:"", ruleSeg:"", pay:"", sp:"", tr:"SILENT_ATTRITION", fp:"", tokenFlag:"", cardProd:"", riskType:"", out:false, watch:false, hidden:false, silent:false, multi:false, view:"customers"});
+  document.getElementById("kpiHiddenRisk").onclick = () => applyFilter({seg6:"", ruleSeg:"", pay:"", sp:"", tr:"", fp:"", tokenFlag:"", cardProd:"", riskType:"", out:false, watch:false, hidden:true, silent:false, multi:false, view:"customers"});
+  document.getElementById("kpiSilentUpgrade").onclick = () => applyFilter({seg6:"", ruleSeg:"", pay:"", sp:"", tr:"", fp:"", tokenFlag:"", cardProd:"", riskType:"", out:false, watch:false, hidden:false, silent:true, multi:false, view:"customers"});
 
   // Technical tab trust strip
   const d = ds.diagnostics, q = ds.cluster_quality;
@@ -6885,6 +6954,116 @@ function renderShiftStrip() {
   ).join("");
 }
 
+function renderAlluvial(ds) {
+  const kpiEl = document.getElementById("alluvialKpis");
+  const boxEl = document.getElementById("alluvialBox");
+  if (!kpiEl || !boxEl) return;
+  const contracts = ["FULL", "MINP"];
+  const pays = DATA.axes.payment_class || [];
+  const pInfo = ds.portfolio || {};
+  const srcAlluv = ds.customer_alluvial || ds.alluvial || { counts: {}, spend: {} };
+  const flows = (alluvialMode === "spend" ? srcAlluv.spend : srcAlluv.counts) || {};
+  const flowCounts = srcAlluv.counts || {};
+  const totalW = Object.values(flows).reduce((s, v) => s + v, 0);
+  const hidCnt = Number(srcAlluv.hidden_risk_customers ?? pInfo.hidden_risk_customers ?? pInfo.hidden_risk_count ?? 0);
+  const hidLim = Number(srcAlluv.hidden_risk_limit ?? pInfo.hidden_risk_customer_limit ?? pInfo.hidden_risk_limit ?? 0);
+  const silCnt = Number(srcAlluv.silent_good_customers ?? pInfo.silent_good_customers ?? pInfo.silent_good_count ?? 0);
+  const silSp = Number(srcAlluv.silent_good_spend ?? pInfo.silent_good_customer_spend ?? pInfo.silent_good_spend ?? 0);
+
+  kpiEl.innerHTML = `
+    <div class="akpi" id="akHidden" style="border-left:4px solid var(--danger)" role="button" tabindex="0">
+      <span style="color:var(--danger);font-weight:700">Hidden Risk · On Full-Pay Contract, But Struggling</span>
+      <strong>${hidCnt.toLocaleString()} ${hidCnt===1?"customer":"customers"} · ${fmtChf(hidLim)} credit limit</strong>
+      <span style="color:var(--muted);font-size:11.5px">Click to filter these customers in Customer Lookup</span>
+    </div>
+    <div class="akpi" id="akSilent" style="border-left:4px solid var(--ok)" role="button" tabindex="0">
+      <span style="color:var(--ok);font-weight:700">Upgrade Opportunity · On Min-Pay Contract, Always Pays Full</span>
+      <strong>${silCnt.toLocaleString()} ${silCnt===1?"customer":"customers"} · ${fmtChf(silSp)}/mo spend</strong>
+      <span style="color:var(--muted);font-size:11.5px">Click to filter these customers in Customer Lookup</span>
+    </div>`;
+  document.getElementById("akHidden").onclick = () => applyFilter({seg6:"", ruleSeg:"", fp:"", pay:"", sp:"", tr:"", tokenFlag:"", cardProd:"", riskType:"", out:false, watch:false, hidden:true, silent:false, multi:false, view:"customers"});
+  document.getElementById("akSilent").onclick = () => applyFilter({seg6:"", ruleSeg:"", fp:"", pay:"", sp:"", tr:"", tokenFlag:"", cardProd:"", riskType:"", out:false, watch:false, hidden:false, silent:true, multi:false, view:"customers"});
+
+  const W = 640, H = 290, leftX = 128, rightX = 365, barW = 14, padY = 16, gap = 10;
+  const leftTot = {}, rightTot = {}, leftCnt = {}, rightCnt = {};
+  contracts.forEach(c => { leftTot[c] = 0; leftCnt[c] = 0; });
+  pays.forEach(p => { rightTot[p] = 0; rightCnt[p] = 0; });
+  Object.entries(flows).forEach(([k, v]) => {
+    const [c, p] = k.split("|");
+    if (leftTot[c] !== undefined) { leftTot[c] += v; leftCnt[c] += (flowCounts[k] || 0); }
+    if (rightTot[p] !== undefined) { rightTot[p] += v; rightCnt[p] += (flowCounts[k] || 0); }
+  });
+
+  const usableH = H - 2 * padY;
+  const layNodes = (keys, totMap) => {
+    const active = keys.filter(k => totMap[k] > 0);
+    const minH = 12;
+    const rawH = active.map(k => Math.max(minH, (totMap[k] / Math.max(1, totalW)) * (usableH - gap * Math.max(0, active.length - 1))));
+    const sumH = rawH.reduce((s, v) => s + v, 0) + gap * Math.max(0, active.length - 1);
+    const compress = sumH > usableH ? usableH / sumH : 1;
+    let y = padY;
+    const pos = {};
+    active.forEach((k, i) => {
+      const h = rawH[i] * compress;
+      pos[k] = { y, h, cur: y };
+      y += h + gap * compress;
+    });
+    return { pos };
+  };
+  const L = layNodes(contracts, leftTot);
+  const R = layNodes(pays, rightTot);
+
+  let svg = `<svg class="alluvial-svg" viewBox="0 0 ${W} ${H}">`;
+  contracts.forEach(c => {
+    pays.forEach(p => {
+      const v = flows[c + "|" + p] || 0;
+      if (!v || !L.pos[c] || !R.pos[p]) return;
+      const lh = Math.max(2, (v / Math.max(1, leftTot[c])) * L.pos[c].h);
+      const rh = Math.max(2, (v / Math.max(1, rightTot[p])) * R.pos[p].h);
+      const y1 = L.pos[c].cur, y2 = R.pos[p].cur;
+      L.pos[c].cur += lh; R.pos[p].cur += rh;
+      const x1 = leftX + barW, x2 = rightX, mx = (x1 + x2) / 2;
+      let fill = "#64748b", op = 0.22;
+      if (c === "FULL" && STRESS_PAY.has(p)) { fill = colOf(p); op = 0.80; }
+      else if (c === "MINP" && p === "TRANSACTOR") { fill = colOf("TRANSACTOR"); op = 0.72; }
+      const d = `M${x1},${y1} C${mx},${y1} ${mx},${y2} ${x2},${y2} L${x2},${y2+rh} C${mx},${y2+rh} ${mx},${y1+lh} ${x1},${y1+lh} Z`;
+      const cntVal = flowCounts[c+"|"+p] || 0;
+      const valTxt = alluvialMode === "spend" ? fmtChf(v) + "/mo" : `${cntVal} ${cntVal===1?"customer":"customers"}`;
+      svg += `<path class="alluvial-ribbon" data-fp="${esc(c)}" data-pay="${esc(p)}" d="${d}" fill="${fill}" opacity="${op}">
+        <title>${esc(c)} contract → ${esc(lbl(p))}: ${esc(valTxt)} (click to inspect customers)</title></path>`;
+    });
+  });
+
+  const textCol = "var(--text)";
+  contracts.forEach(c => {
+    const n = L.pos[c]; if (!n) return;
+    const cLbl = c === "FULL" ? "Full-Pay" : "Min-Pay";
+    svg += `<rect x="${leftX}" y="${n.y}" width="${barW}" height="${n.h}" rx="3" fill="${c==='FULL'?'#38bdf8':'#f59e0b'}"/>`;
+    svg += `<text x="${leftX-8}" y="${n.y+n.h/2}" text-anchor="end" dominant-baseline="middle" fill="${textCol}" font-size="12" font-weight="700">${cLbl} (${leftCnt[c]})</text>`;
+  });
+
+  const rLabels = pays.filter(p => R.pos[p]).map(p => ({ p, y: R.pos[p].y + R.pos[p].h/2, oy: R.pos[p].y + R.pos[p].h/2 }));
+  for (let i = 1; i < rLabels.length; i++) {
+    if (rLabels[i].y - rLabels[i-1].y < 22) rLabels[i].y = rLabels[i-1].y + 22;
+  }
+  const over = rLabels.length ? (rLabels[rLabels.length-1].y - (H - 12)) : 0;
+  if (over > 0) rLabels.forEach(r => { r.y = Math.max(12, r.y - over); });
+
+  rLabels.forEach(({p, y, oy}) => {
+    const n = R.pos[p];
+    svg += `<rect x="${rightX}" y="${n.y}" width="${barW}" height="${n.h}" rx="3" fill="${colOf(p)}"/>`;
+    if (Math.abs(y - oy) > 2) {
+      svg += `<line x1="${rightX+barW+2}" y1="${oy}" x2="${rightX+barW+9}" y2="${y}" stroke="${colOf(p)}" stroke-width="1" opacity="0.7"/>`;
+    }
+    svg += `<text x="${rightX+barW+11}" y="${y}" text-anchor="start" dominant-baseline="middle" fill="${textCol}" font-size="12" font-weight="600">${esc(lbl(p))} (${rightCnt[p]})</text>`;
+  });
+  svg += "</svg>";
+  boxEl.innerHTML = svg;
+  document.querySelectorAll(".alluvial-ribbon").forEach(el => {
+    el.onclick = () => applyFilter({seg6:"", ruleSeg:"", fp: el.dataset.fp, pay: el.dataset.pay, sp:"", tr:"", tokenFlag:"", cardProd:"", riskType:"", out:false, watch:false, hidden:false, silent:false, multi:false, view:"customers"});
+  });
+}
+
 function renderProfiles() {
   const ds = DATA.datasets[currentDs];
   const ref = (refDs && refDs !== currentDs) ? DATA.datasets[refDs] : null;
@@ -7711,6 +7890,8 @@ function renderExplorer() {
   const fo = document.getElementById("fOut").checked;
   const fw = document.getElementById("fWatch").checked;
   const fh = document.getElementById("fHidden").checked;
+  const fsilEl = document.getElementById("fSilent");
+  const fsil = fsilEl ? fsilEl.checked : false;
   const fm = document.getElementById("fMulti").checked;
   const isCustView = explorerView === "customers" && Array.isArray(ds.customers) && ds.customers.length > 0;
 
@@ -7755,9 +7936,10 @@ function renderExplorer() {
       const matchOut = !fo || c.out;
       const matchWatch = !fw || c.watch;
       const matchHidden = !fh || c.hidden;
+      const matchSilent = !fsil || c.silent;
       const matchMulti = !fm || c.multi_struct;
       const matchQ = matchCustomerSearch(c, searchOpts);
-      return matchSeg6 && matchRuleSeg && matchPay && matchSp && matchTr && matchFp && matchTok && matchProd && matchRt && matchSt && matchAst && matchOut && matchWatch && matchHidden && matchMulti && matchQ;
+      return matchSeg6 && matchRuleSeg && matchPay && matchSp && matchTr && matchFp && matchTok && matchProd && matchRt && matchSt && matchAst && matchOut && matchWatch && matchHidden && matchSilent && matchMulti && matchQ;
     });
   } else {
     filtered = ds.accounts.filter(a =>
@@ -7775,6 +7957,7 @@ function renderExplorer() {
       (!fo || a.out) &&
       (!fw || isWatch(a)) &&
       (!fh || isHiddenRisk(a)) &&
+      (!fsil || isSilentGood(a)) &&
       (!fm || a.multi_struct) &&
       matchAccountSearch(a, searchOpts)
     );
@@ -7845,6 +8028,7 @@ function renderExplorer() {
   if (fo) chips.push(["Unusual activity", {out:false}]);
   if (fw) chips.push(["Needs attention", {watch:false}]);
   if (fh) chips.push(["Full-Pay struggling", {hidden:false}]);
+  if (fsil) chips.push(["Min-Pay paying full", {silent:false}]);
   if (qRaw) chips.push([`Search: "${qRaw}"`, {q:""}]);
   if (idRaw) chips.push([`ID: "${idRaw}"`, {idQ:""}]);
   if (firstRaw) chips.push([`First Name: "${firstRaw}"`, {firstQ:""}]);
@@ -8398,6 +8582,7 @@ function renderAll() {
   renderRuleSegmentsTab(ds);
   renderAxes(ds);
   renderShiftStrip();
+  renderAlluvial(ds);
   renderProfiles();
   renderCustomerDetail();
   renderExplorer();
