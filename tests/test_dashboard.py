@@ -1667,6 +1667,228 @@ if (!heroCmp.includes("Recession 6M")) throw new Error("Expected refDs name in c
         assert proc.returncode == 0, f"Overview #23/#25 JS DOM verification failed:\n{proc.stderr}"
 
 
+def test_issue26_token_used_rule_and_channel_boundaries(tmp_path: Path) -> None:
+    """Issue #26: wallet_id present -> Token_used (True / 'Token_used'), else Card_used across POS & Online."""
+    import numpy as np
+
+    from hackathon.store import protocol as store_proto
+    from hackathon.store.memory_store import InMemoryEventStore
+
+    assert hasattr(store_proto, "is_wallet_token_used") and hasattr(store_proto, "classify_token_used")
+    is_wallet_token_used = store_proto.is_wallet_token_used
+    classify_token_used = store_proto.classify_token_used
+
+    # 1. Exact transaction-level rule boundaries
+    assert is_wallet_token_used("A1B2C3D4E5F60718") is True
+    assert classify_token_used("A1B2C3D4E5F60718") == "Token_used"
+    assert is_wallet_token_used("  beef001122334455  ") is True
+    assert classify_token_used("  beef001122334455  ") == "Token_used"
+    for empty_val in (None, "", "   ", "NULL", "null", "None", "nan", "<NA>"):
+        assert is_wallet_token_used(empty_val) is False
+        assert classify_token_used(empty_val) == "Card_used"
+
+    # 2. Legacy 25-column CSV without wallet_id column gets deterministic WalletIdAssigner parity with EventStore
+    base_dir = tmp_path / "issue26_base"
+    generate_dataset(
+        customers_n=40, months=6, end_ym="2026-11", seed=2026, out_dir=base_dir, scenario="baseline"
+    )
+    bundle = load_dataset(base_dir)
+    assert "wallet_id" in bundle.transactions.columns
+    assert "Token_used" in bundle.transactions.columns
+    assert "token_status" in bundle.transactions.columns
+
+    mem_store = InMemoryEventStore()
+    mem_store.import_dataset_zip(base_dir)
+    store_wids = {
+        r["transaction_id"]: (r["wallet_id"] or "")
+        for r in mem_store.list_cleared_transactions(limit=50_000)
+    }
+    loader_wids = dict(
+        zip(
+            bundle.transactions["transaction_id"].astype(str),
+            bundle.transactions["wallet_id"].astype(str),
+            strict=True,
+        )
+    )
+    assert loader_wids == store_wids
+
+    # Check exact Token_used / token_status relation on every transaction row
+    has_wid = bundle.transactions["wallet_id"].astype(str).str.strip() != ""
+    assert (bundle.transactions["Token_used"] == has_wid).all()
+    assert (
+        bundle.transactions["token_status"]
+        == np.where(has_wid, "Token_used", "Card_used")
+    ).all()
+
+    # 3. Explicit wallet_id column in cleared_transactions.csv is respected verbatim (POS + Online + 0% / 100% / empty)
+    custom_dir = tmp_path / "issue26_explicit"
+    shutil.copytree(base_dir, custom_dir)
+    tx_p = custom_dir / "cleared_transactions.csv"
+    tx_df = pd.read_csv(tx_p, dtype=str, keep_default_na=False)
+
+    # Mark alternating 1030 POS (terminal_id != '') and 1030 Online (terminal_id == '' or mcc 5964) with explicit wallet_id
+    pos_mask = (
+        (tx_df["txn_type_code"] == "1030")
+        & (tx_df["terminal_id"].str.strip() != "")
+        & (tx_df["merchant_country"].isin(["CHE", ""]))
+        & (tx_df["txn_currency"] == tx_df["posting_currency"])
+        & (~tx_df["mcc"].isin(["5964", "5999", "4814", "4899"]))
+    )
+    ecom_mask = (tx_df["txn_type_code"] == "1030") & (
+        (tx_df["terminal_id"].str.strip() == "") | (tx_df["mcc"] == "5964")
+    )
+    tx_df["wallet_id"] = ""
+    pos_idx = tx_df.index[pos_mask]
+    ecom_idx = tx_df.index[ecom_mask]
+    assert len(pos_idx) >= 10 and len(ecom_idx) >= 6
+    tx_df.loc[pos_idx[::2], "wallet_id"] = "1122334455667788"
+    tx_df.loc[ecom_idx[::2], "wallet_id"] = "99AABBCCDDEEFF00"
+    tx_df.to_csv(tx_p, index=False)
+
+    exp_bundle = load_dataset(custom_dir)
+    # Blank wallet_id rows must stay blank (no unwanted backfill when wallet_id column exists)
+    assert int(exp_bundle.transactions["Token_used"].sum()) == len(pos_idx[::2]) + len(ecom_idx[::2])
+
+    exp_res = CustomerClassifier(seed=2026).fit_predict(exp_bundle)
+    html = render_dashboard_html(datasets={"Explicit Token Mix": (exp_bundle, exp_res)})
+    payload = _extract_embedded_data(html)
+    ds = payload["datasets"]["Explicit Token Mix"]
+
+    tot_pos_tok = 0
+    tot_ecom_tok = 0
+    for seg_map in (ds["segment_details"], ds["rule_segment_details"]):
+        for seg_key, d in seg_map.items():
+            tu = d["tokens_used"]
+            tot_tx = int(d["total_txns"])
+            assert tu["total_txns"] == tot_tx
+            assert tu["token_used_count"] + tu["card_used_count"] == tot_tx
+            assert d["token_used_count"] == tu["token_used_count"]
+            assert d["card_used_count"] == tu["card_used_count"]
+            bd = {row["field"]: row for row in tu["breakdown"]}
+            assert set(bd.keys()) == {"Token_used", "Card_used"}
+            assert bd["Token_used"]["token_used"] is True
+            assert bd["Card_used"]["token_used"] is False
+            assert bd["Token_used"]["txn_count"] == tu["token_used_count"]
+            assert bd["Card_used"]["txn_count"] == tu["card_used_count"]
+
+            if tot_tx > 0:
+                assert tu["token_used_pct"] + tu["card_used_pct"] == pytest.approx(100.0, abs=0.2)
+            else:
+                assert tu["token_used_pct"] == 0.0
+                assert tu["card_used_pct"] == 0.0
+
+            ch_tok_sum = sum(int(ch["token_used_count"]) for ch in d["channels"])
+            ch_card_sum = sum(int(ch["card_used_count"]) for ch in d["channels"])
+            assert ch_tok_sum == tu["token_used_count"], f"Mismatch in {seg_key}"
+            assert ch_card_sum == tu["card_used_count"], f"Mismatch in {seg_key}"
+            for ch in d["channels"]:
+                assert ch["token_used_count"] + ch["card_used_count"] == ch["txn_count"]
+                if seg_map is ds["segment_details"]:
+                    if ch["channel"] == "In-Store POS":
+                        tot_pos_tok += int(ch["token_used_count"])
+                    elif ch["channel"] == "Online & E-Commerce":
+                        tot_ecom_tok += int(ch["token_used_count"])
+
+    assert tot_pos_tok > 0, "Expected POS transactions with Token_used"
+    assert tot_ecom_tok > 0, "Expected Online E-Commerce transactions with Token_used"
+
+    # 4. 0% Token_used (all Card_used) boundary
+    zero_dir = tmp_path / "issue26_zero"
+    shutil.copytree(custom_dir, zero_dir)
+    z_df = pd.read_csv(zero_dir / "cleared_transactions.csv", dtype=str, keep_default_na=False)
+    z_df["wallet_id"] = ""
+    z_df.to_csv(zero_dir / "cleared_transactions.csv", index=False)
+    z_bundle = load_dataset(zero_dir)
+    z_res = CustomerClassifier(seed=2026).fit_predict(z_bundle)
+    z_ds = _extract_embedded_data(render_dashboard_html(datasets={"Zero": (z_bundle, z_res)}))["datasets"]["Zero"]
+    for d in z_ds["segment_details"].values():
+        if d["total_txns"] > 0:
+            assert d["tokens_used"]["token_used_count"] == 0
+            assert d["tokens_used"]["token_used_pct"] == 0.0
+            assert d["tokens_used"]["card_used_count"] == d["total_txns"]
+            assert d["tokens_used"]["card_used_pct"] == 100.0
+
+    # 5. DOM verification: "Tokens Used" section rendered inside Preferred Purchase Channels pie chart (both tabs)
+    node_bin = shutil.which("node")
+    if node_bin is not None:
+        m = re.search(r"<script>(.*)</script>", html, flags=re.DOTALL)
+        assert m is not None
+        js_harness = f"""
+const elements = {{}};
+function makeEl(id) {{
+  return {{
+    id,
+    innerHTML: "",
+    textContent: "",
+    value: "",
+    checked: false,
+    hidden: false,
+    style: {{}},
+    dataset: {{}},
+    classList: {{ toggle() {{}}, add() {{}}, remove() {{}}, contains() {{ return false; }} }},
+    setAttribute() {{}},
+    getAttribute() {{ return null; }},
+    appendChild() {{}},
+    insertBefore() {{}},
+    addEventListener() {{}},
+    removeEventListener() {{}},
+    getBoundingClientRect() {{ return {{ width: 640, height: 420, left: 0, top: 0 }}; }},
+    getContext() {{ return new Proxy({{}}, {{ get: () => () => ({{ width: 24 }}) }}); }},
+    scrollIntoView() {{}},
+    querySelector() {{ return null; }},
+    querySelectorAll() {{ return []; }},
+  }};
+}}
+global.window = {{
+  addEventListener() {{}},
+  location: {{ protocol: "file:", hash: "", search: "", pathname: "/dashboard.html" }},
+  history: {{ pushState() {{}}, replaceState() {{}} }},
+}};
+global.location = global.window.location;
+global.history = global.window.history;
+global.requestAnimationFrame = () => {{}};
+global.document = {{
+  hidden: false,
+  documentElement: {{ getAttribute() {{ return "dark"; }}, setAttribute() {{}} }},
+  getElementById(id) {{
+    if (!elements[id]) elements[id] = makeEl(id);
+    return elements[id];
+  }},
+  querySelector() {{ return makeEl("qs"); }},
+  querySelectorAll() {{ return []; }},
+  createElement(tag) {{ return makeEl(tag); }},
+  addEventListener() {{}},
+}};
+{m.group(1)}
+
+renderSegmentProfilesTab(DATA.datasets[currentDs]);
+renderRuleSegmentsTab(DATA.datasets[currentDs]);
+
+for (const chartId of ["segChannelPieChart", "ruleChannelPieChart"]) {{
+  const pieHtml = elements[chartId].innerHTML;
+  if (!pieHtml.includes("Tokens Used")) {{
+    throw new Error("Missing 'Tokens Used' section in #" + chartId + ": " + pieHtml);
+  }}
+  if (!pieHtml.includes("tokens-used-section")) {{
+    throw new Error("Missing .tokens-used-section container in #" + chartId);
+  }}
+  if (!pieHtml.includes("Token_used") || !pieHtml.includes("Card_used")) {{
+    throw new Error("Missing Token_used / Card_used labels in #" + chartId + ": " + pieHtml);
+  }}
+  if (!pieHtml.includes("In-Store POS") || !pieHtml.includes("Online &amp; E-Commerce")) {{
+    throw new Error("Missing POS / Online E-Commerce breakdown in #" + chartId + ": " + pieHtml);
+  }}
+}}
+"""
+        harness_p = tmp_path / "issue26_dom.js"
+        harness_p.write_text(js_harness, encoding="utf-8")
+        proc = subprocess.run(
+            [node_bin, str(harness_p)], capture_output=True, text=True, check=False
+        )
+        assert proc.returncode == 0, f"Issue #26 JS DOM verification failed:\n{proc.stderr}"
+
+
+
 
 
 

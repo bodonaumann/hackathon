@@ -10,7 +10,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from hackathon.contract.loader import DatasetBundle, load_dataset
+from hackathon.contract.loader import DatasetBundle, load_dataset, resolve_wallet_ids
 from hackathon.eval.benchmark import BenchmarkReport, run_multiworld_benchmark
 from hackathon.features.extract import FEATURE_BLOCKS, extract_features
 from hackathon.model.classifier import (
@@ -27,6 +27,7 @@ from hackathon.report.live_ui import (
     render_live_panel_html,
     render_live_tab_button,
 )
+from hackathon.store.protocol import CARD_USED_LABEL, TOKEN_USED_LABEL
 
 SEGMENT_DESCRIPTIONS: dict[str, str] = {
     "HIGH_VALUE_HIGH_ENGAGEMENT": "High net spend, frequent activity, and a stable multi-category relationship.",
@@ -1966,6 +1967,8 @@ def _build_segment_analytics(
             ["TWINT & Mobile", "Online & E-Commerce", "Cross-Border & FX"],
             default="In-Store POS",
         )
+        org["_wid"] = resolve_wallet_ids(org)
+        org["_tok"] = org["_wid"] != ""
         gross_by_acct = org.groupby("account_id")["_amt"].sum()
         cnt_by_acct = org.groupby("account_id")["_amt"].count()
         if "txn_date_dt" in org.columns and org["txn_date_dt"].notna().any():
@@ -2081,11 +2084,13 @@ def _build_segment_analytics(
         )
 
         chan_seg_grp = org.groupby(["_seg", "_chan"])["_amt"].agg(["count", "sum"])
+        chan_tok_seg_grp = org.groupby(["_seg", "_chan", "_tok"])["_amt"].agg(["count", "sum"])
     else:
         port_cat_share = {}
         net_seg_cat = pd.Series(dtype=float)
         cnt_seg_cat = pd.Series(dtype=int)
         chan_seg_grp = pd.DataFrame()
+        chan_tok_seg_grp = pd.DataFrame()
 
     # Card products per segment (prefer cards.csv product, fallback to profile_context.product)
     cards_with_seg = pd.DataFrame()
@@ -2168,10 +2173,14 @@ def _build_segment_analytics(
             dec_pct = 0.0
             str_pct = 0.0
 
-        # Channels (4 mutually exclusive channels summing to 100.0% when tot_txns > 0)
+        # Channels (4 mutually exclusive channels summing to 100.0% when tot_txns > 0) + Token_used / Card_used (Issue #26)
         channels_out: list[dict[str, Any]] = []
         raw_ch_cnts: dict[str, int] = {}
         raw_ch_spends: dict[str, float] = {}
+        raw_ch_tok_cnts: dict[str, int] = {}
+        raw_ch_tok_spends: dict[str, float] = {}
+        raw_ch_card_cnts: dict[str, int] = {}
+        raw_ch_card_spends: dict[str, float] = {}
         for ch_name in _CHANNEL_ORDER:
             if not chan_seg_grp.empty and (seg, ch_name) in chan_seg_grp.index:
                 r_ch = chan_seg_grp.loc[(seg, ch_name)]
@@ -2180,6 +2189,22 @@ def _build_segment_analytics(
             else:
                 raw_ch_cnts[ch_name] = 0
                 raw_ch_spends[ch_name] = 0.0
+            if not chan_tok_seg_grp.empty and (seg, ch_name, True) in chan_tok_seg_grp.index:
+                r_tk = chan_tok_seg_grp.loc[(seg, ch_name, True)]
+                raw_ch_tok_cnts[ch_name] = int(r_tk["count"])
+                raw_ch_tok_spends[ch_name] = round(float(r_tk["sum"]), 1)
+            else:
+                raw_ch_tok_cnts[ch_name] = 0
+                raw_ch_tok_spends[ch_name] = 0.0
+            if not chan_tok_seg_grp.empty and (seg, ch_name, False) in chan_tok_seg_grp.index:
+                r_cd = chan_tok_seg_grp.loc[(seg, ch_name, False)]
+                raw_ch_card_cnts[ch_name] = int(r_cd["count"])
+                raw_ch_card_spends[ch_name] = round(float(r_cd["sum"]), 1)
+            else:
+                raw_ch_card_cnts[ch_name] = max(0, raw_ch_cnts[ch_name] - raw_ch_tok_cnts[ch_name])
+                raw_ch_card_spends[ch_name] = round(
+                    max(0.0, raw_ch_spends[ch_name] - raw_ch_tok_spends[ch_name]), 1
+                )
 
         ch_tot_cnt = sum(raw_ch_cnts.values())
         ch_shares: dict[str, float] = {
@@ -2197,12 +2222,68 @@ def _build_segment_analytics(
             pref_channel_pct = 0.0
 
         for ch_name in _CHANNEL_ORDER:
+            c_cnt = raw_ch_cnts[ch_name]
+            t_cnt = raw_ch_tok_cnts[ch_name]
+            cd_cnt = raw_ch_card_cnts[ch_name]
+            t_pct = round(100.0 * t_cnt / c_cnt, 1) if c_cnt > 0 else 0.0
+            cd_pct = round(max(0.0, 100.0 - t_pct), 1) if c_cnt > 0 else 0.0
             channels_out.append({
                 "channel": ch_name,
-                "txn_count": raw_ch_cnts[ch_name],
+                "txn_count": c_cnt,
                 "spend_chf": raw_ch_spends[ch_name],
                 "share_pct": ch_shares[ch_name],
+                "token_used_count": t_cnt,
+                "token_used_spend_chf": raw_ch_tok_spends[ch_name],
+                "token_used_pct": t_pct,
+                "card_used_count": cd_cnt,
+                "card_used_spend_chf": raw_ch_card_spends[ch_name],
+                "card_used_pct": cd_pct,
             })
+
+        seg_tok_cnt = sum(raw_ch_tok_cnts.values())
+        seg_card_cnt = sum(raw_ch_card_cnts.values())
+        seg_tok_spend = round(sum(raw_ch_tok_spends.values()), 1)
+        seg_card_spend = round(sum(raw_ch_card_spends.values()), 1)
+        seg_tok_pct = round(100.0 * seg_tok_cnt / ch_tot_cnt, 1) if ch_tot_cnt > 0 else 0.0
+        seg_card_pct = round(max(0.0, 100.0 - seg_tok_pct), 1) if ch_tot_cnt > 0 else 0.0
+        tokens_used_out: dict[str, Any] = {
+            "total_txns": ch_tot_cnt,
+            "token_used_count": seg_tok_cnt,
+            "token_used_spend_chf": seg_tok_spend,
+            "token_used_pct": seg_tok_pct,
+            "card_used_count": seg_card_cnt,
+            "card_used_spend_chf": seg_card_spend,
+            "card_used_pct": seg_card_pct,
+            "breakdown": [
+                {
+                    "field": TOKEN_USED_LABEL,
+                    "label": f"{TOKEN_USED_LABEL} (Wallet Token)",
+                    "token_used": True,
+                    "txn_count": seg_tok_cnt,
+                    "spend_chf": seg_tok_spend,
+                    "share_pct": seg_tok_pct,
+                },
+                {
+                    "field": CARD_USED_LABEL,
+                    "label": f"{CARD_USED_LABEL} (Card / Non-Token)",
+                    "token_used": False,
+                    "txn_count": seg_card_cnt,
+                    "spend_chf": seg_card_spend,
+                    "share_pct": seg_card_pct,
+                },
+            ],
+            "by_channel": [
+                {
+                    "channel": ch["channel"],
+                    "txn_count": ch["txn_count"],
+                    "token_used_count": ch["token_used_count"],
+                    "card_used_count": ch["card_used_count"],
+                    "token_used_pct": ch["token_used_pct"],
+                    "card_used_pct": ch["card_used_pct"],
+                }
+                for ch in channels_out
+            ],
+        }
 
         digital_pct = round(
             ch_shares.get("Online & E-Commerce", 0.0) + ch_shares.get("TWINT & Mobile", 0.0), 1
@@ -2365,6 +2446,11 @@ def _build_segment_analytics(
             "top_category": top_category,
             "top_card_product": top_card_prod,
             "channels": channels_out,
+            "token_used_count": seg_tok_cnt,
+            "card_used_count": seg_card_cnt,
+            "token_used_pct": seg_tok_pct,
+            "card_used_pct": seg_card_pct,
+            "tokens_used": tokens_used_out,
             "categories": categories_out,
             "card_products": card_products_out,
             "card_tier_breakdown": card_tier_breakdown,
@@ -3464,6 +3550,31 @@ tr.drill-row.is-active td { background: rgba(56,189,248,.12); }
   padding: 4px 0; border-bottom: 1px dashed var(--border); font-variant-numeric: tabular-nums;
 }
 .pie-leg-row:last-child { border-bottom: none; }
+.tokens-used-section {
+  margin-top: 12px; padding-top: 11px; border-top: 1px solid var(--border);
+}
+.tokens-used-head {
+  display: flex; justify-content: space-between; align-items: baseline; gap: 8px;
+  flex-wrap: wrap; margin-bottom: 7px;
+}
+.tokens-used-title {
+  font-size: 11.5px; font-weight: 800; text-transform: uppercase; letter-spacing: .05em;
+  color: var(--text);
+}
+.tokens-used-rule { font-size: 10.5px; color: var(--muted); }
+.tokens-used-bar {
+  display: flex; width: 100%; height: 9px; border-radius: 999px; overflow: hidden;
+  background: var(--stat-bg); margin-bottom: 7px;
+}
+.tokens-used-bar > span { display: block; height: 100%; }
+.tokens-used-channels {
+  display: flex; flex-wrap: wrap; gap: 5px; margin-top: 7px;
+}
+.tokens-used-chip {
+  font-size: 10.5px; padding: 2px 7px; border-radius: 999px; background: var(--stat-bg);
+  border: 1px solid var(--border); color: var(--muted); font-variant-numeric: tabular-nums;
+}
+.tokens-used-chip strong { color: var(--text); font-weight: 700; }
 .cmp-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; align-items: center; }
 .cmp-chip {
   display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border-radius: 999px;
@@ -3637,7 +3748,7 @@ __LIVE_CSS__
           </div>
           <div class="seg-chart-card">
             <h3>Preferred Purchase Channels (Pie)</h3>
-            <div class="hint">Breakdown across In-Store POS, Online, TWINT Mobile &amp; Cross-Border</div>
+            <div class="hint">Breakdown across In-Store POS, Online, TWINT Mobile &amp; Cross-Border · incl. Tokens Used (Token_used vs Card_used)</div>
             <div id="segChannelPieChart"></div>
           </div>
           <div class="seg-chart-card">
@@ -3698,7 +3809,7 @@ __LIVE_CSS__
           </div>
           <div class="seg-chart-card">
             <h3>Preferred Purchase Channels (Pie)</h3>
-            <div class="hint">Breakdown across In-Store POS, Online, TWINT Mobile &amp; Cross-Border</div>
+            <div class="hint">Breakdown across In-Store POS, Online, TWINT Mobile &amp; Cross-Border · incl. Tokens Used (Token_used vs Card_used)</div>
             <div id="ruleChannelPieChart"></div>
           </div>
           <div class="seg-chart-card">
@@ -5023,10 +5134,67 @@ function renderSegmentBarChartSvg(categories, segColor) {
   return svg;
 }
 
-function renderSegmentPieChartHtml(channels, totalTxns) {
+function renderTokensUsedSectionHtml(list, totalTxns, tokensUsed) {
+  let tokCnt = 0, cardCnt = 0, tokSpend = 0, cardSpend = 0, tokPct = 0, cardPct = 0;
+  if (tokensUsed && typeof tokensUsed === "object") {
+    tokCnt = Number(tokensUsed.token_used_count || 0);
+    cardCnt = Number(tokensUsed.card_used_count || 0);
+    tokSpend = Number(tokensUsed.token_used_spend_chf || 0);
+    cardSpend = Number(tokensUsed.card_used_spend_chf || 0);
+    tokPct = Number(tokensUsed.token_used_pct || 0);
+    cardPct = Number(tokensUsed.card_used_pct || 0);
+  } else {
+    list.forEach(ch => {
+      tokCnt += Number(ch.token_used_count || 0);
+      cardCnt += Number(ch.card_used_count || 0);
+      tokSpend += Number(ch.token_used_spend_chf || 0);
+      cardSpend += Number(ch.card_used_spend_chf || 0);
+    });
+    const denom = tokCnt + cardCnt || Number(totalTxns || 0);
+    tokPct = denom > 0 ? Number(((100 * tokCnt) / denom).toFixed(1)) : 0;
+    cardPct = denom > 0 ? Number(Math.max(0, 100 - tokPct).toFixed(1)) : 0;
+  }
+  const tokCol = "#10b981";
+  const cardCol = "#64748b";
+  const channelChips = list
+    .filter(ch => ch.channel === "In-Store POS" || ch.channel === "Online & E-Commerce" || Number(ch.token_used_count || 0) > 0)
+    .map(ch => {
+      const cTot = Number(ch.txn_count || 0);
+      const cTok = Number(ch.token_used_count || 0);
+      const cPct = Number(ch.token_used_pct || 0);
+      return `<span class="tokens-used-chip" title="${esc(ch.channel)}: ${cTok.toLocaleString()} Token_used / ${(cTot - cTok).toLocaleString()} Card_used (${cTot.toLocaleString()} txns)">` +
+        `${esc(ch.channel)}: <strong>${cPct.toFixed(1)}%</strong> Token_used (${cTok.toLocaleString()}/${cTot.toLocaleString()})` +
+        `</span>`;
+    })
+    .join("");
+  return `<div class="tokens-used-section" data-section="tokens-used">
+    <div class="tokens-used-head">
+      <span class="tokens-used-title">Tokens Used</span>
+      <span class="tokens-used-rule" title="When wallet_id is present for a transaction then Token_used is true (Token_used); else Card_used">wallet_id &rarr; Token_used &middot; else Card_used</span>
+    </div>
+    <div class="tokens-used-bar" role="img" aria-label="Tokens Used: Token_used ${tokPct.toFixed(1)}%, Card_used ${cardPct.toFixed(1)}%">
+      <span style="width:${tokPct.toFixed(1)}%;background:${tokCol}" title="Token_used: ${tokPct.toFixed(1)}% (${tokCnt.toLocaleString()} txns · ${fmtChf(tokSpend)})"></span>
+      <span style="width:${cardPct.toFixed(1)}%;background:${cardCol}" title="Card_used: ${cardPct.toFixed(1)}% (${cardCnt.toLocaleString()} txns · ${fmtChf(cardSpend)})"></span>
+    </div>
+    <div style="font-size:11.5px">
+      <div class="pie-leg-row" title="wallet_id present (${fmtChf(tokSpend)})">
+        <span style="display:inline-flex;align-items:center;gap:6px"><span class="dot" style="background:${tokCol}"></span><strong>Token_used</strong> <span style="color:var(--muted)">(Wallet Token)</span></span>
+        <span><span style="color:var(--muted)">${tokCnt.toLocaleString()} txns &middot;</span> <strong>${tokPct.toFixed(1)}%</strong></span>
+      </div>
+      <div class="pie-leg-row" title="wallet_id absent (${fmtChf(cardSpend)})">
+        <span style="display:inline-flex;align-items:center;gap:6px"><span class="dot" style="background:${cardCol}"></span><strong>Card_used</strong> <span style="color:var(--muted)">(Card / Direct)</span></span>
+        <span><span style="color:var(--muted)">${cardCnt.toLocaleString()} txns &middot;</span> <strong>${cardPct.toFixed(1)}%</strong></span>
+      </div>
+    </div>
+    ${channelChips ? `<div class="tokens-used-channels">${channelChips}</div>` : ""}
+  </div>`;
+}
+
+function renderSegmentPieChartHtml(channels, totalTxns, tokensUsed) {
   const list = channels || [];
   if (!totalTxns || !list.some(c => c.share_pct > 0)) {
-    return `<div class="hint" style="padding:18px 0">No channel transactions recorded for this segment.</div>`;
+    return `<div class="hint" style="padding:18px 0">No channel transactions recorded for this segment.</div>` +
+      renderTokensUsedSectionHtml(list, 0, tokensUsed);
   }
   const cx = 74, cy = 74, r = 60, innerR = 28;
   let angle = -Math.PI / 2;
@@ -5035,7 +5203,8 @@ function renderSegmentPieChartHtml(channels, totalTxns) {
   if (active.length === 1) {
     const only = active[0];
     const col = CHANNEL_COLORS[only.channel] || "#38bdf8";
-    slices += `<circle cx="${cx}" cy="${cy}" r="${r}" fill="${col}"><title>${esc(only.channel)}: ${only.share_pct}% (${only.txn_count} txns)</title></circle>`;
+    const tInfo = typeof only.token_used_count === "number" ? ` · Token_used ${only.token_used_count} / Card_used ${only.card_used_count || 0}` : "";
+    slices += `<circle cx="${cx}" cy="${cy}" r="${r}" fill="${col}"><title>${esc(only.channel)}: ${only.share_pct}% (${only.txn_count} txns${tInfo})</title></circle>`;
   } else {
     active.forEach(ch => {
       const frac = Math.max(0, Math.min(1, ch.share_pct / 100));
@@ -5047,8 +5216,11 @@ function renderSegmentPieChartHtml(channels, totalTxns) {
       const y2 = cy + r * Math.sin(nextAngle);
       const largeArc = sweep > Math.PI ? 1 : 0;
       const col = CHANNEL_COLORS[ch.channel] || "#94a3b8";
+      const tInfo = typeof ch.token_used_count === "number"
+        ? ` · Token_used ${ch.token_used_count.toLocaleString()} (${(ch.token_used_pct || 0).toFixed(1)}%) / Card_used ${(ch.card_used_count || 0).toLocaleString()}`
+        : "";
       slices += `<path d="M${cx},${cy} L${x1.toFixed(2)},${y1.toFixed(2)} A${r},${r} 0 ${largeArc},1 ${x2.toFixed(2)},${y2.toFixed(2)} Z" fill="${col}" stroke="var(--surface2)" stroke-width="1.5">
-        <title>${esc(ch.channel)}: ${ch.share_pct}% (${ch.txn_count.toLocaleString()} txns · ${fmtChf(ch.spend_chf)})</title>
+        <title>${esc(ch.channel)}: ${ch.share_pct}% (${ch.txn_count.toLocaleString()} txns · ${fmtChf(ch.spend_chf)}${tInfo})</title>
       </path>`;
       angle = nextAngle;
     });
@@ -5064,7 +5236,7 @@ function renderSegmentPieChartHtml(channels, totalTxns) {
       <strong>${ch.share_pct.toFixed(1)}%</strong>
     </div>`;
   }).join("")}</div>`;
-  return `<div class="pie-layout">${svg}${legend}</div>`;
+  return `<div class="pie-layout">${svg}${legend}</div>` + renderTokensUsedSectionHtml(list, totalTxns, tokensUsed);
 }
 
 function renderSegmentLineChartSvg(trend, segColor) {
@@ -5154,6 +5326,7 @@ function renderSegmentComparison(ds) {
     ["Recency (Median Days)", s => `${(details[s]?.median_recency_days || 0).toFixed(0)} days`],
     ["Active Months & Digital Share", s => `${(details[s]?.active_cycle_pct || 0).toFixed(0)}% active · ${(details[s]?.digital_engagement_pct || 0).toFixed(0)}% digital`],
     ["Preferred Channel", s => esc(details[s]?.preferred_channel || "—")],
+    ["Tokens Used (Token_used / Card_used)", s => `<strong>${Number(details[s]?.token_used_pct || 0).toFixed(1)}%</strong> Token_used · <span style="color:var(--muted)">${Number(details[s]?.card_used_pct || 0).toFixed(1)}% Card_used</span>`],
     ["Top Spend Category", s => esc(details[s]?.top_category || "—")],
     ["Card Mix (Classic/Silver/Gold/Plat.)", s => (details[s]?.card_tier_breakdown || []).map(t => `${esc(t.tier)} ${Number(t.share_pct || 0).toFixed(0)}%`).join(" · ") || "—"],
     ["Repayment & Limit Used", s => `${(details[s]?.full_pay_pct || 0).toFixed(0)}% full-pay · ${(details[s]?.avg_utilization_pct || 0).toFixed(0)}% used`],
@@ -5297,7 +5470,7 @@ function renderSegmentProfilesTab(ds) {
   const barEl = document.getElementById("segCategoryBarChart");
   if (barEl) barEl.innerHTML = renderSegmentBarChartSvg(d.categories || [], segCol);
   const pieEl = document.getElementById("segChannelPieChart");
-  if (pieEl) pieEl.innerHTML = renderSegmentPieChartHtml(d.channels || [], d.total_txns || 0);
+  if (pieEl) pieEl.innerHTML = renderSegmentPieChartHtml(d.channels || [], d.total_txns || 0, d.tokens_used);
   const lineEl = document.getElementById("segTrendLineChart");
   if (lineEl) lineEl.innerHTML = renderSegmentLineChartSvg(d.monthly_trend || [], segCol);
 
@@ -5362,6 +5535,7 @@ function renderRuleSegmentComparison(ds) {
     ["Spend Trend vs Prior (spend_trend)", s => fmtTrend(details[s]?.median_spend_trend_pct || 0)],
     ["Active Months & Digital Share", s => `${(details[s]?.active_cycle_pct || 0).toFixed(0)}% active · ${(details[s]?.digital_engagement_pct || 0).toFixed(0)}% digital`],
     ["Preferred Channel", s => esc(details[s]?.preferred_channel || "—")],
+    ["Tokens Used (Token_used / Card_used)", s => `<strong>${Number(details[s]?.token_used_pct || 0).toFixed(1)}%</strong> Token_used · <span style="color:var(--muted)">${Number(details[s]?.card_used_pct || 0).toFixed(1)}% Card_used</span>`],
     ["Top Product / Spend Category", s => esc(details[s]?.top_category || "—")],
     ["Risk or Opportunity", s => {
       const ins = details[s]?.ai_insights || {};
@@ -5511,7 +5685,7 @@ function renderRuleSegmentsTab(ds) {
   const barEl = document.getElementById("ruleCategoryBarChart");
   if (barEl) barEl.innerHTML = renderSegmentBarChartSvg(d.categories || [], segCol);
   const pieEl = document.getElementById("ruleChannelPieChart");
-  if (pieEl) pieEl.innerHTML = renderSegmentPieChartHtml(d.channels || [], d.total_txns || 0);
+  if (pieEl) pieEl.innerHTML = renderSegmentPieChartHtml(d.channels || [], d.total_txns || 0, d.tokens_used);
   const lineEl = document.getElementById("ruleTrendLineChart");
   if (lineEl) lineEl.innerHTML = renderSegmentLineChartSvg(d.monthly_trend || [], segCol);
 

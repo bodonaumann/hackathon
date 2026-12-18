@@ -72,6 +72,23 @@ WALLET_ELIGIBLE_TXN_TYPES: frozenset[str] = frozenset({"1030", "1040"})
 DEFAULT_WALLET_TOKEN_RATE: float = 0.40
 WALLET_ID_RE: re.Pattern[str] = re.compile(r"^[0-9A-F]{16}$")
 
+TOKEN_USED_LABEL: str = "Token_used"
+CARD_USED_LABEL: str = "Card_used"
+EMPTY_WALLET_TOKENS: frozenset[str] = frozenset({"", "NULL", "NONE", "NAN", "<NA>"})
+
+
+def is_wallet_token_used(wallet_id: object) -> bool:
+    """Return True when wallet_id is present (non-null, non-empty identifier), else False."""
+    if wallet_id is None:
+        return False
+    s = str(wallet_id).strip()
+    return bool(s) and s.upper() not in EMPTY_WALLET_TOKENS
+
+
+def classify_token_used(wallet_id: object) -> str:
+    """Classify transaction mode: 'Token_used' when wallet_id is present, else 'Card_used'."""
+    return TOKEN_USED_LABEL if is_wallet_token_used(wallet_id) else CARD_USED_LABEL
+
 
 class WalletIdAssigner:
     """Deterministic, collision-free 8-byte (16-hex) wallet_id assigner per card_number_hash."""
