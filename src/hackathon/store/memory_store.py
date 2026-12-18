@@ -39,6 +39,7 @@ from hackathon.store.protocol import (
     encode_notify_payload,
     iter_canonical_csv_tables,
     preaggregate_rollups,
+    summarize_organic_spend_preferences,
     synthesize_customer_contact,
     ts_to_cycle_ym,
     validate_customer_list_args,
@@ -482,6 +483,14 @@ class InMemoryEventStore:
         custs_tbl = self._canonical_tables["customers"]
         accts_tbl = self._canonical_tables["accounts"]
         cards_tbl = self._canonical_tables["cards"]
+        mccs_tbl = self._canonical_tables.get("merchant_categories", {})
+        txns_tbl = self._canonical_tables.get("cleared_transactions", {})
+        mcc_map = {
+            str(m.get("mcc") or "").strip(): str(m.get("group_name") or m.get("category_name") or "").strip()
+            for m in mccs_tbl.values()
+            if str(m.get("mcc") or "").strip()
+        }
+        prefs_by_aid = summarize_organic_spend_preferences(list(txns_tbl.values()), mcc_map)
         cards_by_acct: dict[str, list[dict[str, Any]]] = {}
         for cr in cards_tbl.values():
             cards_by_acct.setdefault(str(cr.get("account_id") or ""), []).append(dict(cr))
@@ -501,6 +510,7 @@ class InMemoryEventStore:
                 arow,
                 self._account_states.get(aid),
                 cards_by_acct.get(aid, []),
+                spend_pref=prefs_by_aid.get(aid),
             )
             accounts_by_cid.setdefault(cid, []).append(arec)
         return customers_by_id, accounts_by_cid, cards_by_acct

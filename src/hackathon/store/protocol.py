@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any, Protocol, runtime_checkable
 
+from hackathon.contract.schema import TXN_ROLE_MAP
 from hackathon.live_contracts import (
     ALLOWED_CHANNELS,
     ALLOWED_CUSTOMER_SEGMENTS,
@@ -460,6 +461,171 @@ CARD_PRODUCT_RANK: dict[str, int] = {
 # Dimensionless credit-limit utilization ratio (>= 45% of credit limit used by a full-pay transactor)
 HIGH_UTIL_HEADROOM_RATIO: float = 0.45
 
+_DELINQ_PH_TOKENS: frozenset[str] = frozenset({"1", "2", "3", "4", "5", "6", "7", "8", "9", "D", "C"})
+_NON_PROMOTABLE_CATEGORY_TOKENS: tuple[str, ...] = (
+    "gambl",
+    "atm",
+    "cash",
+    "quasi",
+    "uncategorized",
+    "unknown",
+    "penalty",
+    "fine",
+    "fee",
+)
+
+
+def sanitize_offer_spend_category(raw_category: Any) -> str:
+    """Return a clean promotable consumer spend category, or `''` for non-promotable / unmapped categories."""
+    cat = re.sub(r"\s+", " ", str(raw_category or "").strip())
+    if not cat:
+        return ""
+    low = cat.lower()
+    if any(tok in low for tok in _NON_PROMOTABLE_CATEGORY_TOKENS):
+        return ""
+    return cat
+
+
+def is_hotel_mcc(mcc_code: Any) -> bool:
+    """Return True when `mcc_code` denotes hotel, resort, or lodging spend (ISO 3501..3999, 7011, 7012)."""
+    code = str(mcc_code or "").strip()
+    if code in {"7011", "7012"}:
+        return True
+    return code.isdigit() and 3501 <= int(code) <= 3999
+
+
+def resolve_promotable_mcc_category(
+    mcc_code: Any,
+    mcc_to_group_name: Mapping[str, str] | None = None,
+) -> str:
+    """Map an MCC code to a promotable human-readable category label (`''` for cash/gambling/unknown)."""
+    code = str(mcc_code or "").strip()
+    if not code:
+        return ""
+    if mcc_to_group_name and code in mcc_to_group_name:
+        mapped = sanitize_offer_spend_category(mcc_to_group_name[code])
+        if mapped:
+            return mapped
+    if code in {"6010", "6011", "6012", "6051", "7995", "9222", "9311"}:
+        return ""
+    if is_hotel_mcc(code) or code in {"4411", "4511", "4582", "4722", "4723", "7512"}:
+        return "Travel"
+    if code.isdigit():
+        n = int(code)
+        if 3000 <= n <= 3999:
+            return "Travel"
+        if 5411 <= n <= 5499:
+            return "Groceries"
+        if 5811 <= n <= 5814:
+            return "Dining"
+        if 5815 <= n <= 5818 or 5960 <= n <= 5969 or n in {5734, 7372}:
+            return "E-commerce"
+        if (4111 <= n <= 4789) or n in {5541, 5542, 7523}:
+            return "Transport"
+        if (4812 <= n <= 4900) or n == 6300:
+            return "Bills & subscriptions"
+        if (8011 <= n <= 8099) or n == 5912:
+            return "Health"
+        if 7829 <= n <= 7999:
+            return "Entertainment"
+        if 5000 <= n <= 5999:
+            return "Retail"
+    return ""
+
+
+def summarize_organic_spend_preferences(
+    txn_rows: Sequence[Mapping[str, Any]],
+    mcc_to_group_name: Mapping[str, str] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Aggregate per-account promotable category spend & hotel spend share from transaction rows in O(N)."""
+    cat_by_aid: dict[str, dict[str, float]] = {}
+    hotel_by_aid: dict[str, float] = {}
+    tot_by_aid: dict[str, float] = {}
+    for r in txn_rows:
+        aid = str(r.get("account_id") or "").strip()
+        if not aid:
+            continue
+        role = str(r.get("txn_role") or "").strip()
+        if not role:
+            role = TXN_ROLE_MAP.get(str(r.get("txn_type_code") or "").strip(), "")
+        if role != "organic_spend":
+            continue
+        try:
+            amt = float(r.get("posting_amount") or r.get("amount_chf") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if amt <= 0.0:
+            continue
+        mcc = str(r.get("mcc") or "").strip()
+        tot_by_aid[aid] = tot_by_aid.get(aid, 0.0) + amt
+        if is_hotel_mcc(mcc):
+            hotel_by_aid[aid] = hotel_by_aid.get(aid, 0.0) + amt
+        cat = resolve_promotable_mcc_category(mcc, mcc_to_group_name)
+        if cat:
+            bucket = cat_by_aid.setdefault(aid, {})
+            bucket[cat] = bucket.get(cat, 0.0) + amt
+
+    out: dict[str, dict[str, Any]] = {}
+    for aid, tot in tot_by_aid.items():
+        cats = cat_by_aid.get(aid, {})
+        top_cat = max(cats.items(), key=lambda kv: (kv[1], kv[0]))[0] if cats else ""
+        h_amt = hotel_by_aid.get(aid, 0.0)
+        out[aid] = {
+            "top_spend_category": top_cat,
+            "hotel_spend_share": (h_amt / tot) if tot > 0.0 else 0.0,
+            "hotel_spend_chf": h_amt,
+            "organic_spend_chf": tot,
+            "category_spend": cats,
+        }
+    return out
+
+
+def pool_spend_preferences(
+    account_ids: Sequence[str],
+    prefs_by_aid: Mapping[str, Mapping[str, Any]],
+) -> tuple[str, float]:
+    """Pool `(top_spend_category, hotel_spend_share)` additively across a customer's linked accounts."""
+    merged_cats: dict[str, float] = {}
+    hotel_sum = 0.0
+    org_sum = 0.0
+    for aid in account_ids:
+        p = prefs_by_aid.get(aid)
+        if not p:
+            continue
+        hotel_sum += float(p.get("hotel_spend_chf") or 0.0)
+        org_sum += float(p.get("organic_spend_chf") or 0.0)
+        for cat, val in (p.get("category_spend") or {}).items():
+            merged_cats[str(cat)] = merged_cats.get(str(cat), 0.0) + float(val)
+    top_cat = max(merged_cats.items(), key=lambda kv: (kv[1], kv[0]))[0] if merged_cats else ""
+    h_share = (hotel_sum / org_sum) if org_sum > 0.0 else 0.0
+    return top_cat, h_share
+
+
+def is_customer_making_payments(
+    *,
+    payment_class: str = "TRANSACTOR",
+    missed_or_late_rate: float = 0.0,
+    payment_ratio: float | None = None,
+    payment_history: str = "",
+    utilization: float = 0.0,
+    is_closed: bool = False,
+) -> bool:
+    """Return True iff the customer/account is actively making required payments without delinquency."""
+    if is_closed:
+        return False
+    if payment_class == "DELINQUENT_DISTRESSED":
+        return False
+    if float(missed_or_late_rate or 0.0) > 0.0:
+        return False
+    ph = str(payment_history or "").strip().upper()[:24]
+    util_v = max(0.0, float(utilization or 0.0))
+    if ph:
+        if any(ch in _DELINQ_PH_TOKENS for ch in ph):
+            return False
+        if util_v > 0.0 and ("B" not in ph and "M" not in ph):
+            return False
+    return not (payment_ratio is not None and float(payment_ratio) <= 0.0 and util_v > 0.0)
+
 
 def normalize_card_product(raw_product: Any) -> str:
     """Normalize raw `cards.product` codes to the 4 Issue #34 priority tiers (`Diamond`, `Gold`, `Silver`, `Classic`)."""
@@ -533,63 +699,348 @@ def derive_card_product_strategy(
     missed_or_late_rate: float = 0.0,
     fixed_payment_code: str = "FULL",
     is_closed: bool = False,
-) -> dict[str, str]:
-    """Derive product-aware `risk`, `opportunity`, `campaign_offer`, and `retention_upsell_strategy` (Issues #34 & #39)."""
+    fx_txn_share: float = 0.0,
+    hotel_spend_share: float = 0.0,
+    has_travel_insurance: bool = False,
+    has_family_cards: bool = False,
+    top_spend_category: str = "",
+    payment_ratio: float | None = None,
+    payment_history: str = "",
+) -> dict[str, Any]:
+    """Derive individualized `risk`, `opportunity`, `suggested_offers` (1..2 or blank), `campaign_offer`, and `retention_upsell_strategy` (Issues #34, #39 & #40)."""
     prod = normalize_card_product(product)
-    util_pct = round(min(150.0, max(0.0, float(utilization or 0.0)) * 100.0))
+    util_v = max(0.0, float(utilization or 0.0))
+    util_pct = round(min(150.0, util_v * 100.0))
     late_r = max(0.0, float(missed_or_late_rate or 0.0))
+    fx_r = max(0.0, float(fx_txn_share or 0.0))
+    hotel_r = max(0.0, float(hotel_spend_share or 0.0))
     fp = str(fixed_payment_code or "FULL").strip().upper()
+    pref_cat = sanitize_offer_spend_category(top_spend_category)
+    next_tier = next_upgrade_card_product(prod)
+    making_payments = is_customer_making_payments(
+        payment_class=payment_class,
+        missed_or_late_rate=late_r,
+        payment_ratio=payment_ratio,
+        payment_history=payment_history,
+        utilization=util_v,
+        is_closed=is_closed,
+    )
 
+    def _pack(
+        *,
+        upg: str,
+        lvl: str,
+        risk_s: str,
+        opp_s: str,
+        offers: Sequence[str],
+        strat_s: str,
+    ) -> dict[str, Any]:
+        capped = tuple(o for o in offers if o)[:2]
+        return {
+            "current_product": prod,
+            "upgrade_target_product": upg,
+            "risk_level": lvl,
+            "risk": risk_s,
+            "opportunity": opp_s,
+            "risk_or_opportunity": opp_s if lvl == "opportunity" else risk_s,
+            "suggested_offers": capped,
+            "campaign_offer": " · ".join(capped),
+            "retention_upsell_strategy": strat_s,
+        }
+
+    # Closed accounts: suppress upgrades/limit increases; Revolver not making active payments stays blank
     if is_closed:
         risk_txt = f"Closed Account Status ({prod} Card) — no active credit exposure"
         opp_txt = f"Opt-in {prod} Card reactivation with fee-free first-year onboarding"
-        return {
-            "current_product": prod,
-            "upgrade_target_product": "",
-            "risk_level": "watch",
-            "risk": risk_txt,
-            "opportunity": opp_txt,
-            "risk_or_opportunity": risk_txt,
-            "campaign_offer": f"Reactivation Offer — Reducing the Membership Fee (First-Year Waiver) on {prod} Card",
-            "retention_upsell_strategy": (
+        closed_offers: tuple[str, ...] = (
+            ()
+            if customer_segment == "REVOLVER"
+            else (f"Reactivation Offer — Reducing the Membership Fee (First-Year Waiver) on {prod} Card",)
+        )
+        return _pack(
+            upg="",
+            lvl="watch",
+            risk_s=risk_txt,
+            opp_s=opp_txt,
+            offers=closed_offers,
+            strat_s=(
                 f"Suppress {prod} tier upgrades and card limit increases while closed; "
                 f"offer fee-free {prod} reactivation only on verified customer opt-in"
             ),
-        }
-
-    if payment_class in {"DELINQUENT_DISTRESSED", "CASH_GAMBLING_STRESS"} or (
-        late_r > 0.0 and payment_class != "TRANSACTOR"
-    ):
-        risk_txt = (
-            f"High Credit & Repayment Risk on {prod} Card — delinquency or cash/gambling stress ({util_pct}% limit used)"
         )
-        opp_txt = f"Repayment recovery & automated direct-debit stabilization on {prod} Card"
-        return {
-            "current_product": prod,
-            "upgrade_target_product": "",
-            "risk_level": "high_risk",
-            "risk": risk_txt,
-            "opportunity": opp_txt,
-            "risk_or_opportunity": risk_txt,
-            "campaign_offer": (
-                f"Structured Repayment Plan & Reducing the Membership Fee on {prod} Card During Hardship Recovery"
-            ),
-            "retention_upsell_strategy": (
-                f"Freeze {prod} tier upgrades and card limit increases; "
-                f"enroll in automated direct debit and review credit limit exposure"
-            ),
-        }
 
-    if (
-        customer_segment == "REVOLVER"
-        or payment_class in {"CHRONIC_REVOLVER", "CONVENIENCE_REVOLVER"}
-        or trajectory_class == "EMERGING_STRESS"
-    ):
+    is_credit_eligible = (
+        making_payments
+        and payment_class == "TRANSACTOR"
+        and trajectory_class != "EMERGING_STRESS"
+    )
+    high_headroom_need = util_v >= HIGH_UTIL_HEADROOM_RATIO
+
+    # Issue #40 — Revolver: Suggest a product upsell if the customer is making payments; otherwise leave blank
+    if customer_segment == "REVOLVER":
         is_hidden = fp == "FULL" and payment_class in {
             "CHRONIC_REVOLVER",
             "CASH_GAMBLING_STRESS",
             "DELINQUENT_DISTRESSED",
         }
+        if not making_payments:
+            risk_txt = (
+                f"High Credit & Repayment Risk on {prod} Card — missed payments or delinquency ({util_pct}% limit used)"
+            )
+            opp_txt = f"Repayment recovery & automated direct-debit stabilization on {prod} Card"
+            return _pack(
+                upg="",
+                lvl="high_risk",
+                risk_s=risk_txt,
+                opp_s=opp_txt,
+                offers=(),
+                strat_s=(
+                    f"Freeze {prod} tier upgrades, product upsells, and card limit increases; "
+                    f"enroll in automated direct debit and structured repayment recovery"
+                ),
+            )
+        risk_lvl = (
+            "high_risk"
+            if (payment_class in {"CHRONIC_REVOLVER", "CASH_GAMBLING_STRESS"} or is_hidden)
+            else "watch"
+        )
+        risk_txt = (
+            f"Hidden Repayment Risk on {prod} Card — Full-Pay contract carrying revolving stress ({util_pct}% limit used)"
+            if is_hidden
+            else f"Elevated Revolving & Balance Stress Risk on {prod} Card ({util_pct}% limit used; making payments)"
+        )
+        opp_txt = (
+            f"Payment-disciplined Revolver product upsell opportunity on {prod} Card"
+            if next_tier
+            else "Predictable fixed-installment product upsell & interest-burden reduction on Diamond Card"
+        )
+        upsell_offer = (
+            f"Product upsell to {next_tier} Card"
+            if next_tier
+            else "Product upsell to Diamond Fixed-Installment Plan"
+        )
+        return _pack(
+            upg="",
+            lvl=risk_lvl,
+            risk_s=risk_txt,
+            opp_s=opp_txt,
+            offers=(upsell_offer,),
+            strat_s=(
+                f"Customer is actively making payments on {prod} Card; offer structured product upsell while holding "
+                f"unconditional credit limit increases until revolving balance normalizes"
+            ),
+        )
+
+    # Issue #40 — Declining customer: Personalized retention offer, bonus points, or time-limited discount based on previous spending preferences
+    if customer_segment == "DECLINING_ACTIVITY":
+        lvl_dec = "high_risk" if not making_payments else "watch"
+        risk_txt = (
+            f"Elevated Churn & Attrition Risk on {prod} Card — declining spend velocity or low recent activity"
+        )
+        opp_txt = f"Win-back spend recovery & everyday wallet reactivation on {prod} Card"
+        if pref_cat:
+            disc_offer = f"Time-limited discount on {pref_cat} (based on previous spending preferences)"
+            if prod in {"Diamond", "Gold"} or spend_persona == "LOW_ACTIVITY_DORMANT":
+                dec_offers: tuple[str, ...] = (
+                    f"Personalized retention offer (Reducing the Membership Fee on {prod} Card)",
+                    disc_offer,
+                )
+            elif util_v >= 0.09 or prod == "Silver":
+                dec_offers = (disc_offer, "Increasing Bonus Points")
+            else:
+                dec_offers = (disc_offer,)
+        else:
+            dec_offers = (
+                f"Personalized retention offer (Reducing the Membership Fee on {prod} Card)",
+                "Increasing Bonus Points",
+            )
+        return _pack(
+            upg="",
+            lvl=lvl_dec,
+            risk_s=risk_txt,
+            opp_s=opp_txt,
+            offers=dec_offers,
+            strat_s=(
+                f"Retain {prod} cardholder via proactive membership fee reduction, bonus points, and preference-matched win-back before proposing tier changes"
+            ),
+        )
+
+    # Issue #40 — Traveller: Extra miles on every purchase, hotel booking discounts, reduced foreign transaction fees, or travel insurance
+    if customer_segment == "TRAVEL_ORIENTED":
+        tr_offers: list[str] = []
+        if not has_travel_insurance and (
+            fx_r >= 0.20 or hotel_r >= 0.10 or spend_persona == "AFFLUENT_TRAVEL_FX"
+        ):
+            tr_offers.append("Travel insurance")
+        if fx_r >= 0.50 or (fx_r >= 0.20 and len(tr_offers) < 2 and hotel_r < 0.15):
+            tr_offers.append("Reduced foreign transaction fees")
+        if len(tr_offers) < 2 and (
+            hotel_r >= 0.15 or any(k in pref_cat.lower() for k in ("hotel", "lodg", "timeshare"))
+        ):
+            tr_offers.append("Hotel booking discounts")
+        if not tr_offers:
+            tr_offers.append("Extra miles on every purchase")
+            if not has_travel_insurance and (spend_persona == "AFFLUENT_TRAVEL_FX" or trajectory_class == "GROWING"):
+                tr_offers.append("Reduced foreign transaction fees")
+            elif not has_travel_insurance and util_v >= 0.15:
+                tr_offers.append("Travel insurance")
+        elif len(tr_offers) == 1 and (trajectory_class == "GROWING" or fx_r >= 0.35 or util_v >= 0.20):
+            tr_offers.append("Extra miles on every purchase")
+
+        if is_credit_eligible:
+            upg_tr = next_tier
+            risk_txt = (
+                f"Low credit risk; tier-benefit gap as travel spend outgrows {prod} Card perks"
+                if upg_tr
+                else "Low credit risk; secondary-card FX leakage if VIP travel perks under-engaged on Diamond Card"
+            )
+            opp_txt = (
+                f"Card Tier Upgrade Opportunity ({prod} → {upg_tr}) — strong full-pay travel activity outgrowing {prod} tier"
+                if upg_tr
+                else "Top-Tier Diamond Travel Loyalty Opportunity — expand international wallet share on Rank #1 Diamond Card"
+            )
+            strat_txt = (
+                f"Upsell {prod} travel transactor to {upg_tr} (priority order: Diamond > Gold > Silver > Classic) with tailored travel perks"
+                if upg_tr
+                else "Deepen Rank #1 Diamond international spend with zero-FX, hotel, and mileage accelerators"
+            )
+            return _pack(
+                upg=upg_tr,
+                lvl="opportunity",
+                risk_s=risk_txt,
+                opp_s=opp_txt,
+                offers=tr_offers,
+                strat_s=strat_txt,
+            )
+        lvl_tr = "high_risk" if not making_payments else "watch"
+        return _pack(
+            upg="",
+            lvl=lvl_tr,
+            risk_s=f"Elevated Repayment Watch on {prod} Card ({util_pct}% limit used) alongside active travel usage",
+            opp_s=f"Stabilize full-pay discipline on {prod} Card via non-credit travel perks",
+            offers=tr_offers,
+            strat_s=f"Hold {prod} tier upgrades and limit increases until full-pay discipline stabilizes; retain via non-credit travel rewards",
+        )
+
+    # Issue #40 — High-value customer: Bonus points, card product upgrades, credit limit increase subject to eligibility, or reduced FX fees
+    if customer_segment == "HIGH_VALUE_HIGH_ENGAGEMENT":
+        has_fx_demand = fx_r >= 0.20 or (
+            fx_r == 0.0 and spend_persona == "AFFLUENT_TRAVEL_FX" and bool(next_tier)
+        )
+        if not is_credit_eligible:
+            hv_non_credit: list[str] = ["Increasing Bonus Points"]
+            if fx_r >= 0.20:
+                hv_non_credit.append("Reduced foreign transaction fees")
+            lvl_hv = "high_risk" if not making_payments else "watch"
+            return _pack(
+                upg="",
+                lvl=lvl_hv,
+                risk_s=f"Elevated Balance or Repayment Watch on {prod} Card ({util_pct}% limit used) — ineligible for credit expansion",
+                opp_s=f"Protect high-value {prod} Card relationship with non-credit loyalty rewards while repayment stabilizes",
+                offers=hv_non_credit,
+                strat_s=f"Hold {prod} tier upgrades and credit limit increases pending full-pay eligibility; retain via bonus points",
+            )
+        if next_tier:
+            hv_offers: list[str] = [f"Card product upgrade (Upgrade {prod} to {next_tier} Card)"]
+            if high_headroom_need:
+                hv_offers.append("Credit limit increase (Increase the Card Limit, subject to eligibility)")
+            elif has_fx_demand:
+                hv_offers.append("Reduced foreign transaction fees")
+            elif trajectory_class == "GROWING" or util_v >= 0.25:
+                hv_offers.append("Increasing Bonus Points")
+            return _pack(
+                upg=next_tier,
+                lvl="opportunity",
+                risk_s=f"Low credit risk; tier-benefit gap as spend outgrows {prod} Card perks ({util_pct}% limit used)",
+                opp_s=f"Card Tier Upgrade Opportunity ({prod} → {next_tier}) — strong full-pay high-value engagement",
+                offers=hv_offers,
+                strat_s=f"Upsell {prod} holder to {next_tier} (priority order: Diamond > Gold > Silver > Classic) with eligibility-checked credit headroom",
+            )
+        # Rank #1 Diamond: never suggest a card product upgrade above Diamond
+        if high_headroom_need or util_v >= 0.25 or trajectory_class == "GROWING":
+            dm_offers: list[str] = ["Credit limit increase (Increase the Card Limit, subject to eligibility)"]
+            dm_offers.append("Reduced foreign transaction fees" if fx_r >= 0.20 else "Increasing Bonus Points")
+        else:
+            dm_offers = ["Increasing Bonus Points"]
+            if fx_r >= 0.20:
+                dm_offers.append("Reduced foreign transaction fees")
+        return _pack(
+            upg="",
+            lvl="opportunity",
+            risk_s=f"Low credit risk; premium competitor poaching or limit-ceiling friction ({util_pct}% limit used) on Diamond Card",
+            opp_s=f"Top-Tier Diamond Headroom & Loyalty Opportunity — strong full-pay engagement on Rank #1 Diamond Card ({util_pct}% limit used)",
+            offers=dm_offers,
+            strat_s="Retain Rank #1 Diamond holder by proactively increasing the card limit (subject to eligibility) and accelerating bonus points",
+        )
+
+    # Issue #40 — Frequent shopper: Discount coupons for relevant products or family rewards
+    if customer_segment == "FREQUENT_SHOPPERS":
+        coupon_offer = (
+            f"Discount coupons for relevant {pref_cat} products"
+            if pref_cat
+            else "Discount coupons for relevant products"
+        )
+        fs_offers: tuple[str, ...] = (
+            (coupon_offer, "Family rewards") if has_family_cards else (coupon_offer,)
+        )
+        if is_credit_eligible:
+            upg_fs = next_tier
+            risk_txt = (
+                f"Low credit risk; retail wallet fragmentation as shopping frequency outgrows {prod} Card perks"
+                if upg_fs
+                else "Low credit risk; rival e-commerce/retail cashback competition on Diamond Card"
+            )
+            opp_txt = (
+                f"Card Tier Upgrade Opportunity ({prod} → {upg_fs}) — frequent full-pay shopping habit on {prod} Card"
+                if upg_fs
+                else "Top-Tier Diamond Shopping Loyalty Opportunity — consolidate retail & family spend on Diamond Card"
+            )
+            strat_txt = (
+                f"Upsell {prod} frequent shopper to {upg_fs} (priority order: Diamond > Gold > Silver > Classic) alongside relevant coupons"
+                if upg_fs
+                else "Deepen Rank #1 Diamond retail frequency with targeted merchant coupons and family rewards"
+            )
+            return _pack(
+                upg=upg_fs,
+                lvl="opportunity",
+                risk_s=risk_txt,
+                opp_s=opp_txt,
+                offers=fs_offers,
+                strat_s=strat_txt,
+            )
+        lvl_fs = "high_risk" if not making_payments else "watch"
+        return _pack(
+            upg="",
+            lvl=lvl_fs,
+            risk_s=f"Elevated Repayment Watch on {prod} Card ({util_pct}% limit used) despite frequent shopping",
+            opp_s=f"Maintain everyday merchant engagement on {prod} Card without expanding credit exposure",
+            offers=fs_offers,
+            strat_s=f"Hold {prod} tier upgrades and limit increases until full-pay discipline stabilizes; engage via non-credit coupons",
+        )
+
+    # Everyday Spend (`DINING_EVERYDAY`) & rule-based `OTHERS` fallback — also capped strictly at 1..2 offers
+    if not making_payments or payment_class in {"DELINQUENT_DISTRESSED", "CASH_GAMBLING_STRESS"}:
+        risk_txt = (
+            f"High Credit & Repayment Risk on {prod} Card — delinquency or cash/gambling stress ({util_pct}% limit used)"
+        )
+        opp_txt = f"Repayment recovery & automated direct-debit stabilization on {prod} Card"
+        return _pack(
+            upg="",
+            lvl="high_risk",
+            risk_s=risk_txt,
+            opp_s=opp_txt,
+            offers=(
+                f"Structured Repayment Plan on {prod} Card",
+                f"Reducing the Membership Fee on {prod} Card",
+            ),
+            strat_s=(
+                f"Freeze {prod} tier upgrades and card limit increases; "
+                f"enroll in automated direct debit and review credit limit exposure"
+            ),
+        )
+
+    if payment_class in {"CHRONIC_REVOLVER", "CONVENIENCE_REVOLVER"} or trajectory_class == "EMERGING_STRESS":
+        is_hidden = fp == "FULL" and payment_class == "CHRONIC_REVOLVER"
         risk_lvl = "high_risk" if (payment_class == "CHRONIC_REVOLVER" or is_hidden) else "watch"
         risk_txt = (
             f"Hidden Repayment Risk on {prod} Card — Full-Pay contract carrying revolving stress ({util_pct}% limit used)"
@@ -597,190 +1048,96 @@ def derive_card_product_strategy(
             else f"Elevated Revolving & Balance Stress Risk on {prod} Card ({util_pct}% limit used)"
         )
         opp_txt = f"Predictable installment conversion & interest-burden reduction on {prod} Card"
-        offer_txt = (
-            f"Fixed-Installment Balance Plan & Reducing the Membership Fee on {prod} Card"
+        ev_rev_offers: tuple[str, ...] = (
+            (f"Fixed-Installment Balance Plan on {prod} Card", f"Reducing the Membership Fee on {prod} Card")
             if prod in {"Diamond", "Gold"}
-            else f"Flexible Fixed-Installment Balance Conversion Plan on {prod} Card"
+            else (f"Flexible Fixed-Installment Balance Conversion Plan on {prod} Card",)
         )
-        return {
-            "current_product": prod,
-            "upgrade_target_product": "",
-            "risk_level": risk_lvl,
-            "risk": risk_txt,
-            "opportunity": opp_txt,
-            "risk_or_opportunity": risk_txt,
-            "campaign_offer": offer_txt,
-            "retention_upsell_strategy": (
+        return _pack(
+            upg="",
+            lvl=risk_lvl,
+            risk_s=risk_txt,
+            opp_s=opp_txt,
+            offers=ev_rev_offers,
+            strat_s=(
                 f"Hold {prod} tier upgrades and card limit increases until full-pay discipline stabilizes; "
                 f"guide into auto-minimum direct debit"
             ),
-        }
-
-    if (
-        customer_segment == "DECLINING_ACTIVITY"
-        or trajectory_class == "SILENT_ATTRITION"
-        or spend_persona == "LOW_ACTIVITY_DORMANT"
-    ):
-        risk_txt = (
-            f"Elevated Churn & Attrition Risk on {prod} Card — declining spend velocity or low recent activity"
         )
+
+    if trajectory_class == "SILENT_ATTRITION" or spend_persona == "LOW_ACTIVITY_DORMANT":
+        risk_txt = f"Elevated Churn & Attrition Risk on {prod} Card — declining spend velocity or low recent activity"
         opp_txt = f"Win-back spend recovery & everyday wallet reactivation on {prod} Card"
-        return {
-            "current_product": prod,
-            "upgrade_target_product": "",
-            "risk_level": "watch",
-            "risk": risk_txt,
-            "opportunity": opp_txt,
-            "risk_or_opportunity": risk_txt,
-            "campaign_offer": (
-                f"Retention Win-Back — Reducing the Membership Fee & Increasing Bonus Points (2x Points for 60 Days) on {prod} Card"
+        return _pack(
+            upg="",
+            lvl="watch",
+            risk_s=risk_txt,
+            opp_s=opp_txt,
+            offers=(
+                f"Personalized retention offer (Reducing the Membership Fee on {prod} Card)",
+                "Increasing Bonus Points",
             ),
-            "retention_upsell_strategy": (
+            strat_s=(
                 f"Retain {prod} cardholder via proactive membership fee reduction and bonus points win-back before proposing tier changes"
             ),
-        }
-
-    # Healthy full-pay / active engagement (TRANSACTOR, STABLE or GROWING)
-    next_tier = next_upgrade_card_product(prod)
-    high_headroom_need = float(utilization or 0.0) >= HIGH_UTIL_HEADROOM_RATIO
+        )
 
     if not next_tier:
-        # Rank #1 Diamond: never suggest a product upgrade above Diamond
-        if customer_segment == "HIGH_VALUE_HIGH_ENGAGEMENT" or high_headroom_need or trajectory_class == "GROWING":
-            risk_txt = (
-                f"Low credit risk; premium competitor poaching or limit-ceiling friction ({util_pct}% limit used) on Diamond Card"
-            )
-            opp_txt = (
-                f"Top-Tier Diamond Headroom & Loyalty Opportunity — strong full-pay engagement on Rank #1 Diamond Card ({util_pct}% limit used)"
-            )
-            return {
-                "current_product": prod,
-                "upgrade_target_product": "",
-                "risk_level": "opportunity",
-                "risk": risk_txt,
-                "opportunity": opp_txt,
-                "risk_or_opportunity": opp_txt,
-                "campaign_offer": (
-                    "Increase the Card Limit & Increasing Bonus Points (3x VIP Points Accelerator) on Diamond Card"
+        if high_headroom_need or trajectory_class == "GROWING":
+            return _pack(
+                upg="",
+                lvl="opportunity",
+                risk_s=f"Low credit risk; premium competitor poaching or limit-ceiling friction ({util_pct}% limit used) on Diamond Card",
+                opp_s=f"Top-Tier Diamond Headroom & Loyalty Opportunity — strong full-pay engagement on Rank #1 Diamond Card ({util_pct}% limit used)",
+                offers=(
+                    "Credit limit increase (Increase the Card Limit, subject to eligibility)",
+                    "Increasing Bonus Points",
                 ),
-                "retention_upsell_strategy": (
-                    "Retain Rank #1 Diamond holder by proactively increasing the card limit, accelerating bonus points, and rewarding high annual spend with membership fee loyalty credit"
-                ),
-            }
-        perk_domain = (
-            "Travel & Zero-FX Spend"
-            if (customer_segment == "TRAVEL_ORIENTED" or spend_persona == "AFFLUENT_TRAVEL_FX")
-            else "Everyday & Retail Purchases"
+                strat_s="Retain Rank #1 Diamond holder by proactively increasing the card limit and accelerating bonus points",
+            )
+        return _pack(
+            upg="",
+            lvl="opportunity",
+            risk_s="Low credit risk; secondary-card wallet leakage if VIP rewards under-engaged on Diamond Card",
+            opp_s="Top-Tier Diamond Loyalty Deepening Opportunity — expand wallet share on Rank #1 Diamond Card",
+            offers=("Increasing Bonus Points (3x Everyday & Retail Points) on Diamond Card",),
+            strat_s="Deepen Diamond top-of-wallet usage by increasing bonus points multipliers and keeping proactive limit headroom available",
         )
-        risk_txt = "Low credit risk; secondary-card wallet leakage if VIP rewards under-engaged on Diamond Card"
-        opp_txt = "Top-Tier Diamond Loyalty Deepening Opportunity — expand wallet share on Rank #1 Diamond Card"
-        return {
-            "current_product": prod,
-            "upgrade_target_product": "",
-            "risk_level": "opportunity",
-            "risk": risk_txt,
-            "opportunity": opp_txt,
-            "risk_or_opportunity": opp_txt,
-            "campaign_offer": (
-                f"Increasing Bonus Points (3x Points Booster on {perk_domain}) & Annual Membership Fee Loyalty Credit on Diamond Card"
-            ),
-            "retention_upsell_strategy": (
-                "Deepen Diamond top-of-wallet usage by increasing bonus points multipliers and keeping proactive card limit increase headroom available"
-            ),
-        }
 
-    # Eligible for tier upgrade along Classic (4) -> Silver (3) -> Gold (2) -> Diamond (1)
     if high_headroom_need:
-        risk_txt = (
-            f"Low credit risk; credit-limit cap friction at {util_pct}% utilization constraining {prod} Card spend"
-        )
-        opp_txt = (
-            f"Limit Headroom & Tier Upgrade Opportunity ({prod} → {next_tier}) — disciplined full-pay usage at {util_pct}% of credit limit"
-        )
-        return {
-            "current_product": prod,
-            "upgrade_target_product": next_tier,
-            "risk_level": "opportunity",
-            "risk": risk_txt,
-            "opportunity": opp_txt,
-            "risk_or_opportunity": opp_txt,
-            "campaign_offer": (
-                f"Increase the Card Limit & Upgrade {prod} to {next_tier} Card + Increasing Bonus Points Welcome Booster"
+        return _pack(
+            upg=next_tier,
+            lvl="opportunity",
+            risk_s=f"Low credit risk; credit-limit cap friction at {util_pct}% utilization constraining {prod} Card spend",
+            opp_s=f"Limit Headroom & Tier Upgrade Opportunity ({prod} → {next_tier}) — disciplined full-pay usage at {util_pct}% of credit limit",
+            offers=(
+                f"Upgrade {prod} to {next_tier} Card",
+                "Credit limit increase (Increase the Card Limit, subject to eligibility)",
             ),
-            "retention_upsell_strategy": (
-                f"Expand {prod} spending capacity by increasing the card limit and migrating up to {next_tier} (priority order: Diamond > Gold > Silver > Classic)"
-            ),
-        }
-
-    if (
-        customer_segment in {"HIGH_VALUE_HIGH_ENGAGEMENT", "TRAVEL_ORIENTED", "FREQUENT_SHOPPERS"}
-        or spend_persona in {"AFFLUENT_TRAVEL_FX", "COMMERCIAL_BUSINESS"}
-        or trajectory_class == "GROWING"
-    ):
-        tier_perks = (
-            "Zero-FX Travel Lounge & Increasing Bonus Points (2x Miles)"
-            if (customer_segment == "TRAVEL_ORIENTED" or spend_persona == "AFFLUENT_TRAVEL_FX")
-            else (
-                "VIP Concierge, Higher Card Limit & Increasing Bonus Points (3x Points)"
-                if next_tier == "Diamond"
-                else "Increasing Bonus Points (2x Retail & Online Points) + Intro Fee Discount"
-            )
+            strat_s=f"Expand {prod} spending capacity by increasing the card limit and migrating up to {next_tier} (priority order: Diamond > Gold > Silver > Classic)",
         )
-        risk_txt = f"Low credit risk; tier-benefit gap as spend outgrows {prod} Card perks"
-        opp_txt = (
-            f"Card Tier Upgrade Opportunity ({prod} → {next_tier}) — strong full-pay activity outgrowing {prod} tier"
-        )
-        return {
-            "current_product": prod,
-            "upgrade_target_product": next_tier,
-            "risk_level": "opportunity",
-            "risk": risk_txt,
-            "opportunity": opp_txt,
-            "risk_or_opportunity": opp_txt,
-            "campaign_offer": f"Upgrade {prod} to {next_tier} Card — {tier_perks}",
-            "retention_upsell_strategy": (
-                f"Upsell {prod} holder to {next_tier} (priority order: Diamond > Gold > Silver > Classic) with first-year membership fee reduction"
-            ),
-        }
 
     if prod == "Classic":
-        risk_txt = "Low credit risk; entry-tier attrition or debit substitution without loyalty perks on Classic Card"
-        opp_txt = (
-            "Everyday Loyalty & Entry Upgrade Opportunity (Classic → Silver) — consistent full-pay domestic habit"
+        return _pack(
+            upg="Silver",
+            lvl="opportunity",
+            risk_s="Low credit risk; entry-tier attrition or debit substitution without loyalty perks on Classic Card",
+            opp_s="Everyday Loyalty & Entry Upgrade Opportunity (Classic → Silver) — consistent full-pay domestic habit",
+            offers=(
+                "Upgrade Classic to Silver Card",
+                "Increasing Bonus Points (2x Everyday & TWINT Points)",
+            ),
+            strat_s="Graduate steady Classic transactor to Silver (priority order: Diamond > Gold > Silver > Classic) with bonus points rewards",
         )
-        return {
-            "current_product": prod,
-            "upgrade_target_product": "Silver",
-            "risk_level": "opportunity",
-            "risk": risk_txt,
-            "opportunity": opp_txt,
-            "risk_or_opportunity": opp_txt,
-            "campaign_offer": (
-                "Upgrade Classic to Silver Card & Increasing Bonus Points (2x Everyday & TWINT Points)"
-            ),
-            "retention_upsell_strategy": (
-                "Graduate steady Classic transactor to Silver (priority order: Diamond > Gold > Silver > Classic) with bonus points rewards"
-            ),
-        }
 
-    risk_txt = f"Low credit risk; everyday wallet-share competition on {prod} Card"
-    opp_txt = (
-        f"Everyday Wallet-Share Opportunity on {prod} Card — steady full-pay habit with room to grow toward {next_tier}"
+    return _pack(
+        upg="",
+        lvl="opportunity",
+        risk_s=f"Low credit risk; everyday wallet-share competition on {prod} Card",
+        opp_s=f"Everyday Wallet-Share Opportunity on {prod} Card — steady full-pay habit with room to grow toward {next_tier}",
+        offers=(f"Increasing Bonus Points (2x Everyday & TWINT Points) on {prod} Card",),
+        strat_s=f"Lock in top-of-wallet {prod} engagement by increasing bonus points and nurture spend toward a future {next_tier} upgrade",
     )
-    return {
-        "current_product": prod,
-        "upgrade_target_product": "",
-        "risk_level": "opportunity",
-        "risk": risk_txt,
-        "opportunity": opp_txt,
-        "risk_or_opportunity": opp_txt,
-        "campaign_offer": (
-            f"Increasing Bonus Points (2x Everyday & TWINT Points Booster) on {prod} Card"
-        ),
-        "retention_upsell_strategy": (
-            f"Lock in top-of-wallet {prod} engagement by increasing bonus points and nurture spend toward a future {next_tier} upgrade"
-        ),
-    }
 
 
 def escape_like_pattern(raw: str) -> str:
@@ -915,6 +1272,8 @@ def build_customer_account_record(
     acct: dict[str, Any],
     state: dict[str, Any] | None,
     cards_for_acct: Sequence[dict[str, Any]],
+    *,
+    spend_pref: Mapping[str, Any] | None = None,
 ) -> CustomerAccountRecord:
     """Merge canonical `accounts` metadata, `cards` summary, and `account_live_state`."""
     st = state or {}
@@ -945,9 +1304,21 @@ def build_customer_account_record(
     else:
         bal_chf = round(float(acct.get("current_balance_amt") or 0.0) / 100.0, 2)
     cyc_spend = max(0.0, float(st.get("cycle_spend_chf") or 0.0))
+    cyc_txns = max(0, int(st.get("cycle_txn_count") or 0))
+    fx_txns = max(0, int(st.get("fx_txn_count") or 0))
+    fx_share_est = (fx_txns / cyc_txns) if cyc_txns > 0 else float(st.get("fx_txn_share") or 0.0)
     fp_code = str(acct.get("fixed_payment_code") or "FULL")
     man_st = str(acct.get("manual_status_code") or "").strip().upper()
+    ph_raw = str(acct.get("payment_history") or "").strip().upper()[:24]
+    ti_raw = str(acct.get("travel_insurance_flag") or "").strip().lower()
+    has_ti = ti_raw in {"1", "true", "t", "yes", "y"}
+    seg_code_s = str(acct.get("segment_code") or "PRIVATE").strip()
+    atype_s = str(acct.get("account_type_code") or "0001").strip().upper()
+    has_fam = seg_code_s.upper() != "COMMERCIAL" and (
+        n_cards > 1 or atype_s in {"0002", "0003", "2.KA", "ZUKA"}
+    )
     util_est = max(0.0, bal_chf / lim_chf) if lim_chf > 0 else 0.0
+    pref = spend_pref or {}
     strat = derive_card_product_strategy(
         product=primary_prod,
         customer_segment=seg,
@@ -955,8 +1326,15 @@ def build_customer_account_record(
         spend_persona=sp,
         trajectory_class=tr,
         utilization=util_est,
+        missed_or_late_rate=float(st.get("missed_or_late_rate") or 0.0),
         fixed_payment_code=fp_code,
         is_closed=(man_st == "CLOS"),
+        fx_txn_share=fx_share_est,
+        hotel_spend_share=float(pref.get("hotel_spend_share") or 0.0),
+        has_travel_insurance=has_ti,
+        has_family_cards=has_fam,
+        top_spend_category=str(pref.get("top_spend_category") or ""),
+        payment_history=ph_raw,
     )
     rec_act = str(st.get("recommended_action") or strat["campaign_offer"] or CUSTOMER_SEGMENT_ACTIONS.get(seg, ""))
     drvs = str(st.get("top_drivers") or "")
@@ -968,7 +1346,7 @@ def build_customer_account_record(
         credit_limit_chf=max(0.0, round(lim_chf, 2)),
         current_balance_chf=round(bal_chf, 2),
         fixed_payment_code=fp_code,
-        segment_code=str(acct.get("segment_code") or "PRIVATE"),
+        segment_code=seg_code_s or "PRIVATE",
         open_date=str(acct.get("open_date") or ""),
         auto_status_code=str(acct.get("auto_status_code") or ""),
         primary_product=primary_prod,
@@ -1042,16 +1420,43 @@ def assemble_customer_list_and_counts(
         tot_lim = round(sum(a.credit_limit_chf for a in accts), 2)
         tot_bal = round(sum(a.current_balance_chf for a in accts), 2)
         tot_cyc = round(sum(a.cycle_spend_chf for a in accts), 2)
+        tot_cards = sum(a.number_active_cards for a in accts)
         cust_util = max(0.0, tot_bal / tot_lim) if tot_lim > 0 else 0.0
-        cust_strat = derive_card_product_strategy(
-            product=cust_primary_prod,
-            customer_segment=lead.customer_segment,
-            payment_class=lead.payment_class,
-            spend_persona=lead.spend_persona,
-            trajectory_class=lead.trajectory_class,
-            utilization=cust_util,
-            fixed_payment_code=lead.fixed_payment_code,
+        any_non_paying_rev = any(
+            a.payment_class == "DELINQUENT_DISTRESSED"
+            or (a.customer_segment == "REVOLVER" and a.campaign_offer == "")
+            for a in accts
         )
+        cust_has_fam = any(a.segment_code.upper() != "COMMERCIAL" for a in accts) and (
+            tot_cards > 1
+            or len(accts) > 1
+            or any(a.account_type_code.upper() in {"0002", "0003", "2.KA", "ZUKA"} for a in accts)
+        )
+        if len(accts) == 1 and cust_primary_prod == normalize_card_product(lead.primary_product):
+            c_upg = lead.upgrade_target_product
+            c_risk = lead.risk
+            c_opp = lead.opportunity
+            c_ro = lead.risk_or_opportunity
+            c_offer = lead.campaign_offer
+            c_ret = lead.retention_upsell_strategy
+        else:
+            cust_strat = derive_card_product_strategy(
+                product=cust_primary_prod,
+                customer_segment=lead.customer_segment,
+                payment_class=lead.payment_class,
+                spend_persona=lead.spend_persona,
+                trajectory_class=lead.trajectory_class,
+                utilization=cust_util,
+                missed_or_late_rate=0.25 if any_non_paying_rev else 0.0,
+                fixed_payment_code=lead.fixed_payment_code,
+                has_family_cards=cust_has_fam,
+            )
+            c_upg = cust_strat["upgrade_target_product"]
+            c_risk = cust_strat["risk"]
+            c_opp = cust_strat["opportunity"]
+            c_ro = cust_strat["risk_or_opportunity"]
+            c_offer = cust_strat["campaign_offer"]
+            c_ret = cust_strat["retention_upsell_strategy"]
         full_name = f"{crec.first_name} {crec.family_name}".strip()
         view = CustomerSegmentView(
             customer_id=cid,
@@ -1065,7 +1470,7 @@ def assemble_customer_list_and_counts(
             is_synthetic=crec.is_synthetic,
             primary_account_id=lead.account_id,
             account_count=len(accts),
-            card_count=sum(a.number_active_cards for a in accts),
+            card_count=tot_cards,
             customer_segment=lead.customer_segment,
             payment_class=lead.payment_class,
             spend_persona=lead.spend_persona,
@@ -1077,12 +1482,12 @@ def assemble_customer_list_and_counts(
             top_drivers=lead.top_drivers,
             updated_ts_ms=max((a.updated_ts_ms for a in accts), default=0),
             primary_product=cust_primary_prod,
-            upgrade_target_product=cust_strat["upgrade_target_product"],
-            risk=cust_strat["risk"],
-            opportunity=cust_strat["opportunity"],
-            risk_or_opportunity=cust_strat["risk_or_opportunity"],
-            campaign_offer=cust_strat["campaign_offer"],
-            retention_upsell_strategy=cust_strat["retention_upsell_strategy"],
+            upgrade_target_product=c_upg,
+            risk=c_risk,
+            opportunity=c_opp,
+            risk_or_opportunity=c_ro,
+            campaign_offer=c_offer,
+            retention_upsell_strategy=c_ret,
         )
         entries.append((view, segs_set, pays_set, sps_set, trs_set, [a.account_id for a in accts]))
 
@@ -1182,6 +1587,17 @@ def assemble_customer_detail_dict(
         tot_bal = sum(a.current_balance_chf for a in accounts)
         cust_util = max(0.0, tot_bal / tot_lim) if tot_lim > 0 else 0.0
         cust_fp = lead.fixed_payment_code
+        any_non_paying_rev = any(
+            a.payment_class == "DELINQUENT_DISTRESSED"
+            or (a.customer_segment == "REVOLVER" and a.campaign_offer == "")
+            for a in accounts
+        )
+        cust_has_fam = any(a.segment_code.upper() != "COMMERCIAL" for a in accounts) and (
+            sum(a.number_active_cards for a in accounts) > 1
+            or len(accounts) > 1
+            or any(a.account_type_code.upper() in {"0002", "0003", "2.KA", "ZUKA"} for a in accounts)
+        )
+        use_lead_direct = len(accounts) == 1 and cust_prod == normalize_card_product(lead.primary_product)
     else:
         p_seg = "DINING_EVERYDAY"
         p_pay = "TRANSACTOR"
@@ -1192,15 +1608,34 @@ def assemble_customer_detail_dict(
         cust_prod, _ = resolve_primary_card_product(cards, fallback="CLASSIC")
         cust_util = 0.0
         cust_fp = "FULL"
-    cust_strat = derive_card_product_strategy(
-        product=cust_prod,
-        customer_segment=p_seg,
-        payment_class=p_pay,
-        spend_persona=p_sp,
-        trajectory_class=p_tr,
-        utilization=cust_util,
-        fixed_payment_code=cust_fp,
-    )
+        any_non_paying_rev = False
+        cust_has_fam = len(cards) > 1
+        use_lead_direct = False
+    if use_lead_direct:
+        d_upg = lead.upgrade_target_product
+        d_risk = lead.risk
+        d_opp = lead.opportunity
+        d_ro = lead.risk_or_opportunity
+        d_offer = lead.campaign_offer
+        d_ret = lead.retention_upsell_strategy
+    else:
+        cust_strat = derive_card_product_strategy(
+            product=cust_prod,
+            customer_segment=p_seg,
+            payment_class=p_pay,
+            spend_persona=p_sp,
+            trajectory_class=p_tr,
+            utilization=cust_util,
+            missed_or_late_rate=0.25 if any_non_paying_rev else 0.0,
+            fixed_payment_code=cust_fp,
+            has_family_cards=cust_has_fam,
+        )
+        d_upg = cust_strat["upgrade_target_product"]
+        d_risk = cust_strat["risk"]
+        d_opp = cust_strat["opportunity"]
+        d_ro = cust_strat["risk_or_opportunity"]
+        d_offer = cust_strat["campaign_offer"]
+        d_ret = cust_strat["retention_upsell_strategy"]
     resp = CustomerDetailResponse(
         customer=customer,
         primary_segment=p_seg,
@@ -1216,12 +1651,12 @@ def assemble_customer_detail_dict(
         focus_account_id=focus_account_id,
         server_ts_ms=max(0, int(server_ts_ms)),
         primary_product=cust_prod,
-        upgrade_target_product=cust_strat["upgrade_target_product"],
-        risk=cust_strat["risk"],
-        opportunity=cust_strat["opportunity"],
-        risk_or_opportunity=cust_strat["risk_or_opportunity"],
-        campaign_offer=cust_strat["campaign_offer"],
-        retention_upsell_strategy=cust_strat["retention_upsell_strategy"],
+        upgrade_target_product=d_upg,
+        risk=d_risk,
+        opportunity=d_opp,
+        risk_or_opportunity=d_ro,
+        campaign_offer=d_offer,
+        retention_upsell_strategy=d_ret,
     )
     return resp.to_dict()
 

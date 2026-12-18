@@ -2727,7 +2727,8 @@ def test_issue34_individual_customer_and_account_card_product_recommendations(
     for a in ds["accounts"]:
         assert a["card_product"] in ranks
         assert a["risk_or_opportunity"].strip()
-        assert a["campaign_offer"].strip()
+        if a["seg6"] != "REVOLVER":
+            assert a["campaign_offer"].strip()
         assert a["retention_upsell_strategy"].strip()
         seen_offers.append(a["campaign_offer"])
         if a["upgrade_target_product"]:
@@ -2737,14 +2738,16 @@ def test_issue34_individual_customer_and_account_card_product_recommendations(
         assert c["card_product"] in ranks
         assert len(c["card_products"]) >= 1
         assert c["risk_or_opportunity"].strip()
-        assert c["campaign_offer"].strip()
+        if c["seg6"] != "REVOLVER":
+            assert c["campaign_offer"].strip()
         assert c["retention_upsell_strategy"].strip()
         if c["upgrade_target_product"]:
             assert ranks[c["upgrade_target_product"]] < ranks[c["card_product"]]
         for s in c["structures"]:
             assert s["card_product"] in ranks
             assert s["risk_or_opportunity"].strip()
-            assert s["campaign_offer"].strip()
+            if s["seg6"] != "REVOLVER":
+                assert s["campaign_offer"].strip()
             assert s["retention_upsell_strategy"].strip()
 
     # Multi-account customer c0 holds both Diamond (a0) and Classic (a1) with distinct account-level products
@@ -2769,7 +2772,8 @@ def test_issue34_individual_customer_and_account_card_product_recommendations(
         "retention_upsell_strategy",
     } <= set(cls_df.columns)
     assert set(cls_df["card_product"]).issubset(set(ranks.keys()))
-    assert (cls_df["campaign_offer"].str.strip() != "").all()
+    non_rev_mask = cls_df["customer_segment"] != "REVOLVER"
+    assert (cls_df.loc[non_rev_mask, "campaign_offer"].str.strip() != "").all()
 
     mem_store = InMemoryEventStore()
     mem_store.import_dataset_zip(base_dir)
@@ -2778,17 +2782,20 @@ def test_issue34_individual_customer_and_account_card_product_recommendations(
     for lc in live_list["customers"]:
         assert norm(lc["primary_product"]) in ranks
         assert lc["risk_or_opportunity"].strip()
-        assert lc["campaign_offer"].strip()
+        if lc["customer_segment"] != "REVOLVER":
+            assert lc["campaign_offer"].strip()
         assert lc["retention_upsell_strategy"].strip()
     live_detail = mem_store.get_customer(c0_id)
     assert live_detail is not None
     assert live_detail["risk_or_opportunity"].strip()
-    assert live_detail["campaign_offer"].strip()
+    if live_detail["primary_segment"] != "REVOLVER":
+        assert live_detail["campaign_offer"].strip()
     assert live_detail["retention_upsell_strategy"].strip()
     assert len(live_detail["accounts"]) >= 2
     for la in live_detail["accounts"]:
         assert la["risk_or_opportunity"].strip()
-        assert la["campaign_offer"].strip()
+        if la["customer_segment"] != "REVOLVER":
+            assert la["campaign_offer"].strip()
         assert la["retention_upsell_strategy"].strip()
 
     # Rolling live cycle_spend_chf >> credit_limit_chf must NOT inflate credit-limit utilization >100%
@@ -3279,9 +3286,19 @@ def test_issue39_separate_columns_risk_opportunity_campaign_strategy(tmp_path: P
     ]
     for kwargs in matrix_cases:
         out = derive(**kwargs)
+        is_non_paying_rev = (
+            kwargs.get("customer_segment") == "REVOLVER"
+            and (
+                kwargs.get("payment_class") == "DELINQUENT_DISTRESSED"
+                or float(kwargs.get("missed_or_late_rate", 0.0)) > 0.0
+            )
+        )
         for col_key in ("risk", "opportunity", "campaign_offer", "retention_upsell_strategy"):
             assert col_key in out, f"Missing {col_key} in derive_card_product_strategy({kwargs})"
-            assert str(out[col_key]).strip(), f"Empty {col_key} for {kwargs}"
+            if col_key == "campaign_offer" and is_non_paying_rev:
+                assert out[col_key] == "", f"Expected blank campaign_offer for non-paying Revolver {kwargs}"
+            else:
+                assert str(out[col_key]).strip(), f"Empty {col_key} for {kwargs}"
         assert out["risk"] != out["opportunity"]
 
     # 1.8x CHF scale invariance holds across all 4 separate fields
@@ -3312,20 +3329,23 @@ def test_issue39_separate_columns_risk_opportunity_campaign_strategy(tmp_path: P
     for a in ds["accounts"]:
         assert a["risk"].strip()
         assert a["opportunity"].strip()
-        assert a["campaign_offer"].strip()
+        if a["seg6"] != "REVOLVER":
+            assert a["campaign_offer"].strip()
         assert a["retention_upsell_strategy"].strip()
         assert a["risk"] != a["opportunity"]
 
     for c in ds["customers"]:
         assert c["risk"].strip()
         assert c["opportunity"].strip()
-        assert c["campaign_offer"].strip()
+        if c["seg6"] != "REVOLVER":
+            assert c["campaign_offer"].strip()
         assert c["retention_upsell_strategy"].strip()
         assert c["risk"] != c["opportunity"]
         for s in c["structures"]:
             assert s["risk"].strip()
             assert s["opportunity"].strip()
-            assert s["campaign_offer"].strip()
+            if s["seg6"] != "REVOLVER":
+                assert s["campaign_offer"].strip()
             assert s["retention_upsell_strategy"].strip()
 
     for details_key in ("segment_details", "rule_segment_details"):
@@ -3340,7 +3360,10 @@ def test_issue39_separate_columns_risk_opportunity_campaign_strategy(tmp_path: P
     cls_df = pd.read_csv(cli_out / "classifications.csv", keep_default_na=False)
     for col in ("risk", "opportunity", "campaign_offer", "retention_upsell_strategy"):
         assert col in cls_df.columns, f"Missing {col} in classifications.csv"
-        assert (cls_df[col].str.strip() != "").all()
+        if col == "campaign_offer":
+            assert (cls_df.loc[cls_df["customer_segment"] != "REVOLVER", col].str.strip() != "").all()
+        else:
+            assert (cls_df[col].str.strip() != "").all()
 
     mem_store = InMemoryEventStore()
     mem_store.import_dataset_zip(ds_dir)
@@ -3350,20 +3373,23 @@ def test_issue39_separate_columns_risk_opportunity_campaign_strategy(tmp_path: P
         view_obj = CustomerSegmentView.from_dict(lc)
         assert view_obj.risk.strip()
         assert view_obj.opportunity.strip()
-        assert view_obj.campaign_offer.strip()
+        if view_obj.customer_segment != "REVOLVER":
+            assert view_obj.campaign_offer.strip()
         assert view_obj.retention_upsell_strategy.strip()
     detail_dict = mem_store.get_customer(live_custs[0]["customer_id"])
     assert detail_dict is not None
     detail_obj = CustomerDetailResponse.from_dict(detail_dict)
     assert detail_obj.risk.strip()
     assert detail_obj.opportunity.strip()
-    assert detail_obj.campaign_offer.strip()
+    if detail_obj.primary_segment != "REVOLVER":
+        assert detail_obj.campaign_offer.strip()
     assert detail_obj.retention_upsell_strategy.strip()
     for la in detail_obj.accounts:
         assert isinstance(la, CustomerAccountRecord)
         assert la.risk.strip()
         assert la.opportunity.strip()
-        assert la.campaign_offer.strip()
+        if la.customer_segment != "REVOLVER":
+            assert la.campaign_offer.strip()
         assert la.retention_upsell_strategy.strip()
 
     # Live Customer DB HTML table headers include separate columns
@@ -3899,5 +3925,318 @@ if (badge("TRANSACTOR").includes("data-seg-icon=")) {{
     harness_p.write_text(js_harness, encoding="utf-8")
     proc = subprocess.run([node_bin, str(harness_p)], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"Customer segment icons JS check failed:\n{proc.stderr}"
+
+
+def test_issue40_individual_customer_ai_suggested_offers_by_segment(tmp_path: Path) -> None:
+    """Issue #40: Segment-specific AI suggested offers on individual customer (1 or max 2; blank for non-paying Revolver)."""
+    from hackathon.report.live_ui import render_live_js
+    from hackathon.store import InMemoryEventStore
+    from hackathon.store import protocol as store_proto
+
+    derive = store_proto.derive_card_product_strategy
+
+    def _split_offers(res: dict[str, object]) -> list[str]:
+        assert "suggested_offers" in res, "derive_card_product_strategy must return suggested_offers"
+        offers = list(res["suggested_offers"])  # type: ignore[arg-type]
+        joined = " · ".join(offers)
+        assert res["campaign_offer"] == joined
+        assert len(offers) <= 2, f"Expected max 2 offers, got {len(offers)}: {offers}"
+        return offers
+
+    # 1. Traveller: Extra miles on every purchase, hotel booking discounts, reduced foreign transaction fees, or travel insurance
+    traveller_allowed = {
+        "Extra miles on every purchase",
+        "Hotel booking discounts",
+        "Reduced foreign transaction fees",
+        "Travel insurance",
+    }
+    tr_uninsured_fx = derive(
+        product="GOLD",
+        customer_segment="TRAVEL_ORIENTED",
+        payment_class="TRANSACTOR",
+        spend_persona="AFFLUENT_TRAVEL_FX",
+        fx_txn_share=0.52,
+        hotel_spend_share=0.10,
+        has_travel_insurance=False,
+    )
+    offers_tr1 = _split_offers(tr_uninsured_fx)
+    assert 1 <= len(offers_tr1) <= 2
+    assert set(offers_tr1) <= traveller_allowed
+    assert "Travel insurance" in offers_tr1
+    assert "Reduced foreign transaction fees" in offers_tr1
+
+    tr_insured_hotel = derive(
+        product="GOLD",
+        customer_segment="TRAVEL_ORIENTED",
+        payment_class="TRANSACTOR",
+        spend_persona="AFFLUENT_TRAVEL_FX",
+        fx_txn_share=0.58,
+        hotel_spend_share=0.26,
+        has_travel_insurance=True,
+    )
+    offers_tr2 = _split_offers(tr_insured_hotel)
+    assert 1 <= len(offers_tr2) <= 2
+    assert set(offers_tr2) <= traveller_allowed
+    assert "Travel insurance" not in offers_tr2
+    assert "Hotel booking discounts" in offers_tr2
+    assert "Reduced foreign transaction fees" in offers_tr2
+
+    tr_domestic_miles = derive(
+        product="SILVER",
+        customer_segment="TRAVEL_ORIENTED",
+        payment_class="TRANSACTOR",
+        spend_persona="EVERYDAY_DOMESTIC",
+        trajectory_class="STABLE",
+        utilization=0.12,
+        fx_txn_share=0.05,
+        hotel_spend_share=0.04,
+        has_travel_insurance=True,
+    )
+    offers_tr3 = _split_offers(tr_domestic_miles)
+    assert offers_tr3 == ["Extra miles on every purchase"]
+
+    # 2. High-value customer: Bonus points, card product upgrades, credit limit increase subject to eligibility, or reduced FX fees
+    hv_gold_fx = derive(
+        product="GOLD",
+        customer_segment="HIGH_VALUE_HIGH_ENGAGEMENT",
+        payment_class="TRANSACTOR",
+        spend_persona="AFFLUENT_TRAVEL_FX",
+        trajectory_class="GROWING",
+        utilization=0.32,
+        fx_txn_share=0.35,
+    )
+    offers_hv1 = _split_offers(hv_gold_fx)
+    assert len(offers_hv1) == 2
+    assert any("upgrade" in o.lower() and "Diamond" in o for o in offers_hv1)
+    assert "Reduced foreign transaction fees" in offers_hv1
+
+    hv_silver_headroom = derive(
+        product="SILVER",
+        customer_segment="HIGH_VALUE_HIGH_ENGAGEMENT",
+        payment_class="TRANSACTOR",
+        trajectory_class="STABLE",
+        utilization=0.64,
+        fx_txn_share=0.02,
+    )
+    offers_hv2 = _split_offers(hv_silver_headroom)
+    assert len(offers_hv2) == 2
+    assert any("upgrade" in o.lower() and "Gold" in o for o in offers_hv2)
+    assert any("credit limit increase" in o.lower() for o in offers_hv2)
+
+    hv_ineligible = derive(
+        product="GOLD",
+        customer_segment="HIGH_VALUE_HIGH_ENGAGEMENT",
+        payment_class="CHRONIC_REVOLVER",
+        trajectory_class="EMERGING_STRESS",
+        utilization=0.72,
+        missed_or_late_rate=0.15,
+        fx_txn_share=0.05,
+    )
+    offers_hv3 = _split_offers(hv_ineligible)
+    assert 1 <= len(offers_hv3) <= 2
+    assert hv_ineligible["upgrade_target_product"] == ""
+    assert not any("upgrade" in o.lower() for o in offers_hv3)
+    assert not any("limit increase" in o.lower() for o in offers_hv3)
+    assert any("bonus points" in o.lower() for o in offers_hv3)
+
+    # 3. Frequent shopper: Discount coupons for relevant products or family rewards
+    fs_solo = derive(
+        product="CLASSIC",
+        customer_segment="FREQUENT_SHOPPERS",
+        payment_class="TRANSACTOR",
+        has_family_cards=False,
+        top_spend_category="E-commerce",
+    )
+    offers_fs1 = _split_offers(fs_solo)
+    assert len(offers_fs1) == 1
+    assert "discount coupons" in offers_fs1[0].lower()
+    assert "E-commerce" in offers_fs1[0]
+
+    fs_family = derive(
+        product="SILVER",
+        customer_segment="FREQUENT_SHOPPERS",
+        payment_class="TRANSACTOR",
+        has_family_cards=True,
+        top_spend_category="Groceries",
+    )
+    offers_fs2 = _split_offers(fs_family)
+    assert len(offers_fs2) == 2
+    assert any("discount coupons" in o.lower() and "Groceries" in o for o in offers_fs2)
+    assert "Family rewards" in offers_fs2
+
+    # Sanitization guard: Gambling / ATM / Uncategorized never echoed as coupon or preference discount
+    fs_gambling_cat = derive(
+        product="CLASSIC",
+        customer_segment="FREQUENT_SHOPPERS",
+        payment_class="TRANSACTOR",
+        has_family_cards=False,
+        top_spend_category="Gambling",
+    )
+    assert "gambling" not in fs_gambling_cat["campaign_offer"].lower()
+
+    # 4. Revolver: Suggest a product upsell if the customer is making payments; otherwise, leave blank
+    rev_paying = derive(
+        product="CLASSIC",
+        customer_segment="REVOLVER",
+        payment_class="CHRONIC_REVOLVER",
+        utilization=0.74,
+        missed_or_late_rate=0.0,
+        payment_ratio=0.06,
+        payment_history="MMMMBMMMMMMMZZZZZZZZZZZZ",
+    )
+    offers_rev_ok = _split_offers(rev_paying)
+    assert len(offers_rev_ok) == 1
+    assert "upsell" in offers_rev_ok[0].lower()
+    assert "Silver" in offers_rev_ok[0]
+
+    for non_paying_kwargs in (
+        {"payment_class": "DELINQUENT_DISTRESSED", "missed_or_late_rate": 0.25, "utilization": 0.85},
+        {"payment_class": "CHRONIC_REVOLVER", "missed_or_late_rate": 0.08, "utilization": 0.80},
+        {"payment_class": "CHRONIC_REVOLVER", "missed_or_late_rate": 0.0, "payment_history": "MMM1MMMMMMMMZZZZZZZZZZZZ", "utilization": 0.80},
+        {"payment_class": "CHRONIC_REVOLVER", "missed_or_late_rate": 0.0, "payment_ratio": 0.0, "utilization": 0.80},
+        {"payment_class": "CHRONIC_REVOLVER", "missed_or_late_rate": 0.0, "is_closed": True, "utilization": 0.50},
+    ):
+        rev_blank = derive(product="GOLD", customer_segment="REVOLVER", **non_paying_kwargs)
+        assert _split_offers(rev_blank) == []
+        assert rev_blank["campaign_offer"] == ""
+
+    # 5. Declining customer: Personalized retention offer, bonus points, or time-limited discount based on previous spending preferences
+    dec_gold_groc = derive(
+        product="GOLD",
+        customer_segment="DECLINING_ACTIVITY",
+        payment_class="TRANSACTOR",
+        trajectory_class="SILENT_ATTRITION",
+        utilization=0.11,
+        top_spend_category="Groceries",
+    )
+    offers_dec1 = _split_offers(dec_gold_groc)
+    assert 1 <= len(offers_dec1) <= 2
+    assert any("personalized retention offer" in o.lower() for o in offers_dec1)
+    assert any("time-limited discount" in o.lower() and "Groceries" in o for o in offers_dec1)
+
+    dec_silver_ecom = derive(
+        product="SILVER",
+        customer_segment="DECLINING_ACTIVITY",
+        payment_class="TRANSACTOR",
+        trajectory_class="SILENT_ATTRITION",
+        utilization=0.14,
+        top_spend_category="E-commerce",
+    )
+    offers_dec2 = _split_offers(dec_silver_ecom)
+    assert 1 <= len(offers_dec2) <= 2
+    assert any("time-limited discount" in o.lower() and "E-commerce" in o for o in offers_dec2)
+    assert any("bonus points" in o.lower() for o in offers_dec2)
+    assert dec_gold_groc["campaign_offer"] != dec_silver_ecom["campaign_offer"]
+
+    # 6. 1.8x CHF inflation invariance across all 5 segments
+    for seg_code in (
+        "TRAVEL_ORIENTED",
+        "HIGH_VALUE_HIGH_ENGAGEMENT",
+        "FREQUENT_SHOPPERS",
+        "REVOLVER",
+        "DECLINING_ACTIVITY",
+    ):
+        s_a = derive(
+            product="GOLD",
+            customer_segment=seg_code,
+            payment_class="TRANSACTOR" if seg_code != "REVOLVER" else "CHRONIC_REVOLVER",
+            utilization=3600.0 / 10000.0,
+            fx_txn_share=1800.0 / 3600.0,
+            hotel_spend_share=900.0 / 3600.0,
+            payment_ratio=180.0 / 3600.0,
+            top_spend_category="Retail",
+        )
+        s_b = derive(
+            product="GOLD",
+            customer_segment=seg_code,
+            payment_class="TRANSACTOR" if seg_code != "REVOLVER" else "CHRONIC_REVOLVER",
+            utilization=(3600.0 * 1.8) / (10000.0 * 1.8),
+            fx_txn_share=(1800.0 * 1.8) / (3600.0 * 1.8),
+            hotel_spend_share=(900.0 * 1.8) / (3600.0 * 1.8),
+            payment_ratio=(180.0 * 1.8) / (3600.0 * 1.8),
+            top_spend_category="Retail",
+        )
+        assert s_a == s_b
+
+    # 7. End-to-end Recession Stress dataset: 1..2 offer cap + paying vs non-paying Revolver parity across Dashboard, CLI, and Live DB
+    ds_dir = tmp_path / "issue40_recession"
+    generate_dataset(
+        customers_n=60, months=12, end_ym="2026-11", seed=2040, out_dir=ds_dir, scenario="recession-stress"
+    )
+    bundle = load_dataset(ds_dir)
+    res = CustomerClassifier(seed=2040).fit_predict(bundle)
+    html = render_dashboard_html(datasets={"Recession": (bundle, res)})
+    ds = _extract_embedded_data(html)["datasets"]["Recession"]
+
+    rev_paying_seen = 0
+    rev_blank_seen = 0
+    for rec_list in (ds["accounts"], ds["customers"]):
+        for item in rec_list:
+            offers_i = item["suggested_offers"]
+            assert isinstance(offers_i, list)
+            assert len(offers_i) <= 2
+            assert item["campaign_offer"] == " · ".join(offers_i)
+            if item["seg6"] == "REVOLVER":
+                if item["campaign_offer"] == "":
+                    assert offers_i == []
+                    rev_blank_seen += 1
+                else:
+                    assert len(offers_i) == 1
+                    assert "upsell" in item["campaign_offer"].lower()
+                    rev_paying_seen += 1
+            else:
+                assert 1 <= len(offers_i) <= 2
+    assert rev_paying_seen > 0, "Expected at least one paying Revolver receiving a product upsell"
+    assert rev_blank_seen > 0, "Expected at least one non-paying Revolver with blank campaign_offer"
+
+    cli_out = tmp_path / "issue40_cli"
+    assert cli_main(["--in", str(ds_dir), "--out", str(cli_out), "--no-dashboard"]) == 0
+    cls_df = pd.read_csv(cli_out / "classifications.csv", keep_default_na=False)
+    ph_map = dict(zip(bundle.accounts["account_id"], bundle.accounts["payment_history"], strict=False))
+    for _, r in cls_df.iterrows():
+        aid_k = str(r["account_id"])
+        off_str = str(r["campaign_offer"])
+        parts = [p for p in off_str.split(" · ") if p] if off_str else []
+        assert len(parts) <= 2
+        if r["customer_segment"] == "REVOLVER":
+            paying = store_proto.is_customer_making_payments(
+                payment_class=str(r["payment_class"]),
+                missed_or_late_rate=float(res.feature_matrix.loc[aid_k, "missed_or_late_rate"]),
+                payment_ratio=float(res.feature_matrix.loc[aid_k, "median_pay_ratio"]),
+                payment_history=str(ph_map.get(aid_k, "")),
+                utilization=float(res.feature_matrix.loc[aid_k, "median_utilization"]),
+            )
+            if not paying:
+                assert off_str == ""
+            else:
+                assert len(parts) == 1
+                assert "upsell" in off_str.lower()
+        else:
+            assert 1 <= len(parts) <= 2
+
+    # Live EventStore + live_ui.py blank-offer rendering (must NOT fall back to recommended_action when campaign_offer == "")
+    mem_store = InMemoryEventStore()
+    mem_store.import_dataset_zip(ds_dir)
+    mem_store.upsert_account_states(
+        [
+            {
+                "account_id": str(r["account_id"]),
+                "customer_segment": str(r["customer_segment"]),
+                "payment_class": str(r["payment_class"]),
+                "spend_persona": str(r["spend_persona"]),
+                "trajectory_class": str(r["trajectory_class"]),
+                "cycle_spend_chf": 450.0,
+                "updated_ts_ms": 1_781_524_810_000,
+            }
+            for _, r in cls_df.iterrows()
+        ]
+    )
+    live_rev = mem_store.list_customers(segment="REVOLVER", limit=100)["customers"]
+    assert any(c["campaign_offer"] == "" for c in live_rev)
+    assert any("upsell" in c["campaign_offer"].lower() for c in live_rev if c["campaign_offer"])
+
+    live_js = render_live_js()
+    assert 'hasOwnProperty.call(c, "campaign_offer")' in live_js
+
 
 

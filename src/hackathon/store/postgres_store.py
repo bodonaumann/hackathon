@@ -46,6 +46,7 @@ from hackathon.store.protocol import (
     encode_notify_payload,
     iter_canonical_csv_tables,
     preaggregate_rollups,
+    summarize_organic_spend_preferences,
     synthesize_customer_contact,
     ts_to_cycle_ym,
     validate_customer_list_args,
@@ -1528,7 +1529,9 @@ class PostgresStore:
                        a.credit_limit_amt::float8, a.current_balance_chf::float8,
                        COALESCE(a.fixed_payment_code, 'FULL'), COALESCE(a.segment_code, 'PRIVATE'),
                        COALESCE(a.open_date::text, ''), COALESCE(a.auto_status_code, ''),
-                       a.number_active_cards, ls.state_json
+                       a.number_active_cards, ls.state_json,
+                       COALESCE(a.manual_status_code, ''), COALESCE(a.payment_history, ''),
+                       COALESCE(a.travel_insurance_flag::text, '')
                 FROM accounts_chf AS a
                 LEFT JOIN account_live_state AS ls ON ls.account_id = a.account_id
                 WHERE a.customer_id = %s
@@ -1543,6 +1546,16 @@ class PostgresStore:
                 JOIN accounts AS a ON a.account_id = c.account_id
                 WHERE a.customer_id = %s
                 ORDER BY c.card_id ASC
+                """,
+                (customer_id,),
+            ).fetchall()
+            spend_rows = conn.execute(
+                """
+                SELECT ct.account_id, ct.txn_type_code, COALESCE(ct.mcc, ''), SUM(ct.posting_amount)::float8
+                FROM cleared_transactions AS ct
+                JOIN accounts AS a ON a.account_id = ct.account_id
+                WHERE a.customer_id = %s AND ct.posting_amount > 0
+                GROUP BY ct.account_id, ct.txn_type_code, ct.mcc
                 """,
                 (customer_id,),
             ).fetchall()
@@ -1563,7 +1576,9 @@ class PostgresStore:
                        a.credit_limit_amt::float8, a.current_balance_chf::float8,
                        COALESCE(a.fixed_payment_code, 'FULL'), COALESCE(a.segment_code, 'PRIVATE'),
                        COALESCE(a.open_date::text, ''), COALESCE(a.auto_status_code, ''),
-                       a.number_active_cards, ls.state_json
+                       a.number_active_cards, ls.state_json,
+                       COALESCE(a.manual_status_code, ''), COALESCE(a.payment_history, ''),
+                       COALESCE(a.travel_insurance_flag::text, '')
                 FROM accounts_chf AS a
                 LEFT JOIN account_live_state AS ls ON ls.account_id = a.account_id
                 ORDER BY a.account_id ASC
@@ -1576,6 +1591,31 @@ class PostgresStore:
                 ORDER BY card_id ASC
                 """
             ).fetchall()
+            spend_rows = conn.execute(
+                """
+                SELECT account_id, txn_type_code, COALESCE(mcc, ''), SUM(posting_amount)::float8
+                FROM cleared_transactions
+                WHERE posting_amount > 0
+                GROUP BY account_id, txn_type_code, mcc
+                """
+            ).fetchall()
+
+        mcc_rows = conn.execute(
+            "SELECT mcc, COALESCE(NULLIF(group_name, ''), category_name, '') FROM merchant_categories"
+        ).fetchall()
+        mcc_map = {str(mr[0]).strip(): str(mr[1]).strip() for mr in mcc_rows if str(mr[0]).strip()}
+        prefs_by_aid = summarize_organic_spend_preferences(
+            [
+                {
+                    "account_id": str(sr[0]),
+                    "txn_type_code": str(sr[1]),
+                    "mcc": str(sr[2]),
+                    "posting_amount": float(sr[3]),
+                }
+                for sr in spend_rows
+            ],
+            mcc_map,
+        )
 
         cards_by_acct: dict[str, list[dict[str, Any]]] = {}
         for cr in card_rows:
@@ -1626,9 +1666,13 @@ class PostgresStore:
                     "open_date": ar[7],
                     "auto_status_code": ar[8],
                     "number_active_cards": int(ar[9]),
+                    "manual_status_code": ar[11],
+                    "payment_history": ar[12],
+                    "travel_insurance_flag": ar[13],
                 },
                 dict(ar[10]) if isinstance(ar[10], dict) else None,
                 cards_by_acct.get(aid, []),
+                spend_pref=prefs_by_aid.get(aid),
             )
             accounts_by_cid.setdefault(cid, []).append(arec)
         return customers_by_id, accounts_by_cid, cards_by_acct

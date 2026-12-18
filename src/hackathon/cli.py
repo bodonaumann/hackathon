@@ -23,6 +23,7 @@ from hackathon.store.protocol import (
     TOKEN_USED_LABEL,
     derive_card_product_strategy,
     resolve_primary_card_product,
+    summarize_organic_spend_preferences,
 )
 
 
@@ -224,15 +225,61 @@ def main(argv: list[str] | None = None) -> int:
                 if aid_k:
                     cards_by_aid.setdefault(aid_k, []).append(crow)
         man_st_by_aid: dict[str, str] = {}
-        if not bundle.accounts.empty and {"account_id", "manual_status_code"} <= set(bundle.accounts.columns):
-            man_st_by_aid = {
-                str(a): str(st or "").strip().upper()
-                for a, st in zip(
-                    bundle.accounts["account_id"],
-                    bundle.accounts["manual_status_code"],
-                    strict=False,
+        ph_by_aid: dict[str, str] = {}
+        ti_by_aid: dict[str, bool] = {}
+        fam_by_aid: dict[str, bool] = {}
+        if not bundle.accounts.empty and "account_id" in bundle.accounts.columns:
+            for arow in bundle.accounts.to_dict(orient="records"):
+                aid_k = str(arow.get("account_id") or "").strip()
+                if not aid_k:
+                    continue
+                man_st_by_aid[aid_k] = str(arow.get("manual_status_code") or "").strip().upper()
+                ph_by_aid[aid_k] = str(arow.get("payment_history") or "").strip().upper()[:24]
+                ti_s = str(arow.get("travel_insurance_flag") or "").strip().lower()
+                ti_by_aid[aid_k] = ti_s in {"1", "true", "t", "yes", "y"}
+                seg_s = str(arow.get("segment_code") or "PRIVATE").strip().upper()
+                at_s = str(arow.get("account_type_code") or "0001").strip().upper()
+                n_c = len(cards_by_aid.get(aid_k, []))
+                fam_by_aid[aid_k] = seg_s != "COMMERCIAL" and (
+                    n_c > 1 or at_s in {"0002", "0003", "2.KA", "ZUKA"}
                 )
-            }
+        mcc_map: dict[str, str] = {}
+        if not bundle.merchant_categories.empty and "mcc" in bundle.merchant_categories.columns:
+            for mrow in bundle.merchant_categories.to_dict(orient="records"):
+                mk = str(mrow.get("mcc") or "").strip()
+                if mk:
+                    mcc_map[mk] = str(mrow.get("group_name") or mrow.get("category_name") or "").strip()
+        prefs_by_aid: dict[str, dict[str, object]] = {}
+        if not bundle.transactions.empty and "account_id" in bundle.transactions.columns:
+            tx_df = bundle.transactions
+            org_tx = (
+                tx_df[tx_df["txn_role"].astype(str) == "organic_spend"]
+                if "txn_role" in tx_df.columns
+                else tx_df
+            )
+            if not org_tx.empty and "mcc" in org_tx.columns:
+                amt_col = "posting_amount_clean" if "posting_amount_clean" in org_tx.columns else "posting_amount"
+                grp_tx = (
+                    org_tx.assign(
+                        _aid=org_tx["account_id"].astype(str).str.strip(),
+                        _mcc=org_tx["mcc"].astype(str).str.strip(),
+                        _amt=org_tx[amt_col].astype(float),
+                    )
+                    .groupby(["_aid", "_mcc"], as_index=False)["_amt"]
+                    .sum()
+                )
+                prefs_by_aid = summarize_organic_spend_preferences(
+                    [
+                        {
+                            "account_id": str(r["_aid"]),
+                            "txn_role": "organic_spend",
+                            "mcc": str(r["_mcc"]),
+                            "posting_amount": float(r["_amt"]),
+                        }
+                        for r in grp_tx.to_dict(orient="records")
+                    ],
+                    mcc_map,
+                )
 
         c_prods: list[str] = []
         upg_prods: list[str] = []
@@ -247,7 +294,10 @@ def main(argv: list[str] | None = None) -> int:
             p_curr, _ = resolve_primary_card_product(cards_by_aid.get(aid_s, []), fallback=fb_prod)
             util_v = float(feat_df.loc[aid_s, "median_utilization"]) if aid_s in feat_df.index else 0.0
             late_v = float(feat_df.loc[aid_s, "missed_or_late_rate"]) if aid_s in feat_df.index else 0.0
+            fx_v = float(feat_df.loc[aid_s, "fx_txn_share"]) if aid_s in feat_df.index else 0.0
+            payr_v = float(feat_df.loc[aid_s, "median_pay_ratio"]) if aid_s in feat_df.index else None
             fp_v = str(ctx_df.loc[aid_s, "fixed_payment_code"]) if aid_s in ctx_df.index else "FULL"
+            apref = prefs_by_aid.get(aid_s, {})
             strat = derive_card_product_strategy(
                 product=p_curr,
                 customer_segment=str(r_dict.get("customer_segment") or "DINING_EVERYDAY"),
@@ -258,6 +308,13 @@ def main(argv: list[str] | None = None) -> int:
                 missed_or_late_rate=late_v,
                 fixed_payment_code=fp_v,
                 is_closed=(man_st_by_aid.get(aid_s, "") == "CLOS"),
+                fx_txn_share=fx_v,
+                hotel_spend_share=float(apref.get("hotel_spend_share") or 0.0),  # type: ignore[arg-type]
+                has_travel_insurance=ti_by_aid.get(aid_s, False),
+                has_family_cards=fam_by_aid.get(aid_s, False),
+                top_spend_category=str(apref.get("top_spend_category") or ""),
+                payment_ratio=payr_v,
+                payment_history=ph_by_aid.get(aid_s, ""),
             )
             c_prods.append(strat["current_product"])
             upg_prods.append(strat["upgrade_target_product"])

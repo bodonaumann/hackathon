@@ -34,7 +34,9 @@ from hackathon.store.protocol import (
     TOKEN_USED_LABEL,
     derive_card_product_strategy,
     normalize_card_product,
+    pool_spend_preferences,
     resolve_primary_card_product,
+    summarize_organic_spend_preferences,
 )
 
 SEGMENT_DESCRIPTIONS: dict[str, str] = {
@@ -845,6 +847,15 @@ def _build_customer_structures(
     acct_non_plastic_txns: dict[str, int] = {}
     acct_tok_stats: dict[str, tuple[int, int, float, float]] = {}
     plastic_tok_stats: dict[str, tuple[int, int, float, float]] = {}
+    mcc_group_name_map: dict[str, str] = {}
+    if not bundle.merchant_categories.empty and "mcc" in bundle.merchant_categories.columns:
+        for mrow in bundle.merchant_categories.itertuples(index=False):
+            mk = str(getattr(mrow, "mcc", "") or "").strip()
+            if mk:
+                mcc_group_name_map[mk] = str(
+                    getattr(mrow, "group_name", "") or getattr(mrow, "category_name", "") or ""
+                ).strip()
+    acct_spend_prefs: dict[str, dict[str, Any]] = {}
     if not bundle.transactions.empty and "account_id" in bundle.transactions.columns:
         tx_all = bundle.transactions
         org_all = (
@@ -857,6 +868,25 @@ def _build_customer_structures(
             o_amt = pd.to_numeric(org_all[amt_c], errors="coerce").fillna(0.0).astype(float)
             o_tok = resolve_wallet_ids(org_all) != ""
             o_aid = org_all["account_id"].astype(str).str.strip()
+            if "mcc" in org_all.columns:
+                o_mcc = org_all["mcc"].astype(str).str.strip()
+                pref_grp = (
+                    pd.DataFrame({"aid": o_aid, "mcc": o_mcc, "amt": o_amt})
+                    .groupby(["aid", "mcc"], as_index=False, sort=False)["amt"]
+                    .sum()
+                )
+                acct_spend_prefs = summarize_organic_spend_preferences(
+                    [
+                        {
+                            "account_id": str(r.aid),
+                            "txn_role": "organic_spend",
+                            "mcc": str(r.mcc),
+                            "posting_amount": float(r.amt),
+                        }
+                        for r in pref_grp.itertuples(index=False)
+                    ],
+                    mcc_group_name_map,
+                )
             tok_df = pd.DataFrame({"aid": o_aid, "tok": o_tok, "amt": o_amt})
             for (aid_k, is_t), grp_t in tok_df.groupby(["aid", "tok"], sort=False):
                 if not aid_k:
@@ -1377,6 +1407,28 @@ def _build_customer_structures(
         c_prod_sum, _ = resolve_primary_card_product(
             pool_cards_all if pool_cards_all else all_cards_all, fallback=lead_prod_fb
         )
+        c_top_cat_sum, c_hotel_share_sum = pool_spend_preferences(
+            pool_aids if pool_aids else all_linked_aids,
+            acct_spend_prefs,
+        )
+        c_fx_sum = max(
+            (float(feat.loc[a, "fx_txn_share"]) for a in valid_linked if a in feat.index),
+            default=0.0,
+        )
+        c_payr_sum = (
+            min(float(feat.loc[a, "median_pay_ratio"]) for a in valid_linked if a in feat.index)
+            if any(a in feat.index for a in valid_linked)
+            else None
+        )
+        c_ti_sum = any(bool(acct_meta.get(a, {}).get("ti", False)) for a in all_linked_aids)
+        c_ph_sum = "".join(acct_meta.get(a, {}).get("ph", "") for a in all_linked_aids)[:24]
+        c_fam_sum = any(
+            acct_meta.get(a, {}).get("struct_type") != "COMMERCIAL" for a in all_linked_aids
+        ) and (
+            len(all_cards_all) > 1
+            or len(all_linked_aids) > 1
+            or any(len(holders_by_acct.get(a, set())) > 1 for a in all_linked_aids)
+        )
         c_strat_sum = derive_card_product_strategy(
             product=c_prod_sum,
             customer_segment=primary_seg_by_cid[cid],
@@ -1387,6 +1439,13 @@ def _build_customer_structures(
             missed_or_late_rate=late_max_all,
             fixed_payment_code="FULL" if is_hidden_all else c_fp,
             is_closed=all_closed_all,
+            fx_txn_share=c_fx_sum,
+            hotel_spend_share=c_hotel_share_sum,
+            has_travel_insurance=c_ti_sum,
+            has_family_cards=c_fam_sum,
+            top_spend_category=c_top_cat_sum,
+            payment_ratio=c_payr_sum,
+            payment_history=c_ph_sum,
         )
         cust_summary_by_cid[cid] = {
             "name": cust_info.get(cid, {}).get("name", cid),
@@ -1501,6 +1560,9 @@ def _build_customer_structures(
             "token_status": TOKEN_USED_LABEL if a_tok_used else CARD_USED_LABEL,
             "token_used_txns": int(a_tok_cnt),
             "card_used_txns": int(a_card_cnt),
+            "ti": bool(m.get("ti", False)),
+            "top_spend_category": str(acct_spend_prefs.get(aid, {}).get("top_spend_category") or ""),
+            "hotel_spend_share": float(acct_spend_prefs.get(aid, {}).get("hotel_spend_share") or 0.0),
         }
 
     # 7. Customer drill-down records for all customers linked to sampled accounts
@@ -1535,6 +1597,7 @@ def _build_customer_structures(
                 "util": 0.0,
                 "payr": 1.0,
                 "late": 0.0,
+                "fx": 0.0,
                 "fp": m.get("fp", "FULL"),
                 "why": "",
             }
@@ -1557,6 +1620,7 @@ def _build_customer_structures(
             "util": round(float(f_row["median_utilization"]), 3),
             "payr": round(float(f_row["median_pay_ratio"]), 3),
             "late": round(float(f_row["missed_or_late_rate"]), 3),
+            "fx": round(float(f_row["fx_txn_share"]), 3),
             "fp": str(c_row["fixed_payment_code"]),
             "why": _plain_why(p_row, f_row),
         }
@@ -1612,6 +1676,14 @@ def _build_customer_structures(
             acct_plastic_txns = sum(int(card.get("total_txns", 0)) for card in acards)
             fb_s_prod = str(ctx.loc[aid, "product"]) if aid in ctx.index else "Classic"
             s_card_prod, s_card_prods = resolve_primary_card_product(acards, fallback=fb_s_prod)
+            s_pref = acct_spend_prefs.get(aid, {})
+            s_cc = ah.get("card_counts", {"HAKA": 0, "2.KA": 0, "ZUKA": 0})
+            s_has_fam = ah.get("struct_type", "PRIVATE") != "COMMERCIAL" and (
+                len(acards) > 1
+                or len(holders_by_acct.get(aid, set())) > 1
+                or int(s_cc.get("2.KA", 0)) > 0
+                or int(s_cc.get("ZUKA", 0)) > 0
+            )
             s_strat = derive_card_product_strategy(
                 product=s_card_prod,
                 customer_segment=ps["seg6"],
@@ -1622,6 +1694,13 @@ def _build_customer_structures(
                 missed_or_late_rate=ps["late"],
                 fixed_payment_code=fp_v or "FULL",
                 is_closed=acct_is_closed,
+                fx_txn_share=ps["fx"],
+                hotel_spend_share=float(s_pref.get("hotel_spend_share") or 0.0),
+                has_travel_insurance=bool(m.get("ti", False)),
+                has_family_cards=s_has_fam,
+                top_spend_category=str(s_pref.get("top_spend_category") or ""),
+                payment_ratio=ps["payr"],
+                payment_history=m.get("ph", ""),
             )
             structures.append({
                 "aid": aid,
@@ -1675,6 +1754,7 @@ def _build_customer_structures(
                 "risk": s_strat["risk"],
                 "opportunity": s_strat["opportunity"],
                 "risk_or_opportunity": s_strat["risk_or_opportunity"],
+                "suggested_offers": list(s_strat["suggested_offers"]),
                 "campaign_offer": s_strat["campaign_offer"],
                 "retention_upsell_strategy": s_strat["retention_upsell_strategy"],
                 "cards": acards,
@@ -1794,6 +1874,20 @@ def _build_customer_structures(
             else [{"product": s.get("card_product", "Classic")} for s in structures],
             fallback=c_primary_prod,
         )
+        c_top_cat, c_hotel_share = pool_spend_preferences(
+            [s["aid"] for s in primary_pool],
+            acct_spend_prefs,
+        )
+        c_fx_peak = round(max((float(ps["fx"]) for _, _, ps in acct_summaries), default=0.0), 3)
+        c_payr_min = round(min(s["payr"] for s in structures), 3)
+        c_has_ti = any(bool(s["ti"]) for s in structures)
+        c_ph_all = "".join(str(s.get("ph") or "") for s in structures)[:24]
+        c_has_fam = any(s["struct_type"] != "COMMERCIAL" for s in structures) and (
+            multi_card
+            or has_coholders
+            or cust_card_counts["2.KA"] > 0
+            or cust_card_counts["ZUKA"] > 0
+        )
         c_strat = derive_card_product_strategy(
             product=c_primary_prod,
             customer_segment=lead["seg6"],
@@ -1804,6 +1898,13 @@ def _build_customer_structures(
             missed_or_late_rate=cust_late_max,
             fixed_payment_code="FULL" if is_hidden else (lead["fp"] or "FULL"),
             is_closed=all_closed_flag,
+            fx_txn_share=c_fx_peak,
+            hotel_spend_share=c_hotel_share,
+            has_travel_insurance=c_has_ti,
+            has_family_cards=c_has_fam,
+            top_spend_category=c_top_cat,
+            payment_ratio=c_payr_min,
+            payment_history=c_ph_all,
         )
 
         cs_tok = cust_summary_by_cid.get(cid, {})
@@ -1872,6 +1973,7 @@ def _build_customer_structures(
             "risk": c_strat["risk"],
             "opportunity": c_strat["opportunity"],
             "risk_or_opportunity": c_strat["risk_or_opportunity"],
+            "suggested_offers": list(c_strat["suggested_offers"]),
             "campaign_offer": c_strat["campaign_offer"],
             "retention_upsell_strategy": c_strat["retention_upsell_strategy"],
             "why": lead["why"],
@@ -3087,8 +3189,17 @@ def _serialize_dataset(
         a_prods_held = list(lm.get("card_products") or [a_prod_curr])
         a_util = round(float(f_row["median_utilization"]), 3)
         a_late = round(float(f_row["missed_or_late_rate"]), 3)
+        a_payr = round(float(f_row["median_pay_ratio"]), 3)
+        a_fx = round(float(f_row["fx_txn_share"]), 3)
         a_fp = str(c_row["fixed_payment_code"])
         a_closed = bool(lm.get("is_closed", False))
+        a_cc = lm.get("card_counts", {"HAKA": 0, "2.KA": 0, "ZUKA": 0})
+        a_has_fam = lm.get("struct_type", "PRIVATE") != "COMMERCIAL" and (
+            int(lm.get("cards_n", 0)) > 1
+            or int(lm.get("holders_n", 0)) > 1
+            or int(a_cc.get("2.KA", 0)) > 0
+            or int(a_cc.get("ZUKA", 0)) > 0
+        )
         a_strat = derive_card_product_strategy(
             product=a_prod_curr,
             customer_segment=str(row["customer_segment"]),
@@ -3099,6 +3210,13 @@ def _serialize_dataset(
             missed_or_late_rate=a_late,
             fixed_payment_code=a_fp,
             is_closed=a_closed,
+            fx_txn_share=a_fx,
+            hotel_spend_share=float(lm.get("hotel_spend_share", 0.0)),
+            has_travel_insurance=bool(lm.get("ti", False)),
+            has_family_cards=a_has_fam,
+            top_spend_category=str(lm.get("top_spend_category", "")),
+            payment_ratio=a_payr,
+            payment_history=str(lm.get("ph", "")),
         )
         accounts_list.append({
             "id": aid_s,
@@ -3164,6 +3282,7 @@ def _serialize_dataset(
             "risk": a_strat["risk"],
             "opportunity": a_strat["opportunity"],
             "risk_or_opportunity": a_strat["risk_or_opportunity"],
+            "suggested_offers": list(a_strat["suggested_offers"]),
             "campaign_offer": a_strat["campaign_offer"],
             "retention_upsell_strategy": a_strat["retention_upsell_strategy"],
             "why": _plain_why(row, f_row),

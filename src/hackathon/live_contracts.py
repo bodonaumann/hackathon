@@ -1412,7 +1412,7 @@ GOLDEN_FIXTURES: dict[str, dict[str, Any]] = {
         "risk": "Low credit risk; tier-benefit gap as spend outgrows Gold Card perks",
         "opportunity": "Card Tier Upgrade Opportunity (Gold → Diamond) — strong full-pay activity outgrowing Gold tier",
         "risk_or_opportunity": "Card Tier Upgrade Opportunity (Gold → Diamond) — strong full-pay activity outgrowing Gold tier",
-        "campaign_offer": "Upgrade Gold to Diamond Card — Zero-FX Travel Lounge & Increasing Bonus Points (2x Miles)",
+        "campaign_offer": "Travel insurance · Reduced foreign transaction fees",
         "retention_upsell_strategy": "Upsell Gold holder to Diamond (priority order: Diamond > Gold > Silver > Classic) with first-year membership fee reduction",
     },
     "CustomerSegmentView": {
@@ -1443,7 +1443,7 @@ GOLDEN_FIXTURES: dict[str, dict[str, Any]] = {
         "risk": "Low credit risk; tier-benefit gap as spend outgrows Gold Card perks",
         "opportunity": "Card Tier Upgrade Opportunity (Gold → Diamond) — strong full-pay activity outgrowing Gold tier",
         "risk_or_opportunity": "Card Tier Upgrade Opportunity (Gold → Diamond) — strong full-pay activity outgrowing Gold tier",
-        "campaign_offer": "Upgrade Gold to Diamond Card — Zero-FX Travel Lounge & Increasing Bonus Points (2x Miles)",
+        "campaign_offer": "Travel insurance · Reduced foreign transaction fees",
         "retention_upsell_strategy": "Upsell Gold holder to Diamond (priority order: Diamond > Gold > Silver > Classic) with first-year membership fee reduction",
     },
     "CustomerDetailResponse": {
@@ -1494,7 +1494,7 @@ GOLDEN_FIXTURES: dict[str, dict[str, Any]] = {
                 "risk": "Low credit risk; tier-benefit gap as spend outgrows Gold Card perks",
                 "opportunity": "Card Tier Upgrade Opportunity (Gold → Diamond) — strong full-pay activity outgrowing Gold tier",
                 "risk_or_opportunity": "Card Tier Upgrade Opportunity (Gold → Diamond) — strong full-pay activity outgrowing Gold tier",
-                "campaign_offer": "Upgrade Gold to Diamond Card — Zero-FX Travel Lounge & Increasing Bonus Points (2x Miles)",
+                "campaign_offer": "Travel insurance · Reduced foreign transaction fees",
                 "retention_upsell_strategy": "Upsell Gold holder to Diamond (priority order: Diamond > Gold > Silver > Classic) with first-year membership fee reduction",
             }
         ],
@@ -1508,7 +1508,7 @@ GOLDEN_FIXTURES: dict[str, dict[str, Any]] = {
         "risk": "Low credit risk; tier-benefit gap as spend outgrows Gold Card perks",
         "opportunity": "Card Tier Upgrade Opportunity (Gold → Diamond) — strong full-pay activity outgrowing Gold tier",
         "risk_or_opportunity": "Card Tier Upgrade Opportunity (Gold → Diamond) — strong full-pay activity outgrowing Gold tier",
-        "campaign_offer": "Upgrade Gold to Diamond Card — Zero-FX Travel Lounge & Increasing Bonus Points (2x Miles)",
+        "campaign_offer": "Travel insurance · Reduced foreign transaction fees",
         "retention_upsell_strategy": "Upsell Gold holder to Diamond (priority order: Diamond > Gold > Silver > Classic) with first-year membership fee reduction",
     },
 }

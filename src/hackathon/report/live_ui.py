@@ -4820,7 +4820,8 @@ def render_live_js() -> str:
           tdOffer.style.whiteSpace = "normal";
           tdOffer.style.minWidth = "185px";
           const offSpan = document.createElement("strong");
-          offSpan.textContent = String(c.campaign_offer || c.recommended_action || "");
+          const hasExplicitOffer = Object.prototype.hasOwnProperty.call(c, "campaign_offer");
+          offSpan.textContent = String(hasExplicitOffer ? (c.campaign_offer ?? "") : (c.recommended_action || ""));
           tdOffer.appendChild(offSpan);
 
           const tdStrat = document.createElement("td");
@@ -4893,11 +4894,13 @@ def render_live_js() -> str:
       oppDiv.textContent = "Opportunity: " + String(detail.opportunity);
       topBox.appendChild(oppDiv);
     }
-    if (detail.campaign_offer || detail.recommended_action) {
+    const hasDetailOffer = Object.prototype.hasOwnProperty.call(detail, "campaign_offer");
+    const detailOfferTxt = String(hasDetailOffer ? (detail.campaign_offer ?? "") : (detail.recommended_action || ""));
+    if (detailOfferTxt) {
       const actDiv = document.createElement("div");
       actDiv.style.fontWeight = "700";
       actDiv.style.color = "var(--accent)";
-      actDiv.textContent = "Suggested Campaign / Offer: " + String(detail.campaign_offer || detail.recommended_action);
+      actDiv.textContent = "Suggested Campaign / Offer: " + detailOfferTxt;
       topBox.appendChild(actDiv);
     }
     if (detail.retention_upsell_strategy) {
