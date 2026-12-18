@@ -34,6 +34,9 @@ def test_render_dashboard_html_embeds_profiles_pca_weights_and_accounts(tmp_path
 
     html = render_dashboard_html(datasets={"baseline": (bundle, result)})
     assert html.startswith("<!DOCTYPE html>")
+    assert '<html lang="en" data-theme="light">' in html
+    assert 'id="themeBtn" title="Switch light / dark theme">Dark Mode</button>' in html
+    assert "--brand-red: #E60000;" in html
     assert "Swiss Card Behavioral" in html
     assert "pcaCanvas" in html
     assert "pca_poles" in html

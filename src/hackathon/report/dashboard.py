@@ -2879,7 +2879,7 @@ def build_multi_dataset_dashboard(
 
 
 _HTML_TEMPLATE = r"""<!DOCTYPE html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="light">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -2905,22 +2905,24 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
   --radius: 14px;
 }
 [data-theme="light"] {
-  --bg: #f1f5f9;
-  --surface: #ffffff;
-  --surface2: #f8fafc;
-  --stat-bg: #f1f5f9;
-  --canvas-bg: #ffffff;
-  --grid-line: #e2e8f0;
-  --border: #cbd5e1;
-  --text: #0f172a;
-  --muted: #475569;
-  --accent: #0284c7;
-  --accent-ink: #ffffff;
-  --ok: #059669;
-  --ok-bg: rgba(5,150,105,.10);
-  --ok-border: rgba(5,150,105,.45);
-  --warn: #b45309;
-  --danger: #dc2626;
+  --brand-red: #E60000;
+  --radius: 2px;
+  --bg: #FFFFFF;
+  --surface: #FFFFFF;
+  --surface2: #F5F5F3;
+  --stat-bg: #F5F5F3;
+  --canvas-bg: #FFFFFF;
+  --grid-line: #D5D5D2;
+  --border: #D5D5D2;
+  --text: #222222;
+  --muted: #595959;
+  --accent: #41669A;
+  --accent-ink: #FFFFFF;
+  --ok: #00746F;
+  --ok-bg: #F0F7F6;
+  --ok-border: #00746F;
+  --warn: #995000;
+  --danger: #B00000;
 }
 * { box-sizing: border-box; }
 body {
@@ -3614,6 +3616,52 @@ tr.drill-row.is-active td { background: rgba(56,189,248,.12); }
   tr { break-inside: avoid; }
 }
 __LIVE_CSS__
+
+/* UCC light theme, scoped to the dashboard. */
+[data-theme="light"] body {
+  font-family: "Helvetica Neue", Arial, sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+[data-theme="light"] :is(button, select, input) { font-family: inherit; }
+[data-theme="light"] .badge-ch {
+  background: transparent; color: var(--brand-red); border-left: 4px solid;
+  border-radius: 0; padding-left: 12px; width: auto; height: 24px; font-size: 18px;
+}
+[data-theme="light"] .brand h1 { font-size: 19px; font-weight: 500; }
+[data-theme="light"] :is(.global-search-input, .ds-selector select, .btn-outline, .csearch-field input) {
+  border-radius: 2px; background: var(--surface); border-color: var(--muted);
+  min-height: 38px; font-size: 14px; font-weight: 400;
+}
+[data-theme="light"] .tab-btn {
+  background: transparent; border: 0; border-bottom: 3px solid transparent;
+  border-radius: 0; padding: 10px 8px; font-size: 14px; font-weight: 400;
+}
+[data-theme="light"] .tab-btn.active {
+  border-bottom-color: var(--brand-red); color: var(--text); font-weight: 600;
+}
+[data-theme="light"] :is(.tab-btn, .btn-outline):hover { color: #B00000; }
+[data-theme="light"] .hero-card {
+  background: var(--surface); border: 0; border-bottom: 1px solid var(--border);
+  padding: 8px 0 24px; margin-bottom: 24px;
+}
+[data-theme="light"] .hero-eyebrow {
+  color: var(--text); font-size: clamp(20px, 2vw, 30px); font-weight: 400;
+  text-transform: none; letter-spacing: -.025em; line-height: 1.2; margin-bottom: 16px;
+}
+[data-theme="light"] .hero-facts li::marker { color: var(--brand-red); }
+[data-theme="light"] .kpi { border-top-width: 2px; padding: 16px; }
+[data-theme="light"] .kpi .val { font-size: 32px; font-weight: 400; letter-spacing: -.035em; }
+[data-theme="light"] .card h2 { font-size: 22px; font-weight: 400; letter-spacing: -.02em; }
+[data-theme="light"] :is(.card .hint, .kpi .label, .kpi .sub) { font-size: 13px; }
+[data-theme="light"] th {
+  text-transform: none; letter-spacing: normal; font-weight: 500;
+  font-size: 13px; border-bottom-color: var(--muted);
+}
+[data-theme="light"] .table-scroll :is(th, td) { height: 44px; }
+[data-theme="light"] tr:hover td { background: #F0F7F6; }
+@media (min-width: 769px) {
+  [data-theme="light"] :is(header, .subbar) { padding-inline: max(24px, (100% - 1312px) / 2); }
+}
 </style>
 </head>
 <body>
@@ -3640,7 +3688,7 @@ __LIVE_CSS__
   </div>
   <div class="header-right">
     <button class="btn-outline" id="authUserBtn" type="button" hidden>Sign In</button>
-    <button class="btn-outline" id="themeBtn" title="Switch light / dark theme">Light Mode</button>
+    <button class="btn-outline" id="themeBtn" title="Switch light / dark theme">Dark Mode</button>
     <button class="btn-outline" id="printBtn">Print / PDF Report</button>
   </div>
 </header>
