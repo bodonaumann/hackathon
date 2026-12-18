@@ -991,6 +991,8 @@ def test_foundry_vlm_gate_managed_identity_workspace_and_operator_flow(tmp_path:
             "Standard_NC40ads_H100_v5",
             "--model",
             "Qwen/Qwen3-32B-FP8",
+            "--max-model-len",
+            "65536",
             "--spot",
             "--no-wait",
         ],
@@ -1000,6 +1002,17 @@ def test_foundry_vlm_gate_managed_identity_workspace_and_operator_flow(tmp_path:
         text=True,
     )
     assert r_cus.returncode == 0, r_cus.stdout + r_cus.stderr
+    h100_cus_ci = (ci_dir / "vm-hackathon-h100-centralus-1.sh").read_text(encoding="utf-8")
+    assert subprocess.run(["bash", "-n", str(ci_dir / "vm-hackathon-h100-centralus-1.sh")], check=False).returncode == 0
+    assert "'Qwen/Qwen3-32B-FP8'   --host 0.0.0.0 --port 8000" in h100_cus_ci, (
+        "1x H100 SKU (empty extra_flags) must not collapse tab-IFS and drop positional model ID"
+    )
+    assert "--max-model-len '40960'" in h100_cus_ci, (
+        "Qwen3 models have native max_position_embeddings=40960 and must clamp oversized --max-model-len"
+    )
+    assert "--gpu-label H100-94GB --model Qwen/Qwen3-32B-FP8" in h100_cus_ci, (
+        "1x H100 SKU must pass non-empty --model Qwen/Qwen3-32B-FP8 to hackathon-vlm-bridge.service"
+    )
     all_calls = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines()]
     peer_calls = [c["args"] for c in all_calls if c["args"][:4] == ["network", "vnet", "peering", "create"]]
     assert len(peer_calls) >= 2, f"Expected two-way global VNet peering calls, got {peer_calls}"
