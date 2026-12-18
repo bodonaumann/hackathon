@@ -2452,6 +2452,411 @@ for (const c of DATA.datasets[currentDs].customers) {{
         assert proc.returncode == 0, f"Issue #28 JS DOM verification failed:\n{proc.stderr}"
 
 
+def test_issue34_individual_customer_and_account_card_product_recommendations(
+    tmp_path: Path,
+) -> None:
+    """Issue #34: individual customer & account Risk/Opportunity, Campaign/Offer, and Retention/Upsell Strategy from cards.product."""
+    from hackathon.cli import main as cli_main
+    from hackathon.store import protocol as store_proto
+    from hackathon.store.memory_store import InMemoryEventStore
+
+    # 1. Priority ladder: 1. Diamond > 2. Gold > 3. Silver > 4. Classic
+    assert hasattr(store_proto, "CARD_PRODUCT_PRIORITY")
+    assert store_proto.CARD_PRODUCT_PRIORITY == ("Diamond", "Gold", "Silver", "Classic")
+    assert store_proto.CARD_PRODUCT_RANK == {
+        "Diamond": 1,
+        "Gold": 2,
+        "Silver": 3,
+        "Classic": 4,
+    }
+
+    norm = store_proto.normalize_card_product
+    nxt = store_proto.next_upgrade_card_product
+    resolve_prod = store_proto.resolve_primary_card_product
+    derive = store_proto.derive_card_product_strategy
+
+    assert norm("DIAMOND") == "Diamond"
+    assert norm("  diamond ") == "Diamond"
+    assert norm("PLATINUM") == "Diamond"
+    assert norm("GOLD") == "Gold"
+    assert norm("SILVER") == "Silver"
+    assert norm("CLASSIC") == "Classic"
+    assert norm("") == "Classic"
+    assert norm(None) == "Classic"
+
+    assert nxt("Classic") == "Silver"
+    assert nxt("Silver") == "Gold"
+    assert nxt("Gold") == "Diamond"
+    assert nxt("Diamond") == ""
+
+    # Active card outranks destroyed/blocked higher-tier historical plastic; active highest tier wins
+    p_primary, p_held = resolve_prod(
+        [
+            {"product": "DIAMOND", "card_status": "BLOCKED", "prod_status": "DEST"},
+            {"product": "CLASSIC", "card_status": "READY", "prod_status": "PROD"},
+            {"product": "GOLD", "card_status": "READY", "prod_status": "PROD"},
+        ]
+    )
+    assert p_primary == "Gold"
+    assert p_held == ["Gold", "Classic"]
+
+    # 2. Exact behavioral × product decision matrix covering Upgrade, Increase card limit,
+    #    Reducing membership fee, Increasing Bonus points, and credit-stress guardrails
+    for raw_prod, expected_curr, expected_upg in (
+        ("CLASSIC", "Classic", "Silver"),
+        ("SILVER", "Silver", "Gold"),
+        ("GOLD", "Gold", "Diamond"),
+        ("DIAMOND", "Diamond", ""),
+    ):
+        st_hv = derive(
+            product=raw_prod,
+            customer_segment="HIGH_VALUE_HIGH_ENGAGEMENT",
+            payment_class="TRANSACTOR",
+            spend_persona="AFFLUENT_TRAVEL_FX",
+            trajectory_class="GROWING",
+            utilization=0.30,
+        )
+        assert st_hv["current_product"] == expected_curr
+        assert st_hv["upgrade_target_product"] == expected_upg
+        assert st_hv["risk_level"] == "opportunity"
+        assert expected_curr in st_hv["risk_or_opportunity"]
+        assert expected_curr in st_hv["retention_upsell_strategy"]
+        if expected_upg:
+            assert "Upgrade" in st_hv["campaign_offer"]
+            assert expected_upg in st_hv["campaign_offer"]
+            assert (
+                store_proto.CARD_PRODUCT_RANK[st_hv["upgrade_target_product"]]
+                < store_proto.CARD_PRODUCT_RANK[st_hv["current_product"]]
+            )
+        else:
+            # Rank #1 Diamond must never suggest a higher tier upgrade; offers limit increase + bonus points
+            assert "Upgrade" not in st_hv["campaign_offer"]
+            assert "Increase the Card Limit" in st_hv["campaign_offer"]
+            assert "Increasing Bonus Points" in st_hv["campaign_offer"]
+
+    # High utilization full-pay transactor -> Increase the Card Limit
+    st_lim = derive(
+        product="SILVER",
+        customer_segment="DINING_EVERYDAY",
+        payment_class="TRANSACTOR",
+        spend_persona="EVERYDAY_DOMESTIC",
+        trajectory_class="STABLE",
+        utilization=0.62,
+    )
+    assert "Increase the Card Limit" in st_lim["campaign_offer"]
+    assert st_lim["upgrade_target_product"] == "Gold"
+
+    # Declining / silent attrition -> Reducing the Membership Fee & Increasing Bonus Points (no upgrade)
+    st_churn = derive(
+        product="GOLD",
+        customer_segment="DECLINING_ACTIVITY",
+        payment_class="TRANSACTOR",
+        spend_persona="EVERYDAY_DOMESTIC",
+        trajectory_class="SILENT_ATTRITION",
+        utilization=0.12,
+    )
+    assert st_churn["upgrade_target_product"] == ""
+    assert st_churn["risk_level"] == "watch"
+    assert "Reducing the Membership Fee" in st_churn["campaign_offer"]
+    assert "Increasing Bonus Points" in st_churn["campaign_offer"]
+
+    # Everyday steady Silver/Gold/Diamond transactor -> Increasing Bonus Points
+    st_pts = derive(
+        product="SILVER",
+        customer_segment="DINING_EVERYDAY",
+        payment_class="TRANSACTOR",
+        spend_persona="EVERYDAY_DOMESTIC",
+        trajectory_class="STABLE",
+        utilization=0.18,
+    )
+    assert "Increasing Bonus Points" in st_pts["campaign_offer"]
+
+    # Revolver / Delinquent / Closed -> never upgrade or increase card limit
+    for bad_kwargs, exp_lvl in (
+        (
+            {
+                "product": "CLASSIC",
+                "customer_segment": "REVOLVER",
+                "payment_class": "CHRONIC_REVOLVER",
+                "trajectory_class": "EMERGING_STRESS",
+                "utilization": 0.78,
+            },
+            "high_risk",
+        ),
+        (
+            {
+                "product": "GOLD",
+                "customer_segment": "REVOLVER",
+                "payment_class": "DELINQUENT_DISTRESSED",
+                "missed_or_late_rate": 0.25,
+                "utilization": 0.85,
+            },
+            "high_risk",
+        ),
+        (
+            {
+                "product": "SILVER",
+                "customer_segment": "HIGH_VALUE_HIGH_ENGAGEMENT",
+                "payment_class": "TRANSACTOR",
+                "is_closed": True,
+            },
+            "watch",
+        ),
+    ):
+        st_bad = derive(**bad_kwargs)
+        assert st_bad["upgrade_target_product"] == ""
+        assert st_bad["risk_level"] == exp_lvl
+        assert "Upgrade " not in st_bad["campaign_offer"]
+        assert "Increase the Card Limit" not in st_bad["campaign_offer"]
+
+    # 3. End-to-end dataset + multi-account multi-product customer + zero static leakage invariant
+    base_dir = tmp_path / "issue34_ds"
+    generate_dataset(
+        customers_n=45, months=12, end_ym="2026-11", seed=2026, out_dir=base_dir, scenario="baseline"
+    )
+    accts_df = pd.read_csv(base_dir / "accounts.csv", dtype=str, keep_default_na=False)
+    cards_df = pd.read_csv(base_dir / "cards.csv", dtype=str, keep_default_na=False)
+
+    # Give customer 0 a second account with a different card product (DIAMOND vs CLASSIC)
+    c0_id = accts_df.loc[0, "customer_id"]
+    a0_id = accts_df.loc[0, "account_id"]
+    a1_id = accts_df.loc[1, "account_id"]
+    accts_df.loc[1, "customer_id"] = c0_id
+    accts_df.to_csv(base_dir / "accounts.csv", index=False)
+    cards_df.loc[cards_df["account_id"] == a0_id, "product"] = "DIAMOND"
+    cards_df.loc[cards_df["account_id"] == a1_id, "product"] = "CLASSIC"
+    cards_df.loc[cards_df["account_id"] == a1_id, "customer_id"] = c0_id
+    cards_df.to_csv(base_dir / "cards.csv", index=False)
+
+    bundle = load_dataset(base_dir)
+    res = CustomerClassifier(seed=2026).fit_predict(bundle)
+
+    # Static leakage invariant: flipping all cards.product to GOLD must NOT change behavioral predictions
+    flipped_dir = tmp_path / "issue34_flipped"
+    shutil.copytree(base_dir, flipped_dir)
+    f_cards = pd.read_csv(flipped_dir / "cards.csv", dtype=str, keep_default_na=False)
+    f_cards["product"] = "GOLD"
+    f_cards.to_csv(flipped_dir / "cards.csv", index=False)
+    f_res = CustomerClassifier(seed=2026).fit_predict(load_dataset(flipped_dir))
+    pd.testing.assert_series_equal(res.predictions["customer_segment"], f_res.predictions["customer_segment"])
+    pd.testing.assert_series_equal(res.predictions["payment_class"], f_res.predictions["payment_class"])
+    pd.testing.assert_series_equal(res.predictions["spend_persona"], f_res.predictions["spend_persona"])
+    pd.testing.assert_series_equal(res.predictions["trajectory_class"], f_res.predictions["trajectory_class"])
+
+    # 1.8x CHF inflation scale invariance: dimensionless utilization keeps strategy unchanged
+    st_scale_1x = derive(
+        product="GOLD",
+        customer_segment="FREQUENT_SHOPPERS",
+        payment_class="TRANSACTOR",
+        spend_persona="DIGITAL_ECOM",
+        trajectory_class="STABLE",
+        utilization=5400.0 / 10000.0,
+    )
+    st_scale_18x = derive(
+        product="GOLD",
+        customer_segment="FREQUENT_SHOPPERS",
+        payment_class="TRANSACTOR",
+        spend_persona="DIGITAL_ECOM",
+        trajectory_class="STABLE",
+        utilization=(5400.0 * 1.8) / (10000.0 * 1.8),
+    )
+    assert st_scale_1x == st_scale_18x
+
+    html = render_dashboard_html(datasets={"Seed": (bundle, res)})
+    ds = _extract_embedded_data(html)["datasets"]["Seed"]
+
+    # Every account and customer record must carry product-aware ai_insights / fields
+    ranks = store_proto.CARD_PRODUCT_RANK
+    seen_offers: list[str] = []
+    for a in ds["accounts"]:
+        assert a["card_product"] in ranks
+        assert a["risk_or_opportunity"].strip()
+        assert a["campaign_offer"].strip()
+        assert a["retention_upsell_strategy"].strip()
+        seen_offers.append(a["campaign_offer"])
+        if a["upgrade_target_product"]:
+            assert ranks[a["upgrade_target_product"]] < ranks[a["card_product"]]
+
+    for c in ds["customers"]:
+        assert c["card_product"] in ranks
+        assert len(c["card_products"]) >= 1
+        assert c["risk_or_opportunity"].strip()
+        assert c["campaign_offer"].strip()
+        assert c["retention_upsell_strategy"].strip()
+        if c["upgrade_target_product"]:
+            assert ranks[c["upgrade_target_product"]] < ranks[c["card_product"]]
+        for s in c["structures"]:
+            assert s["card_product"] in ranks
+            assert s["risk_or_opportunity"].strip()
+            assert s["campaign_offer"].strip()
+            assert s["retention_upsell_strategy"].strip()
+
+    # Multi-account customer c0 holds both Diamond (a0) and Classic (a1) with distinct account-level products
+    c0_obj = next(c for c in ds["customers"] if c["cid"] == c0_id)
+    assert c0_obj["card_product"] == "Diamond"
+    assert c0_obj["card_products"] == ["Diamond", "Classic"]
+    s_by_aid = {s["aid"]: s for s in c0_obj["structures"]}
+    assert s_by_aid[a0_id]["card_product"] == "Diamond"
+    assert s_by_aid[a0_id]["upgrade_target_product"] == ""
+    assert s_by_aid[a1_id]["card_product"] == "Classic"
+    assert s_by_aid[a0_id]["campaign_offer"] != s_by_aid[a1_id]["campaign_offer"]
+
+    # 4. CLI classifications.csv & Live Customer DB (InMemoryEventStore) parity
+    cli_out = tmp_path / "issue34_cli_out"
+    assert cli_main(["--in", str(base_dir), "--out", str(cli_out), "--no-dashboard"]) == 0
+    cls_df = pd.read_csv(cli_out / "classifications.csv", keep_default_na=False)
+    assert {
+        "card_product",
+        "upgrade_target_product",
+        "risk_or_opportunity",
+        "campaign_offer",
+        "retention_upsell_strategy",
+    } <= set(cls_df.columns)
+    assert set(cls_df["card_product"]).issubset(set(ranks.keys()))
+    assert (cls_df["campaign_offer"].str.strip() != "").all()
+
+    mem_store = InMemoryEventStore()
+    mem_store.import_dataset_zip(base_dir)
+    live_list = mem_store.list_customers(limit=50)
+    assert live_list["total"] > 0
+    for lc in live_list["customers"]:
+        assert norm(lc["primary_product"]) in ranks
+        assert lc["risk_or_opportunity"].strip()
+        assert lc["campaign_offer"].strip()
+        assert lc["retention_upsell_strategy"].strip()
+    live_detail = mem_store.get_customer(c0_id)
+    assert live_detail is not None
+    assert live_detail["risk_or_opportunity"].strip()
+    assert live_detail["campaign_offer"].strip()
+    assert live_detail["retention_upsell_strategy"].strip()
+    assert len(live_detail["accounts"]) >= 2
+    for la in live_detail["accounts"]:
+        assert la["risk_or_opportunity"].strip()
+        assert la["campaign_offer"].strip()
+        assert la["retention_upsell_strategy"].strip()
+
+    # Rolling live cycle_spend_chf >> credit_limit_chf must NOT inflate credit-limit utilization >100%
+    live_acct = store_proto.build_customer_account_record(
+        {
+            "account_id": "ACC-LIVE-01",
+            "customer_id": "CUST-LIVE-01",
+            "credit_limit_chf": 10_000.0,
+            "current_balance_chf": 1_500.0,
+            "fixed_payment_code": "FULL",
+        },
+        {
+            "customer_segment": "TRAVEL_ORIENTED",
+            "payment_class": "TRANSACTOR",
+            "spend_persona": "AFFLUENT_TRAVEL_FX",
+            "trajectory_class": "GROWING",
+            "cycle_spend_chf": 62_400.0,
+        },
+        [{"product": "GOLD", "card_status": "READY"}],
+    )
+    assert "624%" not in live_acct.risk_or_opportunity
+    assert live_acct.upgrade_target_product == "Diamond"
+
+    # 5. DOM verification: Customer View, Account View, Card Product filter (#fCardProd), and Customer 360° Drill-Down
+    assert 'id="fCardProd"' in html
+    assert 'id="cdAiStrategyPanel"' in html
+    node_bin = shutil.which("node")
+    if node_bin is not None:
+        m = re.search(r"<script>(.*)</script>", html, flags=re.DOTALL)
+        assert m is not None
+        js_harness = f"""
+const elements = {{}};
+function makeEl(id) {{
+  return {{
+    id,
+    innerHTML: "",
+    textContent: "",
+    value: "",
+    checked: false,
+    hidden: false,
+    style: {{}},
+    dataset: {{}},
+    classList: {{ toggle() {{}}, add() {{}}, remove() {{}}, contains() {{ return false; }} }},
+    setAttribute() {{}},
+    getAttribute() {{ return null; }},
+    appendChild() {{}},
+    insertBefore() {{}},
+    addEventListener() {{}},
+    removeEventListener() {{}},
+    getBoundingClientRect() {{ return {{ width: 640, height: 420, left: 0, top: 0 }}; }},
+    getContext() {{ return new Proxy({{}}, {{ get: () => () => ({{ width: 24 }}) }}); }},
+    scrollIntoView() {{}},
+    querySelector() {{ return null; }},
+    querySelectorAll() {{ return []; }},
+  }};
+}}
+global.window = {{
+  addEventListener() {{}},
+  location: {{ protocol: "file:", hash: "", search: "", pathname: "/dashboard.html" }},
+  history: {{ pushState() {{}}, replaceState() {{}} }},
+}};
+global.location = global.window.location;
+global.history = global.window.history;
+global.requestAnimationFrame = () => {{}};
+global.document = {{
+  hidden: false,
+  documentElement: {{ getAttribute() {{ return "dark"; }}, setAttribute() {{}} }},
+  getElementById(id) {{
+    if (!elements[id]) elements[id] = makeEl(id);
+    return elements[id];
+  }},
+  querySelector() {{ return makeEl("qs"); }},
+  querySelectorAll() {{ return []; }},
+  createElement(tag) {{ return makeEl(tag); }},
+  addEventListener() {{}},
+}};
+{m.group(1)}
+
+// Customer View table renders card product & campaign offer
+explorerView = "customers";
+renderExplorer();
+const custBody = elements["explorerBody"].innerHTML;
+if (!custBody.includes("Diamond") && !custBody.includes("Classic")) {{
+  throw new Error("Expected card product badges in Customer View explorerBody");
+}}
+
+// Card Product filter (#fCardProd) narrows rows to Diamond holders
+elements["fCardProd"].value = "Diamond";
+renderExplorer();
+if (!lastFiltered.length || !lastFiltered.every(c => c.card_product === "Diamond" || (c.card_products || []).includes("Diamond"))) {{
+  throw new Error("Expected #fCardProd=Diamond to filter only Diamond customers");
+}}
+elements["fCardProd"].value = "";
+
+// Account View table renders account card product, Risk or Opportunity, Campaign/Offer, and Strategy
+explorerView = "accounts";
+renderExplorer();
+const acctHead = elements["explorerHead"].innerHTML;
+const acctBody = elements["explorerBody"].innerHTML;
+if (!acctHead.includes("Card Product") || !acctHead.includes("Suggested Campaign")) {{
+  throw new Error("Expected Card Product & Suggested Campaign columns in Account View header: " + acctHead);
+}}
+if (!acctBody.includes("Strategy:")) {{
+  throw new Error("Expected Retention / Upsell Strategy in Account View body");
+}}
+
+// Customer 360° Drill-Down renders customer-level #cdAiStrategyPanel and per-account .acct-ai-strategy
+window.openCustomerDrilldown({json.dumps(c0_id)});
+const cdAiHtml = elements["cdAiStrategyPanel"].innerHTML;
+if (!cdAiHtml.includes("Risk or Opportunity") || !cdAiHtml.includes("Suggested Campaign") || !cdAiHtml.includes("Retention")) {{
+  throw new Error("Missing customer-level AI strategy sections in #cdAiStrategyPanel: " + cdAiHtml);
+}}
+const structsHtml = elements["customerStructuresList"].innerHTML;
+if (!structsHtml.includes("acct-ai-strategy") || !structsHtml.includes("Diamond") || !structsHtml.includes("Classic")) {{
+  throw new Error("Missing per-account product strategy boxes in #customerStructuresList");
+}}
+"""
+        harness_p = tmp_path / "issue34_dom.js"
+        harness_p.write_text(js_harness, encoding="utf-8")
+        proc = subprocess.run(
+            [node_bin, str(harness_p)], capture_output=True, text=True, check=False
+        )
+        assert proc.returncode == 0, f"Issue #34 JS DOM verification failed:\n{proc.stderr}"
+
 
 
 

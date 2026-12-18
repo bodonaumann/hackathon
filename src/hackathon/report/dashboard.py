@@ -28,7 +28,14 @@ from hackathon.report.live_ui import (
     render_live_panel_html,
     render_live_tab_button,
 )
-from hackathon.store.protocol import CARD_USED_LABEL, TOKEN_USED_LABEL
+from hackathon.store.protocol import (
+    CARD_PRODUCT_PRIORITY,
+    CARD_USED_LABEL,
+    TOKEN_USED_LABEL,
+    derive_card_product_strategy,
+    normalize_card_product,
+    resolve_primary_card_product,
+)
 
 SEGMENT_DESCRIPTIONS: dict[str, str] = {
     "HIGH_VALUE_HIGH_ENGAGEMENT": "High net spend, frequent activity, and a stable multi-category relationship.",
@@ -1390,6 +1397,8 @@ def _build_customer_structures(
         owner_ci = cust_info.get(cid, {})
         a_tok_cnt, a_card_cnt, _, _ = acct_tok_stats.get(aid, (0, 0, 0.0, 0.0))
         a_tok_used = bool(a_tok_cnt > 0)
+        fb_acct_prod = str(ctx.loc[aid, "product"]) if aid in ctx.index else "Classic"
+        a_card_prod, a_card_prods = resolve_primary_card_product(acards_for_meta, fallback=fb_acct_prod)
         acct_link_meta[aid] = {
             "cid": cid,
             "cname": owner_ci.get("name", cid),
@@ -1403,6 +1412,8 @@ def _build_customer_structures(
                 for c in acards_for_meta
                 if c.get("holder_first") or c.get("holder_last")
             ],
+            "card_product": a_card_prod,
+            "card_products": a_card_prods,
             "atype": m["atype"],
             "atype_role": ah["atype_role"],
             "bal": m["bal"],
@@ -1531,6 +1542,19 @@ def _build_customer_structures(
             owner_cid = m.get("cid", "")
             acct_is_closed = m.get("man_st", "").upper() == "CLOS"
             acct_plastic_txns = sum(int(card.get("total_txns", 0)) for card in acards)
+            fb_s_prod = str(ctx.loc[aid, "product"]) if aid in ctx.index else "Classic"
+            s_card_prod, s_card_prods = resolve_primary_card_product(acards, fallback=fb_s_prod)
+            s_strat = derive_card_product_strategy(
+                product=s_card_prod,
+                customer_segment=ps["seg6"],
+                payment_class=ps["pay"],
+                spend_persona=ps["sp"],
+                trajectory_class=ps["tr"],
+                utilization=ps["util"],
+                missed_or_late_rate=ps["late"],
+                fixed_payment_code=fp_v or "FULL",
+                is_closed=acct_is_closed,
+            )
             structures.append({
                 "aid": aid,
                 "tla_id": ah.get("tla_id", aid),
@@ -1576,6 +1600,13 @@ def _build_customer_structures(
                 "tr_c": ps["tr_c"],
                 "out": ps["out"],
                 "why": ps["why"],
+                "card_product": s_strat["current_product"],
+                "card_products": s_card_prods,
+                "upgrade_target_product": s_strat["upgrade_target_product"],
+                "risk_level": s_strat["risk_level"],
+                "risk_or_opportunity": s_strat["risk_or_opportunity"],
+                "campaign_offer": s_strat["campaign_offer"],
+                "retention_upsell_strategy": s_strat["retention_upsell_strategy"],
                 "cards": acards,
             })
             acct_summaries.append((aid, rel, ps))
@@ -1679,6 +1710,31 @@ def _build_customer_structures(
         )
         is_hidden = any(s["fp"] == "FULL" and s["pay"] in stress_pay for s in structures)
         is_out = any(s["out"] for s in structures)
+        all_closed_flag = all(s["is_closed"] for s in structures)
+        cust_util_peak = round(max(s["util"] for s in structures), 3)
+        cust_late_max = round(max(s["late"] for s in structures), 3)
+        pool_cards = [c_item for s in primary_pool for c_item in s["cards"]]
+        c_primary_prod, _ = resolve_primary_card_product(
+            pool_cards if pool_cards else all_cards_in_structs,
+            fallback=lead.get("card_product", "Classic"),
+        )
+        _, c_all_prods = resolve_primary_card_product(
+            all_cards_in_structs
+            if all_cards_in_structs
+            else [{"product": s.get("card_product", "Classic")} for s in structures],
+            fallback=c_primary_prod,
+        )
+        c_strat = derive_card_product_strategy(
+            product=c_primary_prod,
+            customer_segment=lead["seg6"],
+            payment_class=worst_pay,
+            spend_persona=lead["sp"],
+            trajectory_class=worst_tr,
+            utilization=cust_util_peak,
+            missed_or_late_rate=cust_late_max,
+            fixed_payment_code="FULL" if is_hidden else (lead["fp"] or "FULL"),
+            is_closed=all_closed_flag,
+        )
 
         cs_tok = cust_summary_by_cid.get(cid, {})
         c_tok_flag = bool(cs_tok.get("token_used", False))
@@ -1710,9 +1766,9 @@ def _build_customer_structures(
             "spend": tot_spend,
             "limit": tot_limit,
             "bal": tot_bal,
-            "util": round(max(s["util"] for s in structures), 3),
+            "util": cust_util_peak,
             "payr": round(min(s["payr"] for s in structures), 3),
-            "late": round(max(s["late"] for s in structures), 3),
+            "late": cust_late_max,
             "seg6": lead["seg6"],
             "seg6_c": lead["seg6_c"],
             "all_seg6": all_seg6,
@@ -1728,7 +1784,7 @@ def _build_customer_structures(
             "watch": is_watch,
             "hidden": is_hidden,
             "out": is_out,
-            "all_closed": all(s["is_closed"] for s in structures),
+            "all_closed": all_closed_flag,
             "has_closed": any(s["is_closed"] for s in structures),
             "token_used": c_tok_flag,
             "token_status": str(cs_tok.get("token_status", TOKEN_USED_LABEL if c_tok_flag else CARD_USED_LABEL)),
@@ -1736,6 +1792,13 @@ def _build_customer_structures(
             "card_used_txns": int(cs_tok.get("card_used_txns", 0)),
             "token_used_spend_chf": float(cs_tok.get("token_used_spend_chf", 0.0)),
             "card_used_spend_chf": float(cs_tok.get("card_used_spend_chf", 0.0)),
+            "card_product": c_strat["current_product"],
+            "card_products": c_all_prods,
+            "upgrade_target_product": c_strat["upgrade_target_product"],
+            "risk_level": c_strat["risk_level"],
+            "risk_or_opportunity": c_strat["risk_or_opportunity"],
+            "campaign_offer": c_strat["campaign_offer"],
+            "retention_upsell_strategy": c_strat["retention_upsell_strategy"],
             "why": lead["why"],
             "structures": structures,
         })
@@ -2916,6 +2979,23 @@ def _serialize_dataset(
         f_row = feat.loc[aid]
         aid_s = str(aid)
         lm = acct_link_meta.get(aid_s, {})
+        a_prod_curr = str(lm.get("card_product") or normalize_card_product(c_row["product"]))
+        a_prods_held = list(lm.get("card_products") or [a_prod_curr])
+        a_util = round(float(f_row["median_utilization"]), 3)
+        a_late = round(float(f_row["missed_or_late_rate"]), 3)
+        a_fp = str(c_row["fixed_payment_code"])
+        a_closed = bool(lm.get("is_closed", False))
+        a_strat = derive_card_product_strategy(
+            product=a_prod_curr,
+            customer_segment=str(row["customer_segment"]),
+            payment_class=str(row["payment_class"]),
+            spend_persona=str(row["spend_persona"]),
+            trajectory_class=str(row["trajectory_class"]),
+            utilization=a_util,
+            missed_or_late_rate=a_late,
+            fixed_payment_code=a_fp,
+            is_closed=a_closed,
+        )
         accounts_list.append({
             "id": aid_s,
             "cid": lm.get("cid", ""),
@@ -2929,7 +3009,7 @@ def _serialize_dataset(
             "atype": lm.get("atype", ""),
             "atype_role": lm.get("atype_role", ""),
             "bal": lm.get("bal", 0.0),
-            "is_closed": lm.get("is_closed", False),
+            "is_closed": a_closed,
             "cards_n": lm.get("cards_n", 0),
             "holders_n": lm.get("holders_n", 0),
             "cust_accts_n": lm.get("cust_accts_n", 1),
@@ -2964,15 +3044,22 @@ def _serialize_dataset(
             "pc2": round(float(row["pc2"]), 3),
             "spend": round(float(c_row["mean_cycle_spend_chf"]), 1),
             "limit": round(float(c_row["credit_limit_amt"]), 0),
-            "util": round(float(f_row["median_utilization"]), 3),
+            "util": a_util,
             "payr": round(float(f_row["median_pay_ratio"]), 3),
             "fpr": round(float(f_row["full_pay_rate"]), 3),
-            "late": round(float(f_row["missed_or_late_rate"]), 3),
+            "late": a_late,
             "pdel": round(float(f_row["pay_ratio_delta"]), 3),
             "svel": round(float(f_row["spend_velocity_ratio"]), 3),
-            "fp": str(c_row["fixed_payment_code"]),
+            "fp": a_fp,
             "seg": str(c_row["segment_code"]),
             "prod": str(c_row["product"]),
+            "card_product": a_strat["current_product"],
+            "card_products": a_prods_held,
+            "upgrade_target_product": a_strat["upgrade_target_product"],
+            "risk_level": a_strat["risk_level"],
+            "risk_or_opportunity": a_strat["risk_or_opportunity"],
+            "campaign_offer": a_strat["campaign_offer"],
+            "retention_upsell_strategy": a_strat["retention_upsell_strategy"],
             "why": _plain_why(row, f_row),
             "drv": str(row["top_drivers"]),
         })
@@ -3032,6 +3119,7 @@ def render_dashboard_html(
         "ruleFocusSegments": list(RULE_FOCUS_SEGMENTS),
         "ruleDefinitions": RULE_SEGMENT_DEFINITIONS,
         "ruleFormulas": RULE_SEGMENT_FORMULAS,
+        "cardProductPriority": list(CARD_PRODUCT_PRIORITY),
         "actions": SEGMENT_ACTIONS,
         "labels": HUMAN_LABELS,
         "axes": {
@@ -4186,6 +4274,7 @@ __LIVE_CSS__
         <button class="btn-outline" id="cdBackBtn" type="button">&larr; Back to Customer Lookup</button>
       </div>
       <div class="cd-kpis" id="cdKpis"></div>
+      <div class="seg-ai-box" id="cdAiStrategyPanel" style="margin-bottom:14px"></div>
       <div class="struct-tree-wrap">
         <div class="struct-tree-title">
           <span>Swiss Card Hierarchy: TLA &rarr; KOST (Commercial, up to 4 levels) &rarr; HAKA / 2.KA / ZUKA</span>
@@ -4269,6 +4358,13 @@ __LIVE_CSS__
           <option value="HAS_2KA">Has 2.KA (Secondary Cards)</option>
           <option value="HAS_ZUKA">Has ZUKA (Partner Cards)</option>
           <option value="MULTI_KOST">Multi-KOST Commercial (&ge;2 KOST)</option>
+        </select>
+        <select id="fCardProd">
+          <option value="">All Card Products (1. Diamond &rarr; 4. Classic)</option>
+          <option value="Diamond">1. Diamond</option>
+          <option value="Gold">2. Gold</option>
+          <option value="Silver">3. Silver</option>
+          <option value="Classic">4. Classic</option>
         </select>
         <select id="fSeg6"><option value="">All Customer Segments</option></select>
         <select id="fRuleSeg"><option value="">All Rule-Based Segments</option></select>
@@ -4879,6 +4975,10 @@ function applyFilter(patch, {jumpToCustomers = true} = {}) {
     const tfEl = document.getElementById("fTokenFlag");
     if (tfEl) tfEl.value = patch.tokenFlag || "";
   }
+  if ("cardProd" in patch) {
+    const cpEl = document.getElementById("fCardProd");
+    if (cpEl) cpEl.value = patch.cardProd || "";
+  }
   if ("st" in patch) document.getElementById("fStructType").value = patch.st || "";
   if ("ast" in patch) document.getElementById("fAcctStatus").value = patch.ast || "";
   if ("out" in patch) document.getElementById("fOut").checked = !!patch.out;
@@ -4915,7 +5015,7 @@ function clearFilters() {
   const gInp = document.getElementById("globalCustomerSearchInput");
   if (gInp) gInp.value = "";
   closeGlobalSearchDropdown();
-  applyFilter({seg6:"", ruleSeg:"", pay:"", sp:"", tr:"", fp:"", tokenFlag:"", st:"", ast:"", out:false, watch:false, hidden:false, multi:false, q:"", idQ:"", firstQ:"", lastQ:""}, {jumpToCustomers:false});
+  applyFilter({seg6:"", ruleSeg:"", pay:"", sp:"", tr:"", fp:"", tokenFlag:"", cardProd:"", st:"", ast:"", out:false, watch:false, hidden:false, multi:false, q:"", idQ:"", firstQ:"", lastQ:""}, {jumpToCustomers:false});
   if (activeTab === "technical") renderPCA();
 }
 
@@ -4928,6 +5028,8 @@ function syncPresetButtons() {
   const fc = document.getElementById("fFp").value;
   const ftokEl = document.getElementById("fTokenFlag");
   const ftok = ftokEl ? ftokEl.value : "";
+  const fcpEl = document.getElementById("fCardProd");
+  const fcp = fcpEl ? fcpEl.value : "";
   const fst = document.getElementById("fStructType").value;
   const fast = document.getElementById("fAcctStatus").value;
   const fo = document.getElementById("fOut").checked;
@@ -4935,12 +5037,12 @@ function syncPresetButtons() {
   const fh = document.getElementById("fHidden").checked;
   const fm = document.getElementById("fMulti").checked;
   let active = "";
-  if (!f6 && !fr && !fp && !fs && !ft && !fc && !ftok && !fst && !fast && !fo && !fw && !fh && !fm) active = "all";
-  else if (fm && !f6 && !fr && !fp && !fs && !ft && !fc && !ftok && !fst && !fast && !fo && !fw && !fh) active = "multi";
-  else if (fw && !f6 && !fr && !fp && !fs && !ft && !fc && !ftok && !fst && !fast && !fo && !fh && !fm) active = "watch";
-  else if (fh && !f6 && !fr && !fp && !fs && !ft && !fc && !ftok && !fst && !fast && !fo && !fw && !fm) active = "hidden";
-  else if (fc === "MINP" && fp === "TRANSACTOR" && !f6 && !fr && !fs && !ft && !ftok && !fst && !fast && !fo && !fw && !fh && !fm) active = "upgrade";
-  else if (fo && !f6 && !fr && !fp && !fs && !ft && !fc && !ftok && !fst && !fast && !fw && !fh && !fm) active = "outlier";
+  if (!f6 && !fr && !fp && !fs && !ft && !fc && !ftok && !fcp && !fst && !fast && !fo && !fw && !fh && !fm) active = "all";
+  else if (fm && !f6 && !fr && !fp && !fs && !ft && !fc && !ftok && !fcp && !fst && !fast && !fo && !fw && !fh) active = "multi";
+  else if (fw && !f6 && !fr && !fp && !fs && !ft && !fc && !ftok && !fcp && !fst && !fast && !fo && !fh && !fm) active = "watch";
+  else if (fh && !f6 && !fr && !fp && !fs && !ft && !fc && !ftok && !fcp && !fst && !fast && !fo && !fw && !fm) active = "hidden";
+  else if (fc === "MINP" && fp === "TRANSACTOR" && !f6 && !fr && !fs && !ft && !ftok && !fcp && !fst && !fast && !fo && !fw && !fh && !fm) active = "upgrade";
+  else if (fo && !f6 && !fr && !fp && !fs && !ft && !fc && !ftok && !fcp && !fst && !fast && !fw && !fh && !fm) active = "outlier";
   document.querySelectorAll("#presetRow .preset-btn").forEach(b => b.classList.toggle("active", b.dataset.preset === active));
 }
 
@@ -5044,6 +5146,8 @@ function initControls() {
   document.getElementById("fFp").onchange = () => { currentPage = 1; syncPresetButtons(); renderExplorer(); };
   const fTokEl = document.getElementById("fTokenFlag");
   if (fTokEl) fTokEl.onchange = () => { currentPage = 1; syncPresetButtons(); renderExplorer(); };
+  const fCardProdEl = document.getElementById("fCardProd");
+  if (fCardProdEl) fCardProdEl.onchange = () => { currentPage = 1; syncPresetButtons(); renderExplorer(); };
   document.getElementById("fStructType").onchange = () => { currentPage = 1; syncPresetButtons(); renderExplorer(); };
   document.getElementById("fAcctStatus").onchange = () => { currentPage = 1; syncPresetButtons(); renderExplorer(); };
   document.getElementById("searchInput").oninput = () => { currentPage = 1; renderExplorer(); };
@@ -5112,8 +5216,29 @@ const CARD_TIER_COLORS = {
   Classic: "#94a3b8",
   Silver: "#38bdf8",
   Gold: "#fbbf24",
-  Platinum: "#c084fc"
+  Platinum: "#c084fc",
+  Diamond: "#c084fc"
 };
+const CARD_PRODUCT_RANKS = { Diamond: 1, Gold: 2, Silver: 3, Classic: 4 };
+
+function renderProductPill(prod, upgTarget = "") {
+  const p = String(prod || "Classic");
+  const col = CARD_TIER_COLORS[p] || "#94a3b8";
+  const rk = CARD_PRODUCT_RANKS[p] || 4;
+  let html = `<span class="pill" style="background:${col}22;color:${col};border:1px solid ${col}55" title="Card product from cards.product (Upgrade priority #${rk} of 4)">#${rk} ${esc(p)}</span>`;
+  if (upgTarget) {
+    const uCol = CARD_TIER_COLORS[upgTarget] || "var(--ok)";
+    const uRk = CARD_PRODUCT_RANKS[upgTarget] || "";
+    html += ` <span class="pill" style="background:${uCol}22;color:${uCol};border:1px dashed ${uCol}88" title="AI Upgrade Offer along 1. Diamond > 2. Gold > 3. Silver > 4. Classic">&uarr; #${uRk} ${esc(upgTarget)}</span>`;
+  }
+  return html;
+}
+
+function riskColorForLevel(lvl) {
+  if (lvl === "high_risk") return "var(--danger)";
+  if (lvl === "watch") return "var(--warn)";
+  return "var(--ok)";
+}
 
 function renderCardTierBreakdownHtml(tiers) {
   const list = (tiers && tiers.length) ? tiers : [
@@ -6629,9 +6754,40 @@ function renderCustomerDetail() {
       <small>Peak used: ${((c.util || 0) * 100).toFixed(0)}% · Min pay ratio: ${((c.payr || 0) * 100).toFixed(0)}% · Late: ${((c.late || 0) * 100).toFixed(0)}%</small>
     </div>
     <div class="cd-kpi">
-      <span>Behavioral Profile &amp; Wallet Token Flag</span>
-      <div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:4px">${segBadges} ${badge(c.pay)} ${badge(c.tr)} <span class="struct-tag ${c.token_used ? "owner" : ""}" title="${c.token_used ? `${(c.token_used_txns || 0).toLocaleString()} Token_used / ${(c.card_used_txns || 0).toLocaleString()} Card_used txns` : `0 Token_used txns · ${(c.card_used_txns || 0).toLocaleString()} Card_used txns`}">${c.token_used ? "Token_used" : "Card_used"}</span></div>
+      <span>Behavioral Profile, Card Product &amp; Wallet Token Flag</span>
+      <div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:4px">${renderProductPill(c.card_product, c.upgrade_target_product)} ${segBadges} ${badge(c.pay)} ${badge(c.tr)} <span class="struct-tag ${c.token_used ? "owner" : ""}" title="${c.token_used ? `${(c.token_used_txns || 0).toLocaleString()} Token_used / ${(c.card_used_txns || 0).toLocaleString()} Card_used txns` : `0 Token_used txns · ${(c.card_used_txns || 0).toLocaleString()} Card_used txns`}">${c.token_used ? "Token_used" : "Card_used"}</span></div>
     </div>`;
+
+  const cdAiEl = document.getElementById("cdAiStrategyPanel");
+  if (cdAiEl) {
+    const rCol = riskColorForLevel(c.risk_level);
+    const heldProds = (c.card_products && c.card_products.length)
+      ? c.card_products.map(p => renderProductPill(p, p === c.card_product ? c.upgrade_target_product : "")).join(" ")
+      : renderProductPill(c.card_product, c.upgrade_target_product);
+    cdAiEl.style.borderLeftColor = colOf(c.seg6);
+    cdAiEl.innerHTML = `
+      <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px">
+        <div class="seg-ai-eyebrow" style="margin:0">Individual Customer AI Strategy &middot; Based on Active <code>cards.product</code></div>
+        <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;font-size:11.5px;color:var(--muted)">
+          <span>Held Product(s): ${heldProds}</span>
+          <span>&middot; Upgrade Priority: <strong>1. Diamond &gt; 2. Gold &gt; 3. Silver &gt; 4. Classic</strong></span>
+        </div>
+      </div>
+      <div class="seg-campaign-callout" style="margin-bottom:10px">
+        <span class="seg-campaign-badge">&#9733; Suggested Campaign / Offer</span>
+        <div class="seg-campaign-title">${esc(c.campaign_offer || "")}</div>
+      </div>
+      <div class="seg-ai-cards">
+        <div class="seg-ai-card">
+          <div class="ai-lbl">Risk or Opportunity</div>
+          <div class="ai-txt" style="color:${rCol}">${esc(c.risk_or_opportunity || "")}</div>
+        </div>
+        <div class="seg-ai-card">
+          <div class="ai-lbl">Retention / Upsell Strategy</div>
+          <div class="ai-txt">${esc(c.retention_upsell_strategy || "")}</div>
+        </div>
+      </div>`;
+  }
 
   const structs = c.structures || [];
   const hasCom = structs.some(s => s.struct_type === "COMMERCIAL");
@@ -6754,6 +6910,15 @@ function renderCustomerDetail() {
         <div><span>Used / Paid / Late</span><strong class="mono">${((s.util || 0) * 100).toFixed(0)}% · ${((s.payr || 0) * 100).toFixed(0)}% · ${((s.late || 0) * 100).toFixed(0)}%</strong></div>
       </div>
       ${renderPaymentHistoryStrip(s.ph)}
+      <div class="acct-ai-strategy" style="margin:10px 0;padding:10px 12px;border-radius:8px;background:var(--surface-2, rgba(148,163,184,0.08));border:1px solid var(--border)">
+        <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:6px;margin-bottom:6px">
+          <strong style="font-size:12px">Account Card-Product AI Recommendation (<code>cards.product</code>)</strong>
+          <div>${renderProductPill(s.card_product, s.upgrade_target_product)}</div>
+        </div>
+        <div style="font-size:12.5px;margin-bottom:4px"><strong>Suggested Campaign / Offer:</strong> <span style="color:var(--accent);font-weight:700">${esc(s.campaign_offer || "")}</span></div>
+        <div style="font-size:12px;margin-bottom:3px"><strong>Risk or Opportunity:</strong> <span style="color:${riskColorForLevel(s.risk_level)};font-weight:600">${esc(s.risk_or_opportunity || "")}</span></div>
+        <div style="font-size:12px;color:var(--muted)"><strong>Retention / Upsell Strategy:</strong> ${esc(s.retention_upsell_strategy || "")}</div>
+      </div>
       ${s.why ? `<div class="struct-card-why"><strong>Classification rationale:</strong> ${esc(s.why)}${s.sec6 ? ` · <em>Secondary affinity: ${esc(s.sec6.split(", ").map(lbl).join(", "))}</em>` : ""}</div>` : ""}
       <div class="struct-cards-table">
         <table>
@@ -6997,6 +7162,8 @@ function renderExplorer() {
   const fcon = document.getElementById("fFp").value;
   const ftokEl = document.getElementById("fTokenFlag");
   const ftok = ftokEl ? ftokEl.value : "";
+  const fcpEl = document.getElementById("fCardProd");
+  const fcp = fcpEl ? fcpEl.value : "";
   const fst = document.getElementById("fStructType").value;
   const fast = document.getElementById("fAcctStatus").value;
   const fo = document.getElementById("fOut").checked;
@@ -7027,6 +7194,7 @@ function renderExplorer() {
       const matchTr = !ft || c.tr === ft || structs.some(s => s.tr === ft);
       const matchFp = !fcon || (c.fp_codes || []).includes(fcon);
       const matchTok = !ftok || (ftok === "CARD_ONLY" ? !c.token_used : !!c.token_used);
+      const matchProd = !fcp || c.card_product === fcp || (c.card_products || []).includes(fcp);
       const matchSt = matchStructFilter(c.struct_types || [], c.card_counts, c.kost_n);
       const matchAst = !fast || (fast === "OPEN" ? !c.all_closed : !!c.has_closed);
       const matchOut = !fo || c.out;
@@ -7034,7 +7202,7 @@ function renderExplorer() {
       const matchHidden = !fh || c.hidden;
       const matchMulti = !fm || c.multi_struct;
       const matchQ = matchCustomerSearch(c, searchOpts);
-      return matchSeg6 && matchRuleSeg && matchPay && matchSp && matchTr && matchFp && matchTok && matchSt && matchAst && matchOut && matchWatch && matchHidden && matchMulti && matchQ;
+      return matchSeg6 && matchRuleSeg && matchPay && matchSp && matchTr && matchFp && matchTok && matchProd && matchSt && matchAst && matchOut && matchWatch && matchHidden && matchMulti && matchQ;
     });
   } else {
     filtered = ds.accounts.filter(a =>
@@ -7045,6 +7213,7 @@ function renderExplorer() {
       (!ft || a.tr === ft) &&
       (!fcon || a.fp === fcon) &&
       (!ftok || (ftok === "CARD_ONLY" ? !a.token_used : !!a.token_used)) &&
+      (!fcp || a.card_product === fcp || (a.card_products || []).includes(fcp)) &&
       matchStructFilter([a.struct_type || "PRIVATE"], a.card_counts, a.kost_n) &&
       (!fast || (fast === "OPEN" ? !a.is_closed : !!a.is_closed)) &&
       (!fo || a.out) &&
@@ -7106,6 +7275,7 @@ function renderExplorer() {
   if (ft) chips.push(["Trend: " + lbl(ft), {tr:""}]);
   if (fcon) chips.push(["Contract: " + (fcon === "FULL" ? "Full-Pay" : "Min-Pay"), {fp:""}]);
   if (ftok) chips.push(["Token Flag: " + (ftok === "CARD_ONLY" ? "Not Using Wallet/Token (Card_used)" : "Using Wallet/Token (Token_used)"), {tokenFlag:""}]);
+  if (fcp) chips.push([`Card Product: #${CARD_PRODUCT_RANKS[fcp] || ""} ${fcp}`, {cardProd:""}]);
   if (fm) chips.push(["Multi-structure", {multi:false}]);
   if (fo) chips.push(["Unusual activity", {out:false}]);
   if (fw) chips.push(["Needs attention", {watch:false}]);
@@ -7129,26 +7299,25 @@ function renderExplorer() {
     headEl.innerHTML = `<tr>
       <th>Customer</th>
       <th class="sortable" data-sort="structs">Hierarchy &amp; Structures &#8597;</th>
+      <th>Card Product</th>
       <th>Customer Segment(s)</th>
-      <th>How They Pay</th>
-      <th>Trend</th>
+      <th>How They Pay &amp; Trend</th>
       <th class="num sortable" data-sort="spend">Spend/mo &#8597;</th>
       <th class="num sortable" data-sort="limit">Limit &#8597;</th>
       <th class="num sortable" data-sort="util">Used / Paid / Late &#8597;</th>
-      <th>Action</th>
+      <th>Risk / Opportunity &amp; Suggested Campaign / Offer</th>
     </tr>`;
   } else {
     headEl.innerHTML = `<tr>
       <th>TLA Account &amp; Owner</th>
       <th>Hierarchy</th>
+      <th>Card Product</th>
       <th>Customer Segment</th>
-      <th>How They Pay</th>
-      <th>How They Spend</th>
-      <th>Trend</th>
+      <th>How They Pay &amp; Trend</th>
       <th class="num sortable" data-sort="spend">Spend/mo &#8597;</th>
       <th class="num sortable" data-sort="limit">Limit &#8597;</th>
       <th class="num sortable" data-sort="util">Used / Paid / Late &#8597;</th>
-      <th>Why Classified This Way</th>
+      <th>Risk / Opportunity &amp; Suggested Campaign / Offer</th>
     </tr>`;
   }
   headEl.querySelectorAll("th.sortable").forEach(th => {
@@ -7180,19 +7349,24 @@ function renderExplorer() {
       const roleNote = c.owned_n === 0 && c.cohold_n > 0
         ? `<span class="struct-tag coholder">Co-Holder</span>`
         : (c.owned_n > 0 && c.cohold_n > 0 ? `<span class="struct-tag multi">Owner + Co-Holder</span>` : "");
+      const extraProds = (c.card_products || []).filter(p => p !== c.card_product).map(p => `<span class="sec-tag">+ ${esc(p)}</span>`).join(" ");
       return `<tr class="drill-row ${activeCustomerId === c.cid ? "is-active" : ""}" data-cid="${esc(c.cid)}" tabindex="0">
         <td>
           <div class="cust-cell-name">${esc(c.name)} ${c.all_closed ? '<span class="struct-tag warn">CLOSED</span>' : ""} ${c.out ? '<span class="pill" style="background:#f43f5e22;color:var(--danger)">Unusual</span>' : ""}</div>
           <div class="cust-cell-sub"><span class="mono">${esc(c.cid)}</span>${c.branch ? `<span>· ${esc(c.branch)}</span>` : ""} ${roleNote}</div>
         </td>
         <td><div class="struct-tags">${hierPills}${extraTags.join("")}</div></td>
+        <td><div>${renderProductPill(c.card_product, c.upgrade_target_product)}</div>${extraProds ? `<div style="margin-top:3px">${extraProds}</div>` : ""}</td>
         <td>${badge(c.seg6, c.seg6_c)}${extraSegs ? `<div>${extraSegs}</div>` : ""}</td>
-        <td>${badge(c.pay, c.pay_c)}</td>
-        <td>${badge(c.tr, c.tr_c)}</td>
+        <td><div style="display:flex;flex-wrap:wrap;gap:4px">${badge(c.pay, c.pay_c)} ${badge(c.tr, c.tr_c)}</div></td>
         <td class="num">${fmtChf(c.spend)}</td>
         <td class="num">${fmtChf(c.limit)}</td>
         <td class="num mono" title="Peak Limit Used / Min Bill Paid / Max Late Cycles">${((c.util||0)*100).toFixed(0)}% · ${((c.payr||0)*100).toFixed(0)}% · ${((c.late||0)*100).toFixed(0)}%</td>
-        <td><button type="button" class="drill-link" data-open-cid="${esc(c.cid)}">Tree &rarr;</button></td>
+        <td style="white-space:normal;line-height:1.35;min-width:250px">
+          <div style="font-weight:700;color:var(--accent)">${esc(c.campaign_offer || "")}</div>
+          <div style="font-size:11.5px;color:${riskColorForLevel(c.risk_level)};font-weight:600">${esc(c.risk_or_opportunity || "")}</div>
+          <div style="font-size:11px;color:var(--muted)"><strong>Strategy:</strong> ${esc(c.retention_upsell_strategy || "")} · <button type="button" class="drill-link" data-open-cid="${esc(c.cid)}">360&deg; &rarr;</button></div>
+        </td>
       </tr>`;
     }).join("");
     bodyEl.querySelectorAll("tr.drill-row").forEach(tr => {
@@ -7213,16 +7387,19 @@ function renderExplorer() {
           ${a.cid ? `<div class="cust-cell-sub"><button type="button" class="drill-link" data-open-cid="${esc(a.cid)}" data-open-aid="${esc(a.id)}">${esc(a.cname || a.cid)}</button></div>` : ""}
         </td>
         <td><div class="struct-tags">${hierPills}${multiAcctPill}</div></td>
+        <td>${renderProductPill(a.card_product, a.upgrade_target_product)}</td>
         <td>${badge(a.seg6, a.seg6_c)}${secHtml}
           ${a.profile_change ? `<div class="cust-cell-sub">H1: ${esc(a.profiles_h1 || "—")}<br>H2: ${esc(a.profiles_h2 || "—")}<br>${esc(a.profile_change)}</div>` : ""}
         </td>
-        <td>${badge(a.pay, a.pay_c)}</td>
-        <td>${badge(a.sp, a.sp_c)}</td>
-        <td>${badge(a.tr, a.tr_c)}</td>
+        <td><div style="display:flex;flex-wrap:wrap;gap:4px">${badge(a.pay, a.pay_c)} ${badge(a.sp, a.sp_c)} ${badge(a.tr, a.tr_c)}</div></td>
         <td class="num">${fmtChf(a.spend)}</td>
         <td class="num">${fmtChf(a.limit)}</td>
         <td class="num mono" title="Limit Used / Bill Paid / Late Cycles">${((a.util||0)*100).toFixed(0)}% · ${((a.payr||0)*100).toFixed(0)}% · ${((a.late||0)*100).toFixed(0)}%</td>
-        <td style="white-space:normal;line-height:1.35" title="Technical z-scores: ${esc(a.drv)}">${esc(a.why || a.drv)}</td>
+        <td style="white-space:normal;line-height:1.35;min-width:255px" title="Behavioral rationale: ${esc(a.why || a.drv)}">
+          <div style="font-weight:700;color:var(--accent)">${esc(a.campaign_offer || "")}</div>
+          <div style="font-size:11.5px;color:${riskColorForLevel(a.risk_level)};font-weight:600">${esc(a.risk_or_opportunity || "")}</div>
+          <div style="font-size:11px;color:var(--muted)"><strong>Strategy:</strong> ${esc(a.retention_upsell_strategy || "")}</div>
+        </td>
       </tr>`;
     }).join("");
     bodyEl.querySelectorAll("tr.drill-row").forEach(tr => {
@@ -7249,18 +7426,18 @@ function exportFilteredCsv() {
   };
   let lines = [];
   if (isCustView) {
-    const cols = ["customer_id","first_name","last_name","customer_name","branch_code","language_code","token_used","token_status","token_used_txns","card_used_txns","structure_types","owned_accounts","coholder_accounts","total_linked_accounts","kost_count","haka_count","second_card_count","zuka_count","own_cards","total_structure_cards","coholders","multi_structure","structure_tags","primary_segment","all_segments","worst_payment_class","spend_persona","worst_trajectory_class","monthly_spend_chf","credit_limit_chf","current_balance_chf","peak_utilization","min_pay_ratio","max_late_rate","plain_reason"];
+    const cols = ["customer_id","first_name","last_name","customer_name","branch_code","language_code","token_used","token_status","token_used_txns","card_used_txns","card_product","card_products_held","upgrade_target_product","risk_or_opportunity","campaign_offer","retention_upsell_strategy","structure_types","owned_accounts","coholder_accounts","total_linked_accounts","kost_count","haka_count","second_card_count","zuka_count","own_cards","total_structure_cards","coholders","multi_structure","structure_tags","primary_segment","all_segments","worst_payment_class","spend_persona","worst_trajectory_class","monthly_spend_chf","credit_limit_chf","current_balance_chf","peak_utilization","min_pay_ratio","max_late_rate","plain_reason"];
     lines = [cols.join(",")];
     lastFiltered.forEach(c => {
       const cc = c.card_counts || {};
-      lines.push([c.cid,c.first_name||"",c.last_name||"",c.name,c.branch,c.lang,!!c.token_used,c.token_status||(c.token_used?"Token_used":"Card_used"),c.token_used_txns||0,c.card_used_txns||0,(c.struct_types||[]).join("; "),c.owned_n,c.cohold_n,c.acct_n,c.kost_n||0,cc.HAKA||0,cc["2.KA"]||0,cc.ZUKA||0,c.own_cards_n,c.struct_cards_n,c.coholders_n,c.multi_struct,(c.struct_tags||[]).join("; "),c.seg6,(c.all_seg6||[]).join("; "),c.pay,c.sp,c.tr,c.spend,c.limit,c.bal,c.util,c.payr,c.late,c.why||""].map(escCsv).join(","));
+      lines.push([c.cid,c.first_name||"",c.last_name||"",c.name,c.branch,c.lang,!!c.token_used,c.token_status||(c.token_used?"Token_used":"Card_used"),c.token_used_txns||0,c.card_used_txns||0,c.card_product||"Classic",(c.card_products||[]).join("; "),c.upgrade_target_product||"",c.risk_or_opportunity||"",c.campaign_offer||"",c.retention_upsell_strategy||"",(c.struct_types||[]).join("; "),c.owned_n,c.cohold_n,c.acct_n,c.kost_n||0,cc.HAKA||0,cc["2.KA"]||0,cc.ZUKA||0,c.own_cards_n,c.struct_cards_n,c.coholders_n,c.multi_struct,(c.struct_tags||[]).join("; "),c.seg6,(c.all_seg6||[]).join("; "),c.pay,c.sp,c.tr,c.spend,c.limit,c.bal,c.util,c.payr,c.late,c.why||""].map(escCsv).join(","));
     });
   } else {
-    const cols = ["account_id","tla_id","structure_type","hierarchy_depth","kost_count","haka_count","second_card_count","zuka_count","customer_id","first_name","last_name","customer_name","account_type_code","token_used","token_status","token_used_txns","card_used_txns","cards_count","holders_count","customer_linked_accounts","multi_structure","customer_segment","segment_conf","secondary_segments","payment_class","payment_conf","spend_persona","spend_conf","trajectory_class","trajectory_conf","is_outlier","mean_cycle_spend_chf","credit_limit_chf","current_balance_chf","median_utilization","median_pay_ratio","full_pay_rate","missed_or_late_rate","pay_ratio_delta","spend_velocity_ratio","payment_history","fixed_payment_code","segment_code","product","plain_reason","top_drivers"];
+    const cols = ["account_id","tla_id","structure_type","hierarchy_depth","kost_count","haka_count","second_card_count","zuka_count","customer_id","first_name","last_name","customer_name","account_type_code","token_used","token_status","token_used_txns","card_used_txns","cards_count","holders_count","customer_linked_accounts","multi_structure","customer_segment","segment_conf","secondary_segments","payment_class","payment_conf","spend_persona","spend_conf","trajectory_class","trajectory_conf","is_outlier","mean_cycle_spend_chf","credit_limit_chf","current_balance_chf","median_utilization","median_pay_ratio","full_pay_rate","missed_or_late_rate","pay_ratio_delta","spend_velocity_ratio","payment_history","fixed_payment_code","segment_code","product","card_product","upgrade_target_product","risk_or_opportunity","campaign_offer","retention_upsell_strategy","plain_reason","top_drivers"];
     lines = [cols.join(",")];
     lastFiltered.forEach(a => {
       const cc = a.card_counts || {};
-      lines.push([a.id,a.tla_id||a.id,a.struct_type||"PRIVATE",a.hierarchy_depth||2,a.kost_n||0,cc.HAKA||0,cc["2.KA"]||0,cc.ZUKA||0,a.cid||"",a.first_name||"",a.last_name||"",a.cname||"",a.atype||"",!!a.token_used,a.token_status||(a.token_used?"Token_used":"Card_used"),a.token_used_txns||0,a.card_used_txns||0,a.cards_n||0,a.holders_n||1,a.cust_accts_n||1,!!a.multi_struct,a.seg6,a.seg6_c,a.sec6||"",a.pay,a.pay_c,a.sp,a.sp_c,a.tr,a.tr_c,a.out,a.spend,a.limit,a.bal||0,a.util,a.payr,a.fpr,a.late,a.pdel,a.svel,a.ph||"",a.fp,a.seg,a.prod,a.why||"",a.drv].map(escCsv).join(","));
+      lines.push([a.id,a.tla_id||a.id,a.struct_type||"PRIVATE",a.hierarchy_depth||2,a.kost_n||0,cc.HAKA||0,cc["2.KA"]||0,cc.ZUKA||0,a.cid||"",a.first_name||"",a.last_name||"",a.cname||"",a.atype||"",!!a.token_used,a.token_status||(a.token_used?"Token_used":"Card_used"),a.token_used_txns||0,a.card_used_txns||0,a.cards_n||0,a.holders_n||1,a.cust_accts_n||1,!!a.multi_struct,a.seg6,a.seg6_c,a.sec6||"",a.pay,a.pay_c,a.sp,a.sp_c,a.tr,a.tr_c,a.out,a.spend,a.limit,a.bal||0,a.util,a.payr,a.fpr,a.late,a.pdel,a.svel,a.ph||"",a.fp,a.seg,a.prod,a.card_product||"Classic",a.upgrade_target_product||"",a.risk_or_opportunity||"",a.campaign_offer||"",a.retention_upsell_strategy||"",a.why||"",a.drv].map(escCsv).join(","));
     });
   }
   const blob = new Blob([lines.join("\n")], {type: "text/csv;charset=utf-8"});
