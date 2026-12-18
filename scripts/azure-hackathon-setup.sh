@@ -865,6 +865,28 @@ ensure_network() {
       --output none
   fi
 
+  # Attach Standard NAT Gateway so private GPU VMs (--public-ip-address "") have outbound SNAT on Azure
+  az_cmd network public-ip create \
+    --resource-group "$AZURE_RESOURCE_GROUP" \
+    --name pip-nat-hackathon \
+    --location "$AZURE_LOCATION" \
+    --sku Standard \
+    --allocation-method Static \
+    --output none
+  az_cmd network nat gateway create \
+    --resource-group "$AZURE_RESOURCE_GROUP" \
+    --name nat-hackathon \
+    --location "$AZURE_LOCATION" \
+    --public-ip-addresses pip-nat-hackathon \
+    --idle-timeout 10 \
+    --output none
+  az_cmd network vnet subnet update \
+    --resource-group "$AZURE_RESOURCE_GROUP" \
+    --vnet-name "$VNET_NAME" \
+    --name "$SUBNET_NAME" \
+    --nat-gateway nat-hackathon \
+    --output none
+
   az_cmd network nsg create --resource-group "$AZURE_RESOURCE_GROUP" --name nsg-workspace --location "$AZURE_LOCATION" --output none
   az_cmd network nsg rule create --resource-group "$AZURE_RESOURCE_GROUP" --nsg-name nsg-workspace \
     --name allow-ssh-vnet --priority 100 --direction Inbound --access Allow --protocol Tcp \

@@ -826,6 +826,9 @@ def test_foundry_vlm_gate_managed_identity_workspace_and_operator_flow(tmp_path:
 
     # Verify Workspace-1 VM create attached the User-Assigned Managed Identity id-hackathon-team2-ops
     calls = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines()]
+    assert any(c["args"][:4] == ["network", "nat", "gateway", "create"] for c in calls), (
+        "ensure_network must attach an Azure NAT Gateway so private GPU VMs (--public-ip-address '') have outbound SNAT"
+    )
     ws1_create = next(
         c["args"] for c in calls if c["args"][:2] == ["vm", "create"] and "vm-hackathon-workspace-1" in c["args"]
     )
