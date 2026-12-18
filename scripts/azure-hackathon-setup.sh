@@ -595,8 +595,6 @@ RestartSec=2
 WantedBy=multi-user.target
 UNIT_BRIDGE_EOF
 
-sed -i "s|\${ADMIN_USER}|${ADMIN_USER}|g; s|\${VLM_RAW_GATE_PORT}|${VLM_RAW_GATE_PORT}|g; s|\${VLM_GATE_PORT}|${VLM_GATE_PORT}|g; s|\${vm_label}|${vm_label}|g; s|\${gpu_label}|${gpu_label}|g; s|\${gpu_model_id}|${gpu_model_id}|g" \
-  /etc/systemd/system/hackathon-vlm-gate.service /etc/systemd/system/hackathon-vlm-bridge.service
 systemctl daemon-reload
 systemctl enable --now hackathon-vlm-gate.service hackathon-vlm-bridge.service
 EOF
