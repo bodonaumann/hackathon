@@ -515,9 +515,10 @@ if ! command -v nvidia-smi >/dev/null 2>&1; then
     > /etc/apt/sources.list.d/nvidia-container-toolkit.list
   apt-get update -qq && apt-get install -y -qq nvidia-container-toolkit
   nvidia-ctk runtime configure --runtime=docker
-  systemctl enable --now docker
   modprobe nvidia || true
   modprobe nvidia_uvm || true
+  systemctl enable --now docker
+  systemctl restart docker
 else
   apt-get update -qq
   apt-get install -y -qq git curl ca-certificates python3 python3-venv
@@ -585,6 +586,7 @@ After=hackathon-vlm-gate.service
 User=${ADMIN_USER}
 WorkingDirectory=/srv/hackathon
 EnvironmentFile=/etc/hackathon/vlm-gate.env
+Environment=PATH=/home/${ADMIN_USER}/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ExecStart=/home/${ADMIN_USER}/.local/bin/uv run python -m hackathon.server.vlm_gate node-bridge --host 0.0.0.0 --port ${VLM_GATE_PORT} --gate-url http://127.0.0.1:${VLM_RAW_GATE_PORT} --upstream-url http://127.0.0.1:8000 --node-name ${vm_label} --gpu-label ${gpu_label} --model ${gpu_model_id}
 Restart=always
 RestartSec=2

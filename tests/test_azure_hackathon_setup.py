@@ -873,6 +873,7 @@ def test_foundry_vlm_gate_managed_identity_workspace_and_operator_flow(tmp_path:
     v100_ci = (ci_dir / "vm-hackathon-h100-1.sh").read_text(encoding="utf-8")
     assert subprocess.run(["bash", "-n", str(ci_dir / "vm-hackathon-h100-1.sh")], check=False).returncode == 0
     assert "-server-open-" not in v100_ci, "Volta V100 must NOT use -server-open- kernel modules"
+    assert "systemctl restart docker" in v100_ci, "Must restart docker after nvidia-ctk runtime configure"
     assert "--tensor-parallel-size 2" in v100_ci
     assert "--dtype float16" in v100_ci
     assert "--model 'gpt-4.1'" not in v100_ci, "GPU vLLM must not receive Foundry model gpt-4.1"
