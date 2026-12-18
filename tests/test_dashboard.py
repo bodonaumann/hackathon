@@ -3703,3 +3703,163 @@ if (zeroActive.includes("NaN")) {{
     proc = subprocess.run([node_bin, str(harness_p)], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"Overview pie & simplified card JS check failed:\n{proc.stderr}"
 
+
+def test_customer_segment_icons_across_overview_and_tabs(tmp_path: Path) -> None:
+    """All 7 customer segments render unique 24x24 1.5px-stroke UCC SVG icons across Overview and segment views."""
+    ds_dir = tmp_path / "seg_icons_ds"
+    generate_dataset(
+        customers_n=50, months=6, end_ym="2026-11", seed=2041, out_dir=ds_dir, scenario="baseline"
+    )
+    bundle = load_dataset(ds_dir)
+    res = CustomerClassifier(seed=2041).fit_predict(bundle)
+    html = render_dashboard_html(datasets={"IconsDS": (bundle, res)})
+
+    assert "SEGMENT_ICON_PATHS" in html
+    assert ".seg-icon" in html
+
+    node_bin = shutil.which("node")
+    assert node_bin is not None
+    m = re.search(r"<script>(.*)</script>", html, flags=re.DOTALL)
+    assert m is not None
+    js_harness = f"""
+const elements = {{}};
+function makeEl(id) {{
+  return {{
+    id,
+    innerHTML: "",
+    textContent: "",
+    value: "",
+    checked: false,
+    hidden: false,
+    style: {{}},
+    dataset: {{}},
+    classList: {{ toggle() {{}}, add() {{}}, remove() {{}}, contains() {{ return false; }} }},
+    setAttribute() {{}},
+    getAttribute() {{ return null; }},
+    appendChild() {{}},
+    insertBefore() {{}},
+    addEventListener() {{}},
+    removeEventListener() {{}},
+    getBoundingClientRect() {{ return {{ width: 640, height: 420, left: 0, top: 0 }}; }},
+    getContext() {{ return new Proxy({{}}, {{ get: () => () => ({{ width: 24 }}) }}); }},
+    scrollIntoView() {{}},
+    querySelector() {{ return null; }},
+    querySelectorAll() {{ return []; }},
+  }};
+}}
+global.window = {{
+  addEventListener() {{}},
+  location: {{ protocol: "file:", hash: "", search: "", pathname: "/dashboard.html" }},
+  history: {{ pushState() {{}}, replaceState() {{}} }},
+}};
+global.location = global.window.location;
+global.history = global.window.history;
+global.requestAnimationFrame = () => {{}};
+global.document = {{
+  hidden: false,
+  documentElement: {{ getAttribute() {{ return "light"; }}, setAttribute() {{}} }},
+  getElementById(id) {{
+    if (!elements[id]) elements[id] = makeEl(id);
+    return elements[id];
+  }},
+  querySelector() {{ return makeEl("qs"); }},
+  querySelectorAll() {{ return []; }},
+  createElement(tag) {{ return makeEl(tag); }},
+  addEventListener() {{}},
+}};
+{m.group(1)}
+
+const allSegs = [
+  "HIGH_VALUE_HIGH_ENGAGEMENT",
+  "FREQUENT_SHOPPERS",
+  "TRAVEL_ORIENTED",
+  "DINING_EVERYDAY",
+  "DECLINING_ACTIVITY",
+  "REVOLVER",
+  "OTHERS",
+];
+const seenPaths = new Set();
+for (const s of allSegs) {{
+  const p = SEGMENT_ICON_PATHS[s];
+  if (!p || typeof p !== "string" || !p.includes("<")) {{
+    throw new Error("Missing SVG path definition for " + s);
+  }}
+  seenPaths.add(p);
+  const ic = segIcon(s, 16, "#059669");
+  if (!ic.includes('data-seg-icon="' + s + '"') || !ic.includes('viewBox="0 0 24 24"') || !ic.includes('stroke-width="1.5"')) {{
+    throw new Error("UCC 24x24 1.5px SVG contract violated for " + s + ": " + ic);
+  }}
+}}
+if (seenPaths.size !== allSegs.length) {{
+  throw new Error("Expected 7 distinct SVG icon paths, got " + seenPaths.size);
+}}
+
+// Non-segment codes and empty strings must fall back cleanly to .dot without broken SVG
+for (const nonSeg of ["TRANSACTOR", "STABLE", ""]) {{
+  const fb = segIcon(nonSeg, 16, "#34d399");
+  if (!fb.includes('class="dot"') || fb.includes("<svg")) {{
+    throw new Error("Expected .dot fallback for non-segment code " + nonSeg + ": " + fb);
+  }}
+}}
+
+// Overview AI Clustering mode: pie legend, filter chips, selected segment card badge, Risk/Opportunity items
+for (const s of DATA.axes.customer_segment) {{
+  if (!elements["overviewSegPieChart"].innerHTML.includes('data-seg-icon="' + s + '"')) {{
+    throw new Error("Overview pie legend missing icon for " + s);
+  }}
+  if (!elements["overviewSegFilterBar"].innerHTML.includes('data-seg-icon="' + s + '"')) {{
+    throw new Error("Overview filter chip missing icon for " + s);
+  }}
+}}
+if (!elements["seg6Grid"].innerHTML.includes("seg-icon-badge") || !elements["seg6Grid"].innerHTML.includes('data-seg-icon="HIGH_VALUE_HIGH_ENGAGEMENT"')) {{
+  throw new Error("Overview selected segment card missing boxed icon badge: " + elements["seg6Grid"].innerHTML);
+}}
+const roCombined = elements["overviewRiskSegments"].innerHTML + elements["overviewOpportunitySegments"].innerHTML;
+for (const s of DATA.axes.customer_segment) {{
+  if (!roCombined.includes('data-seg-icon="' + s + '"')) {{
+    throw new Error("Overview Risk/Opportunity panel missing icon for " + s);
+  }}
+}}
+
+// Overview Rule-Based mode (includes OTHERS)
+overviewSegMode = "rules";
+selectedOverviewSeg = "OTHERS";
+renderCustomerSegments(DATA.datasets[currentDs]);
+for (const s of DATA.ruleSegments) {{
+  if (!elements["overviewSegPieChart"].innerHTML.includes('data-seg-icon="' + s + '"')) {{
+    throw new Error("Rule-Based overview pie legend missing icon for " + s);
+  }}
+  if (!elements["overviewSegFilterBar"].innerHTML.includes('data-seg-icon="' + s + '"')) {{
+    throw new Error("Rule-Based overview filter chip missing icon for " + s);
+  }}
+}}
+if (!elements["seg6Grid"].innerHTML.includes('data-seg-icon="OTHERS"')) {{
+  throw new Error("Rule-Based selected OTHERS tile missing icon");
+}}
+
+// Segment Profiles & Rule-Based Segments tabs + badge() pills
+renderSegmentProfilesTab(DATA.datasets[currentDs]);
+renderRuleSegmentsTab(DATA.datasets[currentDs]);
+for (const elId of ["segProfilePicker", "segDetailHeader", "segCompareChips", "segmentCompareTable", "segmentDefinitionsGrid"]) {{
+  if (!elements[elId].innerHTML.includes("data-seg-icon=")) {{
+    throw new Error("Missing segment icon in #" + elId);
+  }}
+}}
+for (const elId of ["ruleSegProfilePicker", "ruleSegDetailHeader", "ruleSegCompareChips", "ruleSegmentCompareTable", "ruleDefinitionsGrid"]) {{
+  if (!elements[elId].innerHTML.includes("data-seg-icon=")) {{
+    throw new Error("Missing rule segment icon in #" + elId);
+  }}
+}}
+if (!badge("FREQUENT_SHOPPERS").includes('data-seg-icon="FREQUENT_SHOPPERS"')) {{
+  throw new Error("badge(FREQUENT_SHOPPERS) missing segment icon");
+}}
+if (badge("TRANSACTOR").includes("data-seg-icon=")) {{
+  throw new Error("badge(TRANSACTOR) should not attach customer segment icon");
+}}
+"""
+    harness_p = tmp_path / "seg_icons_dom.js"
+    harness_p.write_text(js_harness, encoding="utf-8")
+    proc = subprocess.run([node_bin, str(harness_p)], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"Customer segment icons JS check failed:\n{proc.stderr}"
+
+

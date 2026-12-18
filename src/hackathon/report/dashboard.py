@@ -3580,8 +3580,8 @@ main { max-width: 1360px; margin: 0 auto; padding: 20px 24px 64px; }
   border-radius: 10px; padding: 12px 14px; cursor: pointer; transition: transform .12s, border-color .15s;
 }
 .seg6-tile:hover { transform: translateY(-1px); border-color: var(--accent); }
-.seg6-meta { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 4px; font-variant-numeric: tabular-nums; }
-.seg6-title { font-weight: 700; font-size: 13.5px; display: flex; align-items: center; gap: 7px; }
+.seg6-meta { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 5px; font-variant-numeric: tabular-nums; }
+.seg6-title { font-weight: 700; font-size: 13.5px; display: flex; align-items: center; gap: 8px; }
 .seg6-desc { font-size: 11.5px; color: var(--muted); margin-bottom: 8px; }
 .seg6-foot { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-top: 7px; font-size: 11px; color: var(--muted); }
 .sec-tag {
@@ -3616,6 +3616,8 @@ main { max-width: 1360px; margin: 0 auto; padding: 20px 24px 64px; }
 .bar-meta .seg-name { font-weight: 600; display: flex; align-items: center; gap: 7px; }
 .bar-desc { font-size: 11.5px; color: var(--muted); margin-bottom: 5px; }
 .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
+.seg-icon { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; line-height: 0; }
+.seg-icon-badge { width: 28px; height: 28px; border-radius: 6px; border: 1px solid; display: inline-grid; place-items: center; flex-shrink: 0; }
 .bar-track { position: relative; height: 10px; background: var(--surface2); border-radius: 999px; overflow: visible; }
 .bar-fill { height: 100%; border-radius: 999px; transition: width .25s ease; }
 .bar-ref-tick { position: absolute; top: -3px; width: 2px; height: 16px; background: var(--text); border-radius: 1px; pointer-events: none; }
@@ -3719,7 +3721,7 @@ tr:hover td { background: rgba(56,189,248,.06); }
 .wrow .wref { position: absolute; top: -2px; width: 2px; height: 11px; background: var(--text); }
 .wrow .wval { width: auto; min-width: 78px; text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; font-size: 11px; white-space: nowrap; }
 
-.pill { display: inline-block; padding: 3px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; white-space: nowrap; }
+.pill { display: inline-flex; align-items: center; gap: 4px; padding: 3px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; white-space: nowrap; }
 .filter-bar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; align-items: center; }
 .filter-bar input, .filter-bar select {
   background: var(--surface2); color: var(--text); border: 1px solid var(--border);
@@ -5103,10 +5105,30 @@ function shiftWord(jsd) {
   return "Major shift";
 }
 
+const SEGMENT_ICON_PATHS = {
+  HIGH_VALUE_HIGH_ENGAGEMENT: '<path d="M6 3h12l4 6-10 12L2 9Z"/><path d="M2 9h20"/><path d="M12 21 8 9l4-6 4 6Z"/>',
+  FREQUENT_SHOPPERS: '<path d="M6 7h12l1 13H5Z"/><path d="M9 7V5a3 3 0 0 1 6 0v2"/>',
+  TRAVEL_ORIENTED: '<path d="M17.8 19.2 16 11l3.5-3.5C21 6 21.5 4 21 3c-1-.5-3 0-4.5 1.5L13 8 4.8 6.2c-.5-.1-.9.1-1.1.5l-.3.5c-.2.5-.1 1 .3 1.3L9 12l-2 3H4l-1 1 3 2 2 3 1-1v-3l3-2 3.5 5.3c.3.4.8.5 1.3.3l.5-.2c.4-.3.6-.7.5-1.2Z"/>',
+  DINING_EVERYDAY: '<path d="M17 8h1a3 3 0 0 1 0 6h-1"/><path d="M5 8h12v5a5 5 0 0 1-5 5h-2a5 5 0 0 1-5-5Z"/><path d="M4 21h14"/><path d="M8 3v2M11 3v2M14 3v2"/>',
+  DECLINING_ACTIVITY: '<path d="m3 7 6 6 4-4 8 8"/><path d="M15 17h6v-6"/>',
+  REVOLVER: '<path d="M21 12a9 9 0 0 0-15.4-6.4L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 15.4 6.4L21 16"/><path d="M21 21v-5h-5"/>',
+  OTHERS: '<circle cx="9" cy="8" r="3.3"/><path d="M3 19c0-3 2.7-5 6-5s6 2 6 5"/><path d="M15.8 5.2a3.3 3.3 0 0 1 0 5.6"/><path d="M21 19c0-2.5-1.8-4.3-4.5-4.8"/>',
+};
+
+function segIcon(code, size = 15, color = "", boxed = false) {
+  const paths = SEGMENT_ICON_PATHS[code];
+  const c = color || colOf(code);
+  if (!paths) return `<span class="dot" style="background:${c}"></span>`;
+  const cls = boxed ? "seg-icon seg-icon-badge" : "seg-icon";
+  const st = boxed ? `color:${c};background:${c}1a;border-color:${c}45` : `color:${c}`;
+  return `<span class="${cls}" data-seg-icon="${esc(code)}" style="${st}" aria-hidden="true"><svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">${paths}</svg></span>`;
+}
+
 function badge(code, conf) {
   const c = colOf(code);
   const pct = conf !== undefined ? ` · ${(conf*100).toFixed(0)}%` : "";
-  return `<span class="pill" title="${esc(code)} (${esc(DATA.descriptions[code] || "")})" style="background:${c}22;color:${c};border:1px solid ${c}55">${esc(lbl(code))}${pct}</span>`;
+  const ic = SEGMENT_ICON_PATHS[code] ? segIcon(code, 12.5, c) : "";
+  return `<span class="pill" title="${esc(code)} (${esc(DATA.descriptions[code] || "")})" style="background:${c}22;color:${c};border:1px solid ${c}55">${ic}${esc(lbl(code))}${pct}</span>`;
 }
 
 function dsTotalAccounts(ds) { return ds.total_accounts || ds.accounts.length; }
@@ -5709,7 +5731,7 @@ function renderOverviewSegPieHtml(items, selectedSeg, totalCust) {
   const legend = `<div class="ov-pie-legend">${items.map(it => {
     const isSel = it.seg === selectedSeg;
     return `<button type="button" class="ov-pie-item${isSel ? " active" : ""}" data-select-seg="${esc(it.seg)}" style="border-left-color:${it.color}">
-      <span style="display:inline-flex;align-items:center;gap:6px;font-weight:700"><span class="dot" style="background:${it.color}"></span>${esc(it.label)}</span>
+      <span style="display:inline-flex;align-items:center;gap:6px;font-weight:700">${segIcon(it.seg, 16, it.color)}${esc(it.label)}</span>
       <span><strong>${it.count.toLocaleString()}</strong> (${Number(it.share || 0).toFixed(1)}%)${it.deltaBadge}</span>
     </button>`;
   }).join("")}</div>`;
@@ -5793,7 +5815,7 @@ function renderCustomerSegments(ds) {
     filterBarEl.innerHTML = segItems.map(it => {
       const isSel = it.seg === selectedOverviewSeg;
       return `<button type="button" class="ov-seg-chip${isSel ? " active" : ""}" data-select-seg="${esc(it.seg)}">
-        <span class="dot" style="background:${it.color}"></span>${esc(it.label)} <span>(${it.count.toLocaleString()})</span>
+        ${segIcon(it.seg, 15, it.color)}${esc(it.label)} <span>(${it.count.toLocaleString()})</span>
       </button>`;
     }).join("");
     filterBarEl.querySelectorAll("[data-select-seg]").forEach(el => {
@@ -5836,7 +5858,7 @@ function renderCustomerSegments(ds) {
     const tierHtml = renderCardTierBreakdownHtml(d.card_tier_breakdown);
     return `<div class="seg6-tile" data-seg6="${seg}" title="${esc(lbl(seg))}: ${esc(defTxt + ruleTip)} (Click to open segment profile)" style="border-left-color:${c}" role="button" tabindex="0">
       <div class="seg6-meta">
-        <span class="seg6-title"><span class="dot" style="background:${c}"></span>${esc(lbl(seg))} ${focusBadge}</span>
+        <span class="seg6-title">${segIcon(seg, 18, c, true)}${esc(lbl(seg))} ${focusBadge}</span>
         <span><strong>${custCnt.toLocaleString()}</strong> customers (${custShare}%)${deltaBadge}</span>
       </div>
       <div class="seg6-desc">${esc(defTxt)}</div>
@@ -6180,7 +6202,7 @@ function renderSegmentComparison(ds) {
       order.map(seg => {
         const on = comparedSegments.has(seg);
         return `<button type="button" class="cmp-chip ${on ? "on" : ""}" data-cmp-seg="${seg}">
-          <span class="dot" style="background:${colOf(seg)}"></span>${esc(lbl(seg))}
+          ${segIcon(seg, 14, colOf(seg))}${esc(lbl(seg))}
         </button>`;
       }).join("");
     chipsEl.querySelectorAll("[data-cmp-seg]").forEach(btn => {
@@ -6234,7 +6256,7 @@ function renderSegmentComparison(ds) {
   let html = `<thead><tr><th style="min-width:190px">Metric</th>` +
     cols.map(s => `<th style="min-width:175px">
       <button type="button" class="drill-link" data-open-seg-prof="${s}" style="text-decoration:none;display:inline-flex;align-items:center;gap:6px">
-        <span class="dot" style="background:${colOf(s)}"></span>${esc(lbl(s))}
+        ${segIcon(s, 15, colOf(s))}${esc(lbl(s))}
       </button>
     </th>`).join("") + `</tr></thead><tbody>`;
   metricRows.forEach(([rName, fn]) => {
@@ -6264,7 +6286,7 @@ function renderSegmentProfilesTab(ds) {
       const isAct = seg === activeSegmentProfile;
       return `<button type="button" class="seg-pick-btn ${isAct ? "active" : ""}" data-pick-seg="${seg}" style="border-left-color:${c}" title="${esc(d.definition || DATA.descriptions[seg] || "")}">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:3px">
-          <strong style="font-size:12.5px;display:inline-flex;align-items:center;gap:6px"><span class="dot" style="background:${c}"></span>${esc(lbl(seg))}</strong>
+          <strong style="font-size:12.5px;display:inline-flex;align-items:center;gap:6px">${segIcon(seg, 16, c)}${esc(lbl(seg))}</strong>
           ${d.is_focus ? '<span class="focus-pill">Focus</span>' : ""}
         </div>
         <div style="font-size:11.5px;color:var(--muted);font-variant-numeric:tabular-nums">
@@ -6287,7 +6309,7 @@ function renderSegmentProfilesTab(ds) {
     headEl.innerHTML = `
       <div>
         <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:4px">
-          <span class="dot" style="background:${segCol};width:13px;height:13px"></span>
+          ${segIcon(activeSegmentProfile, 19, segCol, true)}
           <h2 style="margin:0;font-size:19px">${esc(d.label || lbl(activeSegmentProfile))}</h2>
           ${d.is_focus ? '<span class="focus-pill">Initial Focus Segment</span>' : ""}
           <span class="pill" style="background:${segCol}22;color:${segCol};border:1px solid ${segCol}55">${(d.customer_count || 0).toLocaleString()} Customers (${(d.customer_share_pct || 0).toFixed(1)}%)</span>
@@ -6381,7 +6403,7 @@ function renderSegmentProfilesTab(ds) {
       const sd = details[seg] || {};
       const c = colOf(seg);
       return `<div class="def-item" style="border-left-color:${c}">
-        <strong><span class="dot" style="background:${c}"></span>${esc(lbl(seg))} ${sd.is_focus ? '<span class="focus-pill">Focus</span>' : ""}</strong>
+        <strong>${segIcon(seg, 16, c)}${esc(lbl(seg))} ${sd.is_focus ? '<span class="focus-pill">Focus</span>' : ""}</strong>
         <div style="margin-bottom:4px">${esc(DATA.descriptions[seg] || "")}</div>
         <div style="color:var(--muted);font-size:11px"><strong>Signals:</strong> ${esc((DATA.segmentSignals && DATA.segmentSignals[seg]) || sd.signals || "")}</div>
       </div>`;
@@ -6401,7 +6423,7 @@ function renderRuleSegmentComparison(ds) {
       order.map(seg => {
         const on = comparedRuleSegments.has(seg);
         return `<button type="button" class="cmp-chip ${on ? "on" : ""}" data-cmp-rseg="${seg}">
-          <span class="dot" style="background:${colOf(seg)}"></span>${esc(lbl(seg))}
+          ${segIcon(seg, 14, colOf(seg))}${esc(lbl(seg))}
         </button>`;
       }).join("");
     chipsEl.querySelectorAll("[data-cmp-rseg]").forEach(btn => {
@@ -6457,7 +6479,7 @@ function renderRuleSegmentComparison(ds) {
   let html = `<thead><tr><th style="min-width:210px">Metric / Rule Variable</th>` +
     cols.map(s => `<th style="min-width:175px">
       <button type="button" class="drill-link" data-open-rseg-prof="${s}" style="text-decoration:none;display:inline-flex;align-items:center;gap:6px">
-        <span class="dot" style="background:${colOf(s)}"></span>${esc(lbl(s))}
+        ${segIcon(s, 15, colOf(s))}${esc(lbl(s))}
       </button>
     </th>`).join("") + `</tr></thead><tbody>`;
   metricRows.forEach(([rName, fn]) => {
@@ -6488,7 +6510,7 @@ function renderRuleSegmentsTab(ds) {
       const tip = `${d.definition || ""} · ${d.rule_formula || ""}`;
       return `<button type="button" class="seg-pick-btn ${isAct ? "active" : ""}" data-pick-rseg="${seg}" style="border-left-color:${c}" title="${esc(tip)}">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:3px">
-          <strong style="font-size:12.5px;display:inline-flex;align-items:center;gap:6px"><span class="dot" style="background:${c}"></span>${esc(lbl(seg))}</strong>
+          <strong style="font-size:12.5px;display:inline-flex;align-items:center;gap:6px">${segIcon(seg, 16, c)}${esc(lbl(seg))}</strong>
           <span class="focus-pill">P${d.priority_rank || ""}</span>
         </div>
         <div style="font-size:11.5px;color:var(--muted);font-variant-numeric:tabular-nums">
@@ -6514,7 +6536,7 @@ function renderRuleSegmentsTab(ds) {
     headEl.innerHTML = `
       <div>
         <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:4px">
-          <span class="dot" style="background:${segCol};width:13px;height:13px"></span>
+          ${segIcon(activeRuleSegmentProfile, 19, segCol, true)}
           <h2 style="margin:0;font-size:19px">${esc(d.label || lbl(activeRuleSegmentProfile))}</h2>
           <span class="focus-pill">Priority #${d.priority_rank || 1}</span>
           ${d.is_focus ? '<span class="focus-pill">Focus Segment</span>' : ""}
@@ -6614,7 +6636,7 @@ function renderRuleSegmentsTab(ds) {
       const defTxt = (DATA.ruleDefinitions && DATA.ruleDefinitions[seg]) || sd.definition || "";
       const formTxt = (DATA.ruleFormulas && DATA.ruleFormulas[seg]) || sd.rule_formula || "";
       return `<div class="def-item" style="border-left-color:${c}">
-        <strong><span class="dot" style="background:${c}"></span>${esc(lbl(seg))} <span class="focus-pill">Priority #${sd.priority_rank || ""}</span></strong>
+        <strong>${segIcon(seg, 16, c)}${esc(lbl(seg))} <span class="focus-pill">Priority #${sd.priority_rank || ""}</span></strong>
         <div style="margin-bottom:5px">${esc(defTxt)}</div>
         <div style="color:var(--muted);font-size:11px"><strong>Rule:</strong> <code>${esc(formTxt)}</code></div>
       </div>`;
@@ -6716,7 +6738,7 @@ function renderRiskAndOpportunityPanels(ds) {
     const actionTxt = ins.retention_upsell_strategy || ins.campaign_offer || (DATA.actions && DATA.actions[seg]) || "";
     return `<div class="ro-item" data-ro-seg="${esc(seg)}" style="border-left-color:${c}" role="button" tabindex="0">
       <div class="ro-item-head">
-        <span class="ro-item-title"><span class="dot" style="background:${c}"></span>${esc(lbl(seg))} <span class="ro-type-badge ${badgeCls}">${badgeLbl}</span></span>
+        <span class="ro-item-title">${segIcon(seg, 16, c)}${esc(lbl(seg))} <span class="ro-type-badge ${badgeCls}">${badgeLbl}</span></span>
         <span style="font-size:12px;font-variant-numeric:tabular-nums"><strong>${custCnt.toLocaleString()}</strong> customers (${custShare.toFixed(1)}%)${deltaBadge}</span>
       </div>
       <div class="ro-insight" style="color:${txtCol}">${esc(insightTxt)}</div>
@@ -6859,7 +6881,7 @@ function renderShiftStrip() {
   });
 
   document.getElementById("stripLegend").innerHTML = keys.map(k =>
-    `<span class="leg-chip" style="cursor:default"><span class="dot" style="background:${colOf(k)}"></span>${esc(lbl(k))}</span>`
+    `<span class="leg-chip" style="cursor:default">${segIcon(k, 14, colOf(k))}${esc(lbl(k))}</span>`
   ).join("");
 }
 
@@ -6885,7 +6907,7 @@ function renderProfiles() {
     }
     const act = (DATA.actions && DATA.actions[p.segment]) || "";
     return `<div class="pcard" data-fkey="${fkey}" data-seg="${p.segment}" style="border-top-color:${c}" role="button" tabindex="0">
-      <h3><span>${esc(lbl(p.segment))}</span><span style="color:${c}">${p.count} (${p.share_pct}%)</span></h3>
+      <h3><span style="display:inline-flex;align-items:center;gap:6px">${segIcon(p.segment, 16, c)}${esc(lbl(p.segment))}</span><span style="color:${c}">${p.count} (${p.share_pct}%)</span></h3>
       <p>${esc(DATA.descriptions[p.segment] || "")}</p>
       ${act ? `<div class="action-pill">Suggested action: ${esc(act)}</div>` : ""}
       <div class="pstats">
@@ -8123,7 +8145,7 @@ function renderPCA() {
     (pcaAxis === "seg6" ? DATA.axes.customer_segment : pcaAxis === "sp" ? DATA.axes.spend_persona : pcaAxis === "pay" ? DATA.axes.payment_class : DATA.axes.trajectory_class);
   legend.innerHTML = order.filter(k => groups[k]).map(k =>
     `<span class="leg-chip ${pcaHighlight && pcaHighlight !== k ? 'dim' : ''}" data-lbl="${k}" role="button" tabindex="0">
-      <span class="dot" style="background:${colOf(k)}"></span>${esc(lbl(k))} (${groups[k].length})
+      ${segIcon(k, 14, colOf(k))}${esc(lbl(k))} (${groups[k].length})
     </span>`
   ).join("");
   legend.querySelectorAll(".leg-chip").forEach(ch => {
