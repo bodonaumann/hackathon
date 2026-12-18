@@ -739,8 +739,6 @@ def test_foundry_vlm_gate_managed_identity_workspace_and_operator_flow(tmp_path:
         f"AZURE_FOUNDRY_API_KEY={foundry_secret}\n"
         "AZURE_FOUNDRY_MODEL=gpt-4.1\n"
         "AZURE_FOUNDRY_MODELS=gpt-4.1,gpt-5-mini\n"
-        "VLM_CLUSTER_URL=https://vlm-hackathon.naumann.cloud\n"
-        f"VLM_CLUSTER_API_KEY={vlm_cluster_secret}\n"
         "HACKATHON_LLM_API_KEY=hk-ucc-team2-secret-123456\n"
         "WORKSPACE_AGENT_TOKEN=wsa-ucc-team2-secret-654321\n"
         f"SSH_KEY_PATH={ssh_key}\n",
@@ -844,14 +842,50 @@ def test_foundry_vlm_gate_managed_identity_workspace_and_operator_flow(tmp_path:
     gate_env_txt = gate_env.read_text(encoding="utf-8")
     assert "AZURE_FOUNDRY_ENDPOINT=https://ucc-team2-foundry.cognitiveservices.azure.com/" in gate_env_txt
     assert "AZURE_FOUNDRY_MODELS=gpt-4.1,gpt-5-mini" in gate_env_txt
-    assert "VLM_CLUSTER_URL=https://vlm-hackathon.naumann.cloud" in gate_env_txt
-    assert f"VLM_CLUSTER_API_KEY={vlm_cluster_secret}" in gate_env_txt
     assert "server 127.0.0.1:8788" in nginx_conf.read_text(encoding="utf-8")
     assert "location /_foundry/" in nginx_conf.read_text(encoding="utf-8")
     assert "location /_vlm_cluster/" in nginx_conf.read_text(encoding="utf-8")
     assert "default: gpt-4.1" in (hermes_home / "config.yaml").read_text(encoding="utf-8")
 
-    # 3. operator.sh status shows Azure AI Foundry + VLM machines status cleanly with zero leaked keys
+    # 3. operator.sh h100-up with V100 SKU (`Standard_NC12s_v3`) alongside Azure AI Foundry:
+    #    - uses proprietary non-open NVIDIA driver + `--tensor-parallel-size 2 --dtype float16` + VLM HF model (not `gpt-4.1`)
+    #    - auto-wires BOTH Azure VLM cluster VMs into `VLM_CLUSTER_URL=http://10.42.1.10:8787,http://10.42.1.11:8787`
+    #    - keeps Workspace-1 nginx pointed solely at unified hybrid bridge `127.0.0.1:8788` (no blind round-robin to raw vLLM)
+    r_v100 = subprocess.run(
+        [
+            "bash",
+            str(OPERATOR_SH),
+            "h100-up",
+            "--state-dir",
+            str(state_dir),
+            "--count",
+            "2",
+            "--sku",
+            "Standard_NC12s_v3",
+            "--no-wait",
+        ],
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert r_v100.returncode == 0, r_v100.stdout + r_v100.stderr
+    v100_ci = (ci_dir / "vm-hackathon-h100-1.sh").read_text(encoding="utf-8")
+    assert subprocess.run(["bash", "-n", str(ci_dir / "vm-hackathon-h100-1.sh")], check=False).returncode == 0
+    assert "-server-open-" not in v100_ci, "Volta V100 must NOT use -server-open- kernel modules"
+    assert "--tensor-parallel-size 2" in v100_ci
+    assert "--dtype float16" in v100_ci
+    assert "--model 'gpt-4.1'" not in v100_ci, "GPU vLLM must not receive Foundry model gpt-4.1"
+    assert "--gpu-label 2x-V100-32GB" in v100_ci
+
+    gate_env_hybrid = gate_env.read_text(encoding="utf-8")
+    assert "AZURE_FOUNDRY_ENDPOINT=https://ucc-team2-foundry.cognitiveservices.azure.com/" in gate_env_hybrid
+    assert "VLM_CLUSTER_URL=http://10.42.1.10:8787,http://10.42.1.11:8787" in gate_env_hybrid
+    nginx_hybrid = nginx_conf.read_text(encoding="utf-8")
+    assert "server 127.0.0.1:8788" in nginx_hybrid
+    assert "server 10.42.1.10:8787" not in nginx_hybrid, "Hybrid nginx must route via 127.0.0.1:8788 unified bridge"
+
+    # 4. operator.sh status shows Azure AI Foundry + Azure VLM GPU cluster nodes cleanly with zero leaked keys
     r_st = subprocess.run(
         ["bash", str(OPERATOR_SH), "status", "--state-dir", str(state_dir)],
         env=env,
@@ -861,7 +895,22 @@ def test_foundry_vlm_gate_managed_identity_workspace_and_operator_flow(tmp_path:
     )
     assert r_st.returncode == 0, r_st.stdout + r_st.stderr
     assert "ucc-team2-foundry" in r_st.stdout
-    assert "vlm-hackathon.naumann.cloud" in r_st.stdout
+    assert "vm-hackathon-h100-1" in r_st.stdout
+    assert "vm-hackathon-h100-2" in r_st.stdout
     assert foundry_secret not in (r_st.stdout + r_st.stderr)
     assert vlm_cluster_secret not in (r_st.stdout + r_st.stderr)
+
+    # 5. operator.sh h100-stop deallocates Azure VLM cluster VMs while keeping Foundry bridge online (not 503!)
+    r_stop = subprocess.run(
+        ["bash", str(OPERATOR_SH), "h100-stop", "--state-dir", str(state_dir)],
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert r_stop.returncode == 0, r_stop.stdout + r_stop.stderr
+    assert "VLM_CLUSTER_URL=\n" in gate_env.read_text(encoding="utf-8")
+    assert "server 127.0.0.1:8788" in nginx_conf.read_text(encoding="utf-8")
+    assert "return 503" not in nginx_conf.read_text(encoding="utf-8")
+
 

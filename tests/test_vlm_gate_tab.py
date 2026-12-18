@@ -1054,3 +1054,292 @@ async def test_hybrid_vlm_gate_combines_azure_foundry_and_vlm_machines_plus_auth
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
+@pytest.mark.anyio
+async def test_hybrid_vlm_gate_aggregates_foundry_and_multinode_azure_vlm_cluster(
+    tmp_path: Path,
+) -> None:
+    """Workspace-1 VLM Gate aggregates Azure AI Foundry + comma-separated multi-node Azure VLM GPU VMs (routing by X-Vlm-Host and round-robin auto)."""
+    import asyncio
+    import socket
+    import sys
+
+    import uvicorn
+
+    from hackathon.server.vlm_gate import build_vlm_node_bridge_app
+
+    def _free_port() -> int:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            return int(s.getsockname()[1])
+
+    gate_port = _free_port()
+    bridge_port = _free_port()
+    foundry_port = _free_port()
+    node1_port = _free_port()
+    node2_port = _free_port()
+
+    gate_token = "hk-azure-vnet-secret-9999"
+    foundry_key = "foundry-key-ucc-team2-8888"
+
+    def _make_azure_gpu_node(node_name: str, gpu_label: str, power_w: float, model_id: str) -> tuple[Starlette, list[dict[str, Any]]]:
+        seen_reqs: list[dict[str, Any]] = []
+
+        async def _st(req: Request) -> JSONResponse:
+            if req.headers.get("authorization") != f"Bearer {gate_token}":
+                return JSONResponse({"error": "unauthorized"}, status_code=401)
+            return JSONResponse(
+                {
+                    "router": {"mode": "vlm-gate-priority"},
+                    "hosts": [
+                        {
+                            "host": node_name,
+                            "label": gpu_label,
+                            "provider": "vllm",
+                            "gate_configured": True,
+                            "online": True,
+                            "gate_online": True,
+                            "resident": f"vllm/{model_id}",
+                            "consuming": False,
+                            "gen_tok_s": 54.0,
+                        }
+                    ],
+                }
+            )
+
+        async def _gpu(req: Request) -> JSONResponse:
+            return JSONResponse(
+                {
+                    "generated": 1700000000,
+                    "totals": {"online": 1, "hosts": 1, "gpu_w": power_w, "system_w": power_w + 115.0},
+                    "hosts": [
+                        {
+                            "host": node_name,
+                            "label": gpu_label,
+                            "online": True,
+                            "age_s": 1,
+                            "temp_c": 44,
+                            "util_gpu": 12,
+                            "util_mem": 65,
+                            "mem_used_mib": 21000,
+                            "mem_total_mib": 32768,
+                            "power_w": power_w,
+                            "system_w": power_w + 115.0,
+                            "tiles": [],
+                        }
+                    ],
+                }
+            )
+
+        async def _cl(req: Request) -> JSONResponse:
+            return JSONResponse(
+                {
+                    "generated": 1700000000,
+                    "flap": {
+                        "configured": True,
+                        "online": True,
+                        "armed": True,
+                        "cluster_queue": {"queued": 1, "claimed": 0, "done": 3, "queuedByLane": {"AGENT": 1}},
+                    },
+                    "totals": {
+                        "drain_waiting": 0,
+                        "cluster_queued": 1,
+                        "gate_pending": 1,
+                        "waiting": 1,
+                        "in_flight": 0,
+                        "nodes_consuming": 0,
+                        "nodes_online": 1,
+                        "nodes_total": 1,
+                    },
+                    "nodes": [
+                        {
+                            "host": node_name,
+                            "label": gpu_label,
+                            "provider": "vllm",
+                            "online": True,
+                            "resident": f"vllm/{model_id}",
+                            "consuming": False,
+                            "gate_configured": True,
+                            "gate_online": True,
+                            "power_w": power_w,
+                            "gen_tok_s": 54.0,
+                        }
+                    ],
+                }
+            )
+
+        async def _mod(req: Request) -> JSONResponse:
+            return JSONResponse({"object": "list", "data": [{"id": model_id, "object": "model", "owned_by": "vllm"}]})
+
+        async def _chat(req: Request) -> JSONResponse:
+            body = await req.json()
+            seen_reqs.append(body)
+            req_m = str(body.get("model") or "auto")
+            if req_m not in {"auto", model_id}:
+                return JSONResponse({"error": f"unknown model {req_m} on {node_name}"}, status_code=404)
+            prompt = (body.get("messages") or [{}])[-1].get("content", "")
+            return JSONResponse(
+                {
+                    "id": f"chatcmpl-{node_name}",
+                    "object": "chat.completion",
+                    "model": model_id,
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": f"{node_name}:{model_id}:{prompt}"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 12, "completion_tokens": 8, "total_tokens": 20},
+                    "x_vlm_gate": {"host": node_name, "resident": f"vllm/{model_id}", "lane": "agent", "priority": 0.5, "duration_ms": 42, "gen_tok_s": 54.0},
+                }
+            )
+
+        return (
+            Starlette(
+                routes=[
+                    Route("/api/vlm/status", _st, methods=["GET"]),
+                    Route("/api/gpu", _gpu, methods=["GET"]),
+                    Route("/api/gpu/cluster", _cl, methods=["GET"]),
+                    Route("/api/vlm/v1/models", _mod, methods=["GET"]),
+                    Route("/api/vlm/v1/chat/completions", _chat, methods=["POST"]),
+                ]
+            ),
+            seen_reqs,
+        )
+
+    vlm_model = "Qwen/Qwen2.5-VL-7B-Instruct-AWQ"
+    node1_app, node1_reqs = _make_azure_gpu_node("vm-hackathon-h100-1", "2x-V100-32GB", 95.0, vlm_model)
+    node2_app, node2_reqs = _make_azure_gpu_node("vm-hackathon-h100-2", "2x-V100-32GB", 105.0, vlm_model)
+
+    async def fake_foundry_chat(req: Request) -> JSONResponse:
+        body = await req.json()
+        m = str(body.get("model") or "gpt-4.1")
+        if m not in {"gpt-4.1", "gpt-5-mini"}:
+            return JSONResponse({"error": f"unknown foundry deployment {m}"}, status_code=404)
+        p = (body.get("messages") or [{}])[-1].get("content", "")
+        return JSONResponse(
+            {
+                "id": "chatcmpl-foundry",
+                "object": "chat.completion",
+                "model": m,
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": f"ucc-team2-foundry:{m}:{p}"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            }
+        )
+
+    foundry_app = Starlette(routes=[Route("/openai/v1/chat/completions", fake_foundry_chat, methods=["POST"])])
+
+    bridge_app = build_vlm_node_bridge_app(
+        gate_url=f"http://127.0.0.1:{gate_port}",
+        upstream_url=f"http://127.0.0.1:{bridge_port}",
+        gate_token=gate_token,
+        node_name="ucc-team2-foundry",
+        gpu_label="Azure AI Foundry (switzerlandnorth)",
+        default_model="gpt-4.1",
+        foundry_endpoint=f"http://127.0.0.1:{foundry_port}",
+        foundry_api_key=foundry_key,
+        foundry_models=["gpt-4.1", "gpt-5-mini"],
+        foundry_region="switzerlandnorth",
+        vlm_cluster_url=f"http://127.0.0.1:{node1_port},http://127.0.0.1:{node2_port}",
+    )
+
+    srvs = [
+        uvicorn.Server(uvicorn.Config(node1_app, host="127.0.0.1", port=node1_port, log_level="error")),
+        uvicorn.Server(uvicorn.Config(node2_app, host="127.0.0.1", port=node2_port, log_level="error")),
+        uvicorn.Server(uvicorn.Config(foundry_app, host="127.0.0.1", port=foundry_port, log_level="error")),
+        uvicorn.Server(uvicorn.Config(bridge_app, host="127.0.0.1", port=bridge_port, log_level="error")),
+    ]
+    tasks = [asyncio.create_task(s.serve()) for s in srvs]
+    gate_proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-I",
+        str(REPO_ROOT / "scripts" / "vlm_gate.py"),
+        "--listen-host",
+        "127.0.0.1",
+        "--listen-port",
+        str(gate_port),
+        "--llama-upstream-host",
+        "127.0.0.1",
+        "--llama-upstream-port",
+        str(bridge_port),
+        "--state-file",
+        str(tmp_path / "azure-cluster-gate" / "state.json"),
+        "--rung-timeout",
+        "30",
+        env={"VLM_GATE_TOKEN": gate_token, "PATH": "/usr/bin:/bin"},
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+
+    try:
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{bridge_port}", timeout=15.0) as client:
+            for _ in range(50):
+                try:
+                    if (await client.get("/healthz")).status_code == 200 and (
+                        await client.get(f"http://127.0.0.1:{gate_port}/{gate_token}/queue")
+                    ).status_code == 200:
+                        break
+                except httpx.HTTPError:
+                    pass
+                await asyncio.sleep(0.05)
+
+            auth_hd = {"Authorization": f"Bearer {gate_token}"}
+
+            # 1. Aggregated telemetry across ucc-team2-foundry + BOTH Azure GPU VMs
+            st = (await client.get("/api/vlm/status", headers=auth_hd)).json()
+            gpu = (await client.get("/api/gpu", headers=auth_hd)).json()
+            cl = (await client.get("/api/gpu/cluster", headers=auth_hd)).json()
+            mods = (await client.get("/api/vlm/v1/models", headers=auth_hd)).json()
+
+            assert {h["host"] for h in st["hosts"]} == {
+                "ucc-team2-foundry",
+                "vm-hackathon-h100-1",
+                "vm-hackathon-h100-2",
+            }
+            assert {h["host"] for h in gpu["hosts"]} == {
+                "ucc-team2-foundry",
+                "vm-hackathon-h100-1",
+                "vm-hackathon-h100-2",
+            }
+            assert gpu["totals"]["online"] == 3
+            assert gpu["totals"]["gpu_w"] == 200.0
+            assert cl["totals"]["nodes_total"] == 3
+            assert cl["totals"]["nodes_online"] == 3
+            assert cl["totals"]["cluster_queued"] == 2
+            assert cl["flap"]["cluster_queue"]["queuedByLane"]["AGENT"] == 2
+            assert [m["id"] for m in mods["data"]] == ["gpt-4.1", "gpt-5-mini", vlm_model]
+
+            # 2. Pinning X-Vlm-Host: vm-hackathon-h100-2 routes strictly to node 2 (and normalizes Foundry model selection to node's VLM)
+            r_n2 = await client.post(
+                "/api/vlm/v1/chat/completions",
+                headers={**auth_hd, "X-Vlm-Host": "vm-hackathon-h100-2"},
+                json={"model": "gpt-4.1", "messages": [{"role": "user", "content": "hello node2"}]},
+            )
+            assert r_n2.status_code == 200, r_n2.text
+            assert r_n2.json()["choices"][0]["message"]["content"] == f"vm-hackathon-h100-2:{vlm_model}:hello node2"
+            assert r_n2.json()["x_vlm_gate"]["host"] == "vm-hackathon-h100-2"
+            assert len(node2_reqs) == 1 and len(node1_reqs) == 0
+
+            # 3. Auto host with VLM model round-robins across BOTH Azure GPU VMs
+            seen_hosts: set[str] = set()
+            for idx in range(2):
+                r_rr = await client.post(
+                    "/api/vlm/v1/chat/completions",
+                    headers=auth_hd,
+                    json={"model": vlm_model, "messages": [{"role": "user", "content": f"rr-{idx}"}]},
+                )
+                assert r_rr.status_code == 200, r_rr.text
+                seen_hosts.add(r_rr.json()["x_vlm_gate"]["host"])
+            assert seen_hosts == {"vm-hackathon-h100-1", "vm-hackathon-h100-2"}
+
+            # 4. Pinning X-Vlm-Host: ucc-team2-foundry routes strictly to Azure AI Foundry even if UI dropdown held VLM model
+            r_f = await client.post(
+                "/api/vlm/v1/chat/completions",
+                headers={**auth_hd, "X-Vlm-Host": "ucc-team2-foundry"},
+                json={"model": vlm_model, "messages": [{"role": "user", "content": "hello foundry"}]},
+            )
+            assert r_f.status_code == 200, r_f.text
+            assert r_f.json()["choices"][0]["message"]["content"] == "ucc-team2-foundry:gpt-4.1:hello foundry"
+    finally:
+        gate_proc.terminate()
+        await asyncio.wait_for(gate_proc.wait(), timeout=5.0)
+        for s in srvs:
+            s.should_exit = True
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+

@@ -723,17 +723,23 @@ def _sample_nvidia_smi() -> dict[str, Any]:
             text=True,
             timeout=4,
         )
-        first = (res.stdout or "").strip().splitlines()[0]
-        parts = [float(p.strip()) for p in first.split(",")]
+        rows = [
+            [float(p.strip()) for p in ln.split(",")]
+            for ln in (res.stdout or "").strip().splitlines()
+            if ln.strip()
+        ]
+        if not rows:
+            raise IndexError("empty nvidia-smi output")
+        n = len(rows)
         return {
             "online": True,
-            "temp_c": int(parts[0]),
-            "util_gpu": int(parts[1]),
-            "util_mem": int(parts[2]),
-            "mem_used_mib": int(parts[3]),
-            "mem_total_mib": int(parts[4]),
-            "power_w": round(parts[5], 1),
-            "power_limit_w": round(parts[6], 1),
+            "temp_c": int(max(r[0] for r in rows)),
+            "util_gpu": round(sum(r[1] for r in rows) / n),
+            "util_mem": round(sum(r[2] for r in rows) / n),
+            "mem_used_mib": int(sum(r[3] for r in rows)),
+            "mem_total_mib": int(sum(r[4] for r in rows)),
+            "power_w": round(sum(r[5] for r in rows), 1),
+            "power_limit_w": round(sum(r[6] for r in rows), 1),
         }
     except (subprocess.SubprocessError, OSError, ValueError, IndexError):
         return {
@@ -951,8 +957,10 @@ def build_vlm_node_bridge_app(
     is_foundry = bool(f_endpoint)
     f_chat_url = _foundry_chat_url(f_endpoint) if is_foundry else ""
     f_host = (urlparse(f_endpoint).hostname or node_name) if is_foundry else ""
-    vc_base = vlm_cluster_url.strip().rstrip("/")
-    has_vlm_cluster = bool(vc_base)
+    vc_bases: list[str] = list(
+        dict.fromkeys(u.strip().rstrip("/") for u in vlm_cluster_url.split(",") if u.strip())
+    )
+    has_vlm_cluster = bool(vc_bases)
     vc_key = (vlm_cluster_api_key or gate_token).strip()
     deployed_models: list[str] = [
         m.strip() for m in (foundry_models or []) if isinstance(m, str) and m.strip()
@@ -974,6 +982,7 @@ def build_vlm_node_bridge_app(
         transport=foundry_transport,
     )
     last_tps: dict[str, Any] = {"gen_tok_s": 0.0, "samples": 0, "active_model": default_model}
+    cluster_state: dict[str, Any] = {"host_to_url": {}, "model_to_urls": {}, "rr": 0}
 
     def _auth(req: Request) -> JSONResponse | None:
         ok, code = _verify_bearer(req.headers.get("authorization"), gate_token)
@@ -989,21 +998,46 @@ def build_vlm_node_bridge_app(
                     return r.json()
         return {}
 
-    async def _cluster_get(path: str) -> dict[str, Any]:
+    async def _cluster_get_all(path: str) -> list[tuple[str, dict[str, Any]]]:
         if not has_vlm_cluster:
-            return {}
+            return []
         hd = {"Accept": "application/json"}
         if vc_key:
             hd["Authorization"] = f"Bearer {vc_key}"
-        with suppress(httpx.HTTPError, ValueError, OSError):
-            async with httpx.AsyncClient(
-                transport=vlm_cluster_transport,
-                timeout=httpx.Timeout(4.5),
-            ) as client:
-                r = await client.get(f"{vc_base}{path}", headers=hd)
-                if r.status_code == 200 and isinstance(r.json(), dict):
-                    return r.json()
-        return {}
+        by_url: dict[str, dict[str, Any]] = {}
+
+        async def _one(base_u: str) -> None:
+            with suppress(httpx.HTTPError, ValueError, OSError):
+                async with httpx.AsyncClient(
+                    transport=vlm_cluster_transport,
+                    timeout=httpx.Timeout(3.5),
+                ) as client:
+                    r = await client.get(f"{base_u}{path}", headers=hd)
+                    if r.status_code == 200 and isinstance(r.json(), dict):
+                        by_url[base_u] = r.json()
+
+        async with anyio.create_task_group() as tg:
+            for u in vc_bases:
+                tg.start_soon(_one, u)
+        return [(u, by_url[u]) for u in vc_bases if u in by_url]
+
+    def _record_host_urls(base_u: str, items: list[Any]) -> None:
+        for it in items:
+            if isinstance(it, dict) and it.get("host"):
+                hname = str(it["host"]).strip()
+                if hname and hname != node_name:
+                    cluster_state["host_to_url"][hname.lower()] = base_u
+
+    def _is_foundry_model_name(model_id: str) -> bool:
+        m = model_id.strip()
+        return bool(m) and (
+            m in deployed_models
+            or m.lower().startswith(("gpt-", "o1", "o3", "o4", "foundry/"))
+        )
+
+    def _is_foundry_host_name(host_id: str) -> bool:
+        h = host_id.strip().lower()
+        return h in {node_name.lower(), f_host.lower(), "foundry", "azure-ai-foundry"} - {""}
 
     def _should_route_vlm_cluster(req_host: str, req_model: str) -> bool:
         if not has_vlm_cluster:
@@ -1012,14 +1046,11 @@ def build_vlm_node_bridge_app(
             return True
         clean_host = req_host.strip()
         if clean_host and clean_host != "auto":
-            return clean_host.lower() not in {node_name.lower(), "foundry", "azure-ai-foundry"}
+            return not _is_foundry_host_name(clean_host)
         clean_model = req_model.strip()
         if not clean_model or clean_model == "auto":
             return default_model not in deployed_models
-        return not (
-            clean_model in deployed_models
-            or clean_model.lower().startswith(("gpt-", "o1", "o3", "o4", "foundry/"))
-        )
+        return not _is_foundry_model_name(clean_model)
 
     def _resident_label(q: dict[str, Any]) -> str:
         if is_foundry:
@@ -1031,13 +1062,13 @@ def build_vlm_node_bridge_app(
         if err is not None:
             return err
         q_holder: dict[str, Any] = {}
-        vc_holder: dict[str, Any] = {}
+        vc_holder: dict[str, list[tuple[str, dict[str, Any]]]] = {}
 
         async def _g_q() -> None:
             q_holder["q"] = await _gate_queue()
 
         async def _c_st() -> None:
-            vc_holder["st"] = await _cluster_get("/api/vlm/status")
+            vc_holder["rows"] = await _cluster_get_all("/api/vlm/status")
 
         async with anyio.create_task_group() as tg:
             tg.start_soon(_g_q)
@@ -1045,7 +1076,7 @@ def build_vlm_node_bridge_app(
                 tg.start_soon(_c_st)
 
         q = q_holder.get("q") or {}
-        vc_st = vc_holder.get("st") or {}
+        vc_rows = vc_holder.get("rows") or []
         in_flight = q.get("inFlight")
         mode_name = (
             "vlm-gate-hybrid"
@@ -1064,7 +1095,7 @@ def build_vlm_node_bridge_app(
             else {"mode": mode_name}
         )
         if has_vlm_cluster:
-            router_info["vlm_cluster"] = urlparse(vc_base).hostname or vc_base
+            router_info["vlm_cluster"] = ",".join(urlparse(u).hostname or u for u in vc_bases)
         local_host = {
             "host": node_name,
             "label": gpu_label,
@@ -1078,9 +1109,17 @@ def build_vlm_node_bridge_app(
             "leased_by": "lease" if q.get("lease") else None,
             "gen_tok_s": last_tps["gen_tok_s"] or None,
         }
-        vc_hosts = [
-            h for h in (vc_st.get("hosts") or []) if isinstance(h, dict) and h.get("host") != node_name
-        ]
+        seen_hosts: set[str] = {node_name}
+        vc_hosts: list[dict[str, Any]] = []
+        for base_u, st_doc in vc_rows:
+            raw_hosts = st_doc.get("hosts") or []
+            _record_host_urls(base_u, raw_hosts)
+            for h in raw_hosts:
+                if isinstance(h, dict) and h.get("host") and h["host"] not in seen_hosts:
+                    seen_hosts.add(str(h["host"]))
+                    vc_hosts.append(h)
+        if has_vlm_cluster:
+            router_info["vlm_nodes"] = len(vc_hosts)
         return JSONResponse(
             {
                 "lane": "operator",
@@ -1097,10 +1136,16 @@ def build_vlm_node_bridge_app(
         err = _auth(req)
         if err is not None:
             return err
-        vc_gpu = await _cluster_get("/api/gpu") if has_vlm_cluster else {}
-        vc_hosts = [
-            h for h in (vc_gpu.get("hosts") or []) if isinstance(h, dict) and h.get("host") != node_name
-        ]
+        vc_rows = await _cluster_get_all("/api/gpu") if has_vlm_cluster else []
+        seen_hosts: set[str] = {node_name}
+        vc_hosts: list[dict[str, Any]] = []
+        for base_u, gpu_doc in vc_rows:
+            raw_hosts = gpu_doc.get("hosts") or []
+            _record_host_urls(base_u, raw_hosts)
+            for h in raw_hosts:
+                if isinstance(h, dict) and h.get("host") and h["host"] not in seen_hosts:
+                    seen_hosts.add(str(h["host"]))
+                    vc_hosts.append(h)
         if is_foundry:
             tps_val = f"{last_tps['gen_tok_s']} tok/s" if last_tps["gen_tok_s"] else "ready"
             local_gpu = {
@@ -1158,13 +1203,13 @@ def build_vlm_node_bridge_app(
         if err is not None:
             return err
         q_holder: dict[str, Any] = {}
-        vc_holder: dict[str, Any] = {}
+        vc_holder: dict[str, list[tuple[str, dict[str, Any]]]] = {}
 
         async def _g_q() -> None:
             q_holder["q"] = await _gate_queue()
 
         async def _c_cl() -> None:
-            vc_holder["cl"] = await _cluster_get("/api/gpu/cluster")
+            vc_holder["rows"] = await _cluster_get_all("/api/gpu/cluster")
 
         async with anyio.create_task_group() as tg:
             tg.start_soon(_g_q)
@@ -1172,7 +1217,7 @@ def build_vlm_node_bridge_app(
                 tg.start_soon(_c_cl)
 
         q = q_holder.get("q") or {}
-        vc_cl = vc_holder.get("cl") or {}
+        vc_rows = vc_holder.get("rows") or []
         smi = (
             {"util_gpu": None, "mem_used_mib": None, "mem_total_mib": None, "temp_c": None, "power_w": 0.0}
             if is_foundry
@@ -1201,25 +1246,45 @@ def build_vlm_node_bridge_app(
             "power_w": smi["power_w"],
             "gen_tok_s": last_tps["gen_tok_s"] or None,
         }
-        vc_nodes = [
-            n for n in (vc_cl.get("nodes") or []) if isinstance(n, dict) and n.get("host") != node_name
-        ]
+        seen_hosts: set[str] = {node_name}
+        vc_nodes: list[dict[str, Any]] = []
+        merged_by_lane: dict[str, int] = {k.upper(): int(v or 0) for k, v in depth.items()}
+        ext_queued = 0
+        ext_claimed = 0
+        ext_done = 0
+        drain_waiting = 0
+        cluster_queued = pending
+        gate_pending = pending
+        waiting_total = pending
+        first_drain: dict[str, Any] | None = None
+
+        for base_u, vc_cl in vc_rows:
+            raw_nodes = vc_cl.get("nodes") or []
+            _record_host_urls(base_u, raw_nodes)
+            for n in raw_nodes:
+                if isinstance(n, dict) and n.get("host") and n["host"] not in seen_hosts:
+                    seen_hosts.add(str(n["host"]))
+                    vc_nodes.append(n)
+            vc_tot = vc_cl.get("totals") if isinstance(vc_cl.get("totals"), dict) else {}
+            vc_cq = ((vc_cl.get("flap") or {}).get("cluster_queue") or {}) if isinstance(vc_cl.get("flap"), dict) else {}
+            vc_by_lane = vc_cq.get("queuedByLane") if isinstance(vc_cq.get("queuedByLane"), dict) else {}
+            for lk, lv in vc_by_lane.items():
+                merged_by_lane[str(lk).upper()] = merged_by_lane.get(str(lk).upper(), 0) + int(lv or 0)
+            ext_queued += int(vc_cq.get("queued") or 0)
+            ext_claimed += int(vc_cq.get("claimed") or 0)
+            ext_done += int(vc_cq.get("done") or 0)
+            drain_waiting += int(vc_tot.get("drain_waiting") or 0)
+            cluster_queued += int(vc_tot.get("cluster_queued") or 0)
+            gate_pending += int(vc_tot.get("gate_pending") or 0)
+            waiting_total += int(vc_tot.get("waiting") or 0)
+            if first_drain is None and isinstance(vc_cl.get("drain"), dict):
+                first_drain = vc_cl["drain"]
+
         all_nodes = [local_node, *vc_nodes]
-        vc_tot = vc_cl.get("totals") if isinstance(vc_cl.get("totals"), dict) else {}
-        vc_cq = ((vc_cl.get("flap") or {}).get("cluster_queue") or {}) if isinstance(vc_cl.get("flap"), dict) else {}
-        vc_by_lane = vc_cq.get("queuedByLane") if isinstance(vc_cq.get("queuedByLane"), dict) else {}
-        merged_by_lane = {
-            k.upper(): int(v or 0) + int(vc_by_lane.get(k.upper()) or 0)
-            for k, v in depth.items()
-        }
         measured_nodes = [n for n in all_nodes if n.get("gen_tok_s")]
         total_tps = round(sum(float(n["gen_tok_s"]) for n in measured_nodes), 1) if measured_nodes else None
         online_nodes_n = sum(1 for n in all_nodes if n.get("online"))
         consuming_n = sum(1 for n in all_nodes if n.get("consuming"))
-        drain_waiting = int(vc_tot.get("drain_waiting") or 0)
-        cluster_queued = pending + int(vc_tot.get("cluster_queued") or 0)
-        gate_pending = pending + int(vc_tot.get("gate_pending") or 0)
-        waiting_total = pending + int(vc_tot.get("waiting") or 0)
         return JSONResponse(
             {
                 "generated": int(time.time()),
@@ -1228,15 +1293,14 @@ def build_vlm_node_bridge_app(
                     "online": bool(q) or bool(vc_nodes),
                     "armed": True,
                     "cluster_queue": {
-                        "queued": pending + int(vc_cq.get("queued") or 0),
-                        "claimed": (1 if consuming else 0) + int(vc_cq.get("claimed") or 0),
-                        "done": int(last_tps["samples"]) + int(vc_cq.get("done") or 0),
+                        "queued": pending + ext_queued,
+                        "claimed": (1 if consuming else 0) + ext_claimed,
+                        "done": int(last_tps["samples"]) + ext_done,
                         "queuedByLane": merged_by_lane,
                     },
                 },
-                "drain": vc_cl.get("drain")
-                if isinstance(vc_cl.get("drain"), dict)
-                else {"connected": True, "phase": "running" if consuming_n else "idle", "staged_waiting": 0, "library_waiting": 0},
+                "drain": first_drain
+                or {"connected": True, "phase": "running" if consuming_n else "idle", "staged_waiting": 0, "library_waiting": 0},
                 "totals": {
                     "drain_waiting": drain_waiting,
                     "cluster_queued": cluster_queued,
@@ -1270,11 +1334,17 @@ def build_vlm_node_bridge_app(
                     {"id": m, "object": "model", "owned_by": "azure-ai-foundry", "context_length": 128000}
                 )
         if has_vlm_cluster:
-            vc_mod = await _cluster_get("/api/vlm/v1/models")
-            for m in vc_mod.get("data") or []:
-                if isinstance(m, dict) and m.get("id") and m["id"] not in seen and m["id"] != "auto":
-                    seen.add(str(m["id"]))
-                    items.append(m)
+            new_model_map: dict[str, list[str]] = {}
+            for base_u, vc_mod in await _cluster_get_all("/api/vlm/v1/models"):
+                for m in vc_mod.get("data") or []:
+                    if isinstance(m, dict) and m.get("id") and m["id"] != "auto":
+                        mid = str(m["id"])
+                        new_model_map.setdefault(mid, []).append(base_u)
+                        if mid not in seen:
+                            seen.add(mid)
+                            items.append(m)
+            if new_model_map:
+                cluster_state["model_to_urls"] = new_model_map
         if items:
             return JSONResponse({"object": "list", "data": items})
         with suppress(httpx.HTTPError, ValueError, OSError):
@@ -1345,18 +1415,45 @@ def build_vlm_node_bridge_app(
             hd["Authorization"] = f"Bearer {vc_key}"
         if pinned_host and pinned_host != "auto":
             hd["X-Vlm-Host"] = pinned_host
-        try:
-            async with httpx.AsyncClient(
-                transport=vlm_cluster_transport,
-                timeout=httpx.Timeout(170.0),
-            ) as client:
-                resp = await client.post(f"{vc_base}/api/vlm/v1/chat/completions", headers=hd, json=raw_body)
-        except (httpx.HTTPError, ValueError, OSError) as exc:
-            msg = _redact(str(exc), foundry_api_key, gate_token, vc_key)
-            return JSONResponse({"error": f"VLM cluster unreachable: {msg}"}, status_code=502)
+
+        targets: list[str]
+        if pinned_host and pinned_host != "auto":
+            h_key = pinned_host.lower()
+            matched = cluster_state["host_to_url"].get(h_key)
+            if not matched and len(vc_bases) > 1:
+                for base_u, st_doc in await _cluster_get_all("/api/vlm/status"):
+                    _record_host_urls(base_u, st_doc.get("hosts") or [])
+                matched = cluster_state["host_to_url"].get(h_key)
+            targets = [matched] if matched else list(vc_bases)
+        else:
+            req_m = str(raw_body.get("model") or "").strip()
+            pool = cluster_state["model_to_urls"].get(req_m) or vc_bases
+            idx = int(cluster_state["rr"]) % len(pool)
+            cluster_state["rr"] = int(cluster_state["rr"]) + 1
+            targets = [*pool[idx:], *pool[:idx]]
+
+        last_err = "no VLM cluster nodes configured"
+        last_resp: httpx.Response | None = None
+        async with httpx.AsyncClient(
+            transport=vlm_cluster_transport,
+            timeout=httpx.Timeout(170.0),
+        ) as client:
+            for idx, target_u in enumerate(targets):
+                try:
+                    resp = await client.post(
+                        f"{target_u}/api/vlm/v1/chat/completions", headers=hd, json=raw_body
+                    )
+                    last_resp = resp
+                    if resp.status_code not in (502, 503, 504) or idx == len(targets) - 1:
+                        break
+                except (httpx.HTTPError, ValueError, OSError) as exc:
+                    last_err = _redact(str(exc), foundry_api_key, gate_token, vc_key)
+                    if idx == len(targets) - 1 and last_resp is None:
+                        return JSONResponse({"error": f"VLM cluster unreachable: {last_err}"}, status_code=502)
+        assert last_resp is not None
         return Response(
-            content=_redact(resp.text, foundry_api_key, gate_token, vc_key).encode("utf-8"),
-            status_code=resp.status_code,
+            content=_redact(last_resp.text, foundry_api_key, gate_token, vc_key).encode("utf-8"),
+            status_code=last_resp.status_code,
             media_type="application/json",
         )
 
@@ -1372,10 +1469,22 @@ def build_vlm_node_bridge_app(
         raw_model = str(body.get("model") or "").strip()
         use_cluster = _should_route_vlm_cluster(req_host, raw_model)
         if use_cluster:
-            resolved_model = raw_model or "auto"
+            resolved_model = (
+                "auto"
+                if (not raw_model or raw_model == "auto" or (is_foundry and _is_foundry_model_name(raw_model)))
+                else raw_model
+            )
             upstream_path = f"/_vlm_cluster/{internal_nonce}/v1/chat/completions"
         else:
-            resolved_model = default_model if (not raw_model or raw_model == "auto") else raw_model
+            resolved_model = (
+                default_model
+                if (
+                    not raw_model
+                    or raw_model == "auto"
+                    or (is_foundry and not _is_foundry_model_name(raw_model))
+                )
+                else raw_model
+            )
             upstream_path = (
                 f"/_foundry/{internal_nonce}/v1/chat/completions"
                 if is_foundry

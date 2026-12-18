@@ -328,22 +328,48 @@ _write_root_or_local_file() {
   fi
 }
 
-op_cmd_foundry_up() {
-  op_load_sp
-  if [ -z "${AZURE_FOUNDRY_ENDPOINT:-}" ] && [ -z "${VLM_CLUSTER_URL:-}" ]; then
-    die "Set AZURE_FOUNDRY_ENDPOINT and/or VLM_CLUSTER_URL in $STATE_DIR/azure.env"
+compute_effective_vlm_cluster_url() {
+  local urls=() part ip
+  if [ -n "${VLM_CLUSTER_URL:-}" ]; then
+    IFS=',' read -r -a urls <<<"$VLM_CLUSTER_URL"
+  fi
+  for ip in "$@"; do
+    [ -n "$ip" ] && urls+=("http://${ip}:${VLM_GATE_PORT}")
+  done
+  local seen="" out=() u
+  for part in ${urls[@]+"${urls[@]}"}; do
+    u="${part%/}"
+    [ -n "$u" ] || continue
+    case ",$seen," in
+      *,"$u",*) ;;
+      *) seen="${seen:+$seen,}$u"; out+=("$u") ;;
+    esac
+  done
+  local IFS=','
+  printf '%s' "${out[*]:-}"
+}
+
+sync_workspace1_hybrid_gate() {
+  # Args: 0 or more running Azure VLM GPU VM private IPs
+  local eff_cluster
+  eff_cluster="$(compute_effective_vlm_cluster_url "$@")"
+  if [ -z "${AZURE_FOUNDRY_ENDPOINT:-}" ] && [ -z "$eff_cluster" ]; then
+    return 0
   fi
   local f_name="${AZURE_FOUNDRY_NAME:-azure-ai-foundry}"
-  local f_models="${AZURE_FOUNDRY_MODELS:-$MODEL_ID}"
+  local f_model="${AZURE_FOUNDRY_MODEL:-$MODEL_ID}"
+  local f_models="${AZURE_FOUNDRY_MODELS:-$f_model}"
 
   if [ "$DRY_RUN" = "true" ]; then
-    op_log "[dry-run] Would write $VLM_ETC_DIR/vlm-gate.env (0600), $VLM_SYSTEMD_DIR/hackathon-vlm-{gate,bridge}.service for $f_name ($AZURE_FOUNDRY_ENDPOINT + ${VLM_CLUSTER_URL:-no-cluster}, models=$f_models), and reload nginx"
-  else
-    local tmp_env tmp_gate tmp_bridge
-    tmp_env="$(make_tmp_file)"
-    tmp_gate="$(make_tmp_file)"
-    tmp_bridge="$(make_tmp_file)"
-    cat >"$tmp_env" <<EOF
+    op_log "[dry-run] Would write $VLM_ETC_DIR/vlm-gate.env (0600) and $VLM_SYSTEMD_DIR/hackathon-vlm-{gate,bridge}.service for $f_name ($AZURE_FOUNDRY_ENDPOINT + ${eff_cluster:-no-cluster}, models=$f_models)"
+    return 0
+  fi
+
+  local tmp_env tmp_gate tmp_bridge
+  tmp_env="$(make_tmp_file)"
+  tmp_gate="$(make_tmp_file)"
+  tmp_bridge="$(make_tmp_file)"
+  cat >"$tmp_env" <<EOF
 VLM_GATE_TOKEN=${HACKATHON_LLM_API_KEY}
 HACKATHON_LLM_API_KEY=${HACKATHON_LLM_API_KEY}
 AZURE_AUTH_MODE=${AZURE_AUTH_MODE:-managed-identity}
@@ -352,29 +378,36 @@ AZURE_LOCATION=${AZURE_LOCATION}
 AZURE_FOUNDRY_NAME=${f_name}
 AZURE_FOUNDRY_ENDPOINT=${AZURE_FOUNDRY_ENDPOINT:-}
 AZURE_FOUNDRY_API_KEY=${AZURE_FOUNDRY_API_KEY:-}
-AZURE_FOUNDRY_MODEL=${MODEL_ID}
+AZURE_FOUNDRY_MODEL=${f_model}
 AZURE_FOUNDRY_MODELS=${f_models}
-VLM_CLUSTER_URL=${VLM_CLUSTER_URL:-}
+VLM_CLUSTER_URL=${eff_cluster}
 VLM_CLUSTER_API_KEY=${VLM_CLUSTER_API_KEY:-}
 EOF
-    render_foundry_gate_unit | sed "s|/etc/hackathon/vlm-gate.env|${VLM_ETC_DIR}/vlm-gate.env|g" >"$tmp_gate"
-    render_foundry_bridge_unit | sed "s|/etc/hackathon/vlm-gate.env|${VLM_ETC_DIR}/vlm-gate.env|g" >"$tmp_bridge"
+  MODEL_ID="$f_model" render_foundry_gate_unit | sed "s|/etc/hackathon/vlm-gate.env|${VLM_ETC_DIR}/vlm-gate.env|g" >"$tmp_gate"
+  MODEL_ID="$f_model" render_foundry_bridge_unit | sed "s|/etc/hackathon/vlm-gate.env|${VLM_ETC_DIR}/vlm-gate.env|g" >"$tmp_bridge"
 
-    _write_root_or_local_file "$VLM_ETC_DIR/vlm-gate.env" 600 "$tmp_env"
-    _write_root_or_local_file "$VLM_SYSTEMD_DIR/hackathon-vlm-gate.service" 644 "$tmp_gate"
-    _write_root_or_local_file "$VLM_SYSTEMD_DIR/hackathon-vlm-bridge.service" 644 "$tmp_bridge"
+  _write_root_or_local_file "$VLM_ETC_DIR/vlm-gate.env" 600 "$tmp_env"
+  _write_root_or_local_file "$VLM_SYSTEMD_DIR/hackathon-vlm-gate.service" 644 "$tmp_gate"
+  _write_root_or_local_file "$VLM_SYSTEMD_DIR/hackathon-vlm-bridge.service" 644 "$tmp_bridge"
 
-    if [ "$SYSTEMCTL_CMD" != "true" ]; then
-      bash -c "$SYSTEMCTL_CMD daemon-reload && $SYSTEMCTL_CMD enable --now hackathon-vlm-gate.service hackathon-vlm-bridge.service && $SYSTEMCTL_CMD restart hackathon-vlm-gate.service hackathon-vlm-bridge.service"
-    fi
-    op_log "Configured Azure AI Foundry VLM Gate ($f_name -> $AZURE_FOUNDRY_ENDPOINT, models=$f_models)."
+  if [ "$SYSTEMCTL_CMD" != "true" ]; then
+    bash -c "$SYSTEMCTL_CMD daemon-reload && $SYSTEMCTL_CMD enable --now hackathon-vlm-gate.service hackathon-vlm-bridge.service && $SYSTEMCTL_CMD restart hackathon-vlm-gate.service hackathon-vlm-bridge.service"
   fi
+  op_log "Synced Workspace-1 VLM Gate ($f_name -> ${AZURE_FOUNDRY_ENDPOINT:-none}, cluster=${eff_cluster:-none}, models=$f_models)."
+}
 
+op_cmd_foundry_up() {
+  op_load_sp
   local h100_ips=() name ip state
   while IFS=$'\t' read -r name ip state; do
     [ -n "$ip" ] && [ "$state" = "VM running" ] && h100_ips+=("$ip")
   done < <(discover_h100_names_and_ips)
 
+  if [ -z "${AZURE_FOUNDRY_ENDPOINT:-}" ] && [ -z "${VLM_CLUSTER_URL:-}" ] && [ "${#h100_ips[@]}" -eq 0 ]; then
+    die "Set AZURE_FOUNDRY_ENDPOINT and/or VLM_CLUSTER_URL in $STATE_DIR/azure.env (or run h100-up)"
+  fi
+
+  sync_workspace1_hybrid_gate ${h100_ips[@]+"${h100_ips[@]}"}
   reload_local_nginx_pool ${h100_ips[@]+"${h100_ips[@]}"}
   sync_local_hermes_config
   wait_for_vlm_gate_ready "127.0.0.1"
@@ -391,6 +424,9 @@ op_cmd_h100_up() {
     h100_ips+=("$ip")
   done
 
+  if [ -n "${AZURE_FOUNDRY_ENDPOINT:-}" ] || [ -n "${VLM_CLUSTER_URL:-}" ]; then
+    sync_workspace1_hybrid_gate "${h100_ips[@]}"
+  fi
   reload_local_nginx_pool "${h100_ips[@]}"
   sync_local_hermes_config
   wait_for_vlm_gate_ready "${h100_ips[@]}"
@@ -409,7 +445,7 @@ op_cmd_h100_up() {
       fi
     fi
   fi
-  op_log "VLM H100 pool up (${#h100_ips[@]} node(s)): ${h100_ips[*]}"
+  op_log "VLM GPU pool up (${#h100_ips[@]} node(s)): ${h100_ips[*]}"
 }
 
 op_cmd_h100_stop() {
@@ -424,6 +460,9 @@ op_cmd_h100_stop() {
   if [ "$count" -eq 0 ]; then
     op_log "No H100 VMs found to deallocate."
   else
+    if [ -n "${AZURE_FOUNDRY_ENDPOINT:-}" ] || [ -n "${VLM_CLUSTER_URL:-}" ]; then
+      sync_workspace1_hybrid_gate
+    fi
     reload_local_nginx_pool
     op_log "Deallocation requested for $count H100 VM(s)."
   fi
@@ -447,6 +486,9 @@ op_cmd_h100_start() {
     fi
   done < <(discover_h100_names_and_ips)
   [ "${#started_ips[@]}" -gt 0 ] || die "No H100 VMs found in $AZURE_RESOURCE_GROUP - run h100-up first."
+  if [ -n "${AZURE_FOUNDRY_ENDPOINT:-}" ] || [ -n "${VLM_CLUSTER_URL:-}" ]; then
+    sync_workspace1_hybrid_gate "${started_ips[@]}"
+  fi
   reload_local_nginx_pool "${started_ips[@]}"
   wait_for_vlm_gate_ready "${started_ips[@]}"
   op_log "Started ${#started_ips[@]} H100 VM(s): ${started_ips[*]}"
@@ -540,6 +582,9 @@ op_cmd_teardown() {
       op_log "Deleting Demo VM $dname..."
       az_cmd vm delete --resource-group "$AZURE_RESOURCE_GROUP" --name "$dname" --yes --no-wait --output none
     done < <(discover_demo_rows)
+    if [ -n "${AZURE_FOUNDRY_ENDPOINT:-}" ] || [ -n "${VLM_CLUSTER_URL:-}" ]; then
+      sync_workspace1_hybrid_gate
+    fi
     reload_local_nginx_pool
     op_log "Deleted H100 and Demo VMs (kept Workspace VMs)."
   else

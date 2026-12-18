@@ -51,6 +51,7 @@ AZURE_FOUNDRY_ENDPOINT="${AZURE_FOUNDRY_ENDPOINT:-}"
 AZURE_FOUNDRY_API_KEY="${AZURE_FOUNDRY_API_KEY:-}"
 AZURE_FOUNDRY_MODEL="${AZURE_FOUNDRY_MODEL:-}"
 AZURE_FOUNDRY_MODELS="${AZURE_FOUNDRY_MODELS:-}"
+VLM_GPU_MODEL="${VLM_GPU_MODEL:-}"
 VLM_CLUSTER_URL="${VLM_CLUSTER_URL:-}"
 VLM_CLUSTER_API_KEY="${VLM_CLUSTER_API_KEY:-}"
 
@@ -334,14 +335,16 @@ EOF
 
 render_nginx_upstream() {
   # Args: 0 or more VLM machine private IPs (each serving vlm-gate node-bridge on :8787).
-  # When AZURE_FOUNDRY_ENDPOINT or VLM_CLUSTER_URL is configured, Workspace-1's local hybrid VLM Gate bridge (:8788) joins the pool.
+  # When AZURE_FOUNDRY_ENDPOINT or VLM_CLUSTER_URL is configured, Workspace-1's local hybrid VLM Gate bridge (:8788)
+  # unifies Foundry + all Azure VLM GPU cluster nodes behind one model/host-aware router instead of blind round-robin.
   local servers=() ip
   if [ -n "${AZURE_FOUNDRY_ENDPOINT:-}" ] || [ -n "${VLM_CLUSTER_URL:-}" ]; then
     servers+=("127.0.0.1:${VLM_FOUNDRY_BRIDGE_PORT}")
+  else
+    for ip in "$@"; do
+      [ -n "$ip" ] && servers+=("${ip}:${VLM_GATE_PORT}")
+    done
   fi
-  for ip in "$@"; do
-    [ -n "$ip" ] && servers+=("${ip}:${VLM_GATE_PORT}")
-  done
   if [ "${#servers[@]}" -eq 0 ]; then
     cat <<EOF
 server {
@@ -429,23 +432,82 @@ WantedBy=multi-user.target
 EOF
 }
 
+resolve_gpu_sku_profile() {
+  # Prints "mod_flavor\tgpu_label\tvllm_extra_flags\tgpu_model_id"
+  local sku="${1:-$H100_SKU}"
+  local mod_flavor="server-open"
+  local gpu_label="H100-80GB"
+  local tp_size="1"
+  local dtype_flag=""
+
+  if [[ "$sku" == *NC*s_v3* && "$sku" != *T4* ]] || [[ "$sku" == *NC*s_v2* ]] || [[ "$sku" == *ND*s_v2* ]]; then
+    # Volta V100 / Pascal P100 (CC <= 7.0) require proprietary -server- modules (NVIDIA -open- requires Turing+ CC >= 7.5)
+    mod_flavor="server"
+  fi
+
+  case "$sku" in
+    *NC6s_v3*)         gpu_label="V100-16GB";      tp_size="1"; dtype_flag="--dtype float16" ;;
+    *NC12s_v3*)        gpu_label="2x-V100-32GB";   tp_size="2"; dtype_flag="--dtype float16" ;;
+    *NC24*s_v3*)       gpu_label="4x-V100-64GB";   tp_size="4"; dtype_flag="--dtype float16" ;;
+    *NC64as_T4*)       gpu_label="4x-T4-64GB";     tp_size="4"; dtype_flag="--dtype float16" ;;
+    *T4*)              gpu_label="T4-16GB";        tp_size="1"; dtype_flag="--dtype float16" ;;
+    *NC96ads_A100*)    gpu_label="4x-A100-320GB";  tp_size="4"; dtype_flag="--dtype bfloat16" ;;
+    *NC48ads_A100*)    gpu_label="2x-A100-160GB";  tp_size="2"; dtype_flag="--dtype bfloat16" ;;
+    *A100*)            gpu_label="A100-80GB";      tp_size="1"; dtype_flag="--dtype bfloat16" ;;
+    *NV72ads_A10*)     gpu_label="2x-A10-48GB";    tp_size="2"; dtype_flag="--dtype bfloat16" ;;
+    *A10*)             gpu_label="A10-24GB";       tp_size="1"; dtype_flag="--dtype bfloat16" ;;
+    *NC80adis_H100*)   gpu_label="2x-H100-188GB";  tp_size="2"; dtype_flag="" ;;
+    *NC40ads_H100*)    gpu_label="H100-94GB";      tp_size="1"; dtype_flag="" ;;
+    *)                 gpu_label="H100-80GB";      tp_size="1"; dtype_flag="" ;;
+  esac
+
+  local extra_flags=""
+  if [ "$tp_size" != "1" ]; then
+    extra_flags="--tensor-parallel-size ${tp_size}"
+  fi
+  if [ -n "$dtype_flag" ]; then
+    extra_flags="${extra_flags:+${extra_flags} }${dtype_flag}"
+  fi
+
+  local gpu_model="$MODEL_ID"
+  if [ "${MODEL_ID_EXPLICIT:-false}" = "true" ]; then
+    gpu_model="$MODEL_ID"
+  elif [ -n "${VLM_GPU_MODEL:-}" ]; then
+    gpu_model="$VLM_GPU_MODEL"
+  elif [[ "$MODEL_ID" == */* ]]; then
+    if [ "$dtype_flag" = "--dtype float16" ] && [[ "$MODEL_ID" == *-FP8* ]]; then
+      gpu_model="Qwen/Qwen2.5-VL-7B-Instruct-AWQ"
+    fi
+  else
+    if [ "$dtype_flag" = "--dtype float16" ]; then
+      gpu_model="Qwen/Qwen2.5-VL-7B-Instruct-AWQ"
+    else
+      gpu_model="Qwen/Qwen2.5-VL-7B-Instruct"
+    fi
+  fi
+
+  printf '%s\t%s\t%s\t%s' "$mod_flavor" "$gpu_label" "$extra_flags" "$gpu_model"
+}
+
 render_h100_cloud_init() {
   local out_file="$1"
   local vm_label="${2:-vm-hackathon-h100-1}"
+  local mod_flavor gpu_label vllm_extra_flags gpu_model_id
+  IFS=$'\t' read -r mod_flavor gpu_label vllm_extra_flags gpu_model_id <<<"$(resolve_gpu_sku_profile "$H100_SKU")"
   cat >"$out_file" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 
-# Install NVIDIA open server driver + Docker + NVIDIA Container Toolkit + git/python3
+# Install NVIDIA (${mod_flavor}) driver + Docker + NVIDIA Container Toolkit + git/python3
 if ! command -v nvidia-smi >/dev/null 2>&1; then
   KVER="\$(uname -r)"
   apt-get update -qq
-  MOD_PKG="\$(apt-cache search "^linux-modules-nvidia-5[5-9][0-9]-server-open-\${KVER}\$" | awk '{print \$1}' | sort -V | tail -n1)"
+  MOD_PKG="\$(apt-cache search "^linux-modules-nvidia-5[5-9][0-9]-${mod_flavor}-\${KVER}\$" | awk '{print \$1}' | sort -V | tail -n1)"
   if [ -z "\$MOD_PKG" ]; then
-    MOD_PKG="\$(apt-cache search "^linux-modules-nvidia-[0-9]+-server-open-\${KVER}\$" | awk '{print \$1}' | sort -V | tail -n1)"
+    MOD_PKG="\$(apt-cache search "^linux-modules-nvidia-[0-9]+-${mod_flavor}-\${KVER}\$" | awk '{print \$1}' | sort -V | tail -n1)"
   fi
-  VER="\$(echo "\$MOD_PKG" | sed -E 's/^linux-modules-nvidia-([0-9]+)-server-open-.*/\\1/')"
+  VER="\$(echo "\$MOD_PKG" | sed -E 's/^linux-modules-nvidia-([0-9]+)-${mod_flavor}-.*/\\1/')"
   apt-get install -y -qq git curl gnupg ca-certificates python3 python3-venv docker.io "\$MOD_PKG" "nvidia-utils-\${VER}-server" "libnvidia-compute-\${VER}-server"
   curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey | gpg --dearmor -o /usr/share/keyrings/nvidia-container-toolkit.gpg
   curl -fsSL https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list \
@@ -484,11 +546,11 @@ docker run -d --name hackathon-vllm --restart unless-stopped \
   -e HUGGING_FACE_HUB_TOKEN='${HF_TOKEN}' \
   '${VLLM_IMAGE}' \
   --host 127.0.0.1 --port 8000 \
-  --model '${MODEL_ID}' \
+  --model '${gpu_model_id}' \
   --api-key '${HACKATHON_LLM_API_KEY}' \
   --trust-remote-code \
   --gpu-memory-utilization 0.92 \
-  --max-model-len '${MAX_MODEL_LEN}'
+  ${vllm_extra_flags:+${vllm_extra_flags} }--max-model-len '${MAX_MODEL_LEN}'
 
 umask 077
 cat >/etc/hackathon/vlm-gate.env <<'VLM_ENV_EOF'
@@ -523,7 +585,7 @@ After=hackathon-vlm-gate.service
 User=${ADMIN_USER}
 WorkingDirectory=/srv/hackathon
 EnvironmentFile=/etc/hackathon/vlm-gate.env
-ExecStart=/home/${ADMIN_USER}/.local/bin/uv run python -m hackathon.server.vlm_gate node-bridge --host 0.0.0.0 --port ${VLM_GATE_PORT} --gate-url http://127.0.0.1:${VLM_RAW_GATE_PORT} --upstream-url http://127.0.0.1:8000 --node-name ${vm_label} --gpu-label H100-80GB --model ${MODEL_ID}
+ExecStart=/home/${ADMIN_USER}/.local/bin/uv run python -m hackathon.server.vlm_gate node-bridge --host 0.0.0.0 --port ${VLM_GATE_PORT} --gate-url http://127.0.0.1:${VLM_RAW_GATE_PORT} --upstream-url http://127.0.0.1:8000 --node-name ${vm_label} --gpu-label ${gpu_label} --model ${gpu_model_id}
 Restart=always
 RestartSec=2
 
@@ -531,7 +593,7 @@ RestartSec=2
 WantedBy=multi-user.target
 UNIT_BRIDGE_EOF
 
-sed -i "s|\${ADMIN_USER}|${ADMIN_USER}|g; s|\${VLM_RAW_GATE_PORT}|${VLM_RAW_GATE_PORT}|g; s|\${VLM_GATE_PORT}|${VLM_GATE_PORT}|g; s|\${vm_label}|${vm_label}|g; s|\${MODEL_ID}|${MODEL_ID}|g" \
+sed -i "s|\${ADMIN_USER}|${ADMIN_USER}|g; s|\${VLM_RAW_GATE_PORT}|${VLM_RAW_GATE_PORT}|g; s|\${VLM_GATE_PORT}|${VLM_GATE_PORT}|g; s|\${vm_label}|${vm_label}|g; s|\${gpu_label}|${gpu_label}|g; s|\${gpu_model_id}|${gpu_model_id}|g" \
   /etc/systemd/system/hackathon-vlm-gate.service /etc/systemd/system/hackathon-vlm-bridge.service
 systemctl daemon-reload
 systemctl enable --now hackathon-vlm-gate.service hackathon-vlm-bridge.service
